@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Terms of Service — i-GENTIC</title>
+  <style>
+    :root {
+      --ink: #1c2430;
+      --muted: #5b6675;
+      --accent: #3b5bdb;
+      --line: #e3e8ef;
+      --bg: #f7f9fc;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    .wrap { max-width: 860px; margin: 0 auto; padding: 32px 20px 72px; }
+    header {
+      background: #fff;
+      border-bottom: 1px solid var(--line);
+    }
+    header .wrap {
+      padding: 20px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: baseline;
+      justify-content: space-between;
+    }
+    .brand { font-size: 1.2rem; font-weight: 700; letter-spacing: -0.01em; }
+    .brand span { color: var(--accent); }
+    nav a {
+      color: var(--accent);
+      text-decoration: none;
+      margin-left: 18px;
+      font-weight: 600;
+    }
+    nav a:hover { text-decoration: underline; }
+    h1 { font-size: 2rem; margin: 0 0 8px; letter-spacing: -0.02em; }
+    h2 { font-size: 1.25rem; margin: 36px 0 10px; }
+    p, li { color: var(--ink); }
+    .meta { color: var(--muted); margin: 0 0 28px; }
+    .card {
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 24px 28px;
+      margin-top: 24px;
+    }
+    .note {
+      border-left: 4px solid var(--accent);
+      background: #eef3ff;
+      padding: 12px 16px;
+      border-radius: 0 8px 8px 0;
+      margin: 18px 0;
+    }
+    code {
+      background: #eef2f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    a { color: var(--accent); }
+    footer { color: var(--muted); font-size: 0.9rem; margin-top: 40px; }
+    @media (max-width: 600px) {
+      h1 { font-size: 1.6rem; }
+      .card { padding: 18px 16px; }
+    }
+  </style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="brand">i-<span>GENTIC</span> · Terms of Service</div>
+    <nav>
+      <a href="privacy.html">Privacy Policy</a>
+      <a href="terms.html">Terms of Service</a>
+      <a href="#contact">Contact</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <h1>Terms of Service</h1>
+  <p class="meta">Last updated: 29 November 2026 · Effective for the i-GENTIC Discord bot.</p>
+
+  <div class="card">
+    <p>By inviting i-GENTIC ("the bot", "we", "us") to a server or by using its commands, you agree to these Terms of Service. If you are using the bot on behalf of a server, you confirm that you are authorised to accept these terms for that server. If you do not agree, do not use the bot.</p>
+    <div class="note">Plain-language summary: use the bot lawfully, do not spam or abuse it, understand that study tracking and AI replies are best-effort, and know that we can update these terms.</div>
+  </div>
+
+  <h2>1. Relationship to Discord</h2>
+  <div class="card">
+    <p>i-GENTIC runs on Discord and must be used in accordance with <a href="https://discord.com/terms" rel="noopener">Discord's Terms of Service</a>, <a href="https://discord.com/guidelines" rel="noopener">Community Guidelines</a>, and applicable Developer Terms and Policies. We do not control Discord, and Discord's rules apply to your use of the platform as well as these terms.</p>
+    <p>You are responsible for the messages, images, and commands you send to the bot, for the servers where you install it, and for obtaining any consent needed from your server's members for the bot's data processing described in the <a href="privacy.html">Privacy Policy</a>.</p>
+    <p>Server administrators are responsible for configuring the bot in their servers, including choosing which channels are used for notifications and AI chat.</p>
+  </div>
+
+  <h2>2. Acceptable use and anti-abuse</h2>
+  <div class="card">
+    <p>You must not use the bot to:</p>
+    <ul>
+      <li>send spam, flood commands, harass or impersonate others, or evade moderation;</li>
+      <li>circumvent daily AI limits, rate limits, or access controls, or attempt to disrupt the bot or other users' use of it;</li>
+      <li>upload unlawful, infringing, or harmful content, including images you do not have the right to share;</li>
+      <li>probe, scan, or attack the bot's infrastructure or attempt to extract other users' data;</li>
+      <li>use the bot in a way that violates Discord's rules or applicable law.</li>
+    </ul>
+    <p>We may limit, suspend, or block use of the bot by a user or server where we reasonably believe these rules have been broken, and may report abusive behaviour to Discord. Automated protections such as per-user quota checks, per-conversation request guards, and Ignoring of bot/webhook messages exist to keep the service usable for everyone.</p>
+  </div>
+
+  <h2>3. AI replies and generated output</h2>
+  <div class="card">
+    <p>The AI chat feature sends your message text and any attached image to Google's Gemini API to generate a reply. AI-generated content is <strong>best-effort</strong>: it can be inaccurate, incomplete, or unsuitable for your situation. Always verify important information independently, especially for academic, medical, legal, or financial matters.</p>
+    <p>AI replies do not constitute professional advice, and the bot does not claim authorship of, or responsibility for, content generated in response to your input. Do not rely on the bot as your sole source of study material or decisions.</p>
+    <p>Image attachments are processed only to answer the message they accompany, and are not retained in the bot's conversation memory. See the <a href="privacy.html">Privacy Policy</a> for details.</p>
+  </div>
+
+  <h2>4. Study tracking is best-effort</h2>
+  <div class="card">
+    <p>Study sessions, timers, streaks, statistics, and leaderboards are recorded from voice-channel activity using the rules configured by each server. Detection depends on Discord events, client behaviour (such as camera or screen share), permissions, and connectivity. Time may be missed, delayed, or counted incorrectly.</p>
+    <p>The bot is provided "as is" and "as available". We do not guarantee uninterrupted uptime, error-free operation, permanent storage of data, or any particular study result. Scheduled maintenance, Discord outages, hosting issues, or third-party API outages may interrupt the service.</p>
+    <p>Server administrators choose settings such as reminder mode; they should confirm those settings suit their community before relying on reminders.</p>
+  </div>
+
+  <h2>5. Availability, changes, and termination</h2>
+  <div class="card">
+    <p>We may change, add, or remove features, impose limits, or temporarily suspend the bot to maintain or improve the service, address abuse, or comply with law or Discord policy. We will try to give reasonable notice of material changes where practical.</p>
+    <p>You may stop using the bot at any time; server administrators may remove it from their server. On removal, stored configuration remains until deleted as described in the <a href="privacy.html">Privacy Policy</a>, and you may request deletion using the contact details below.</p>
+  </div>
+
+  <h2>6. Changes to these terms</h2>
+  <div class="card">
+    <p>We may update these Terms of Service. The "Last updated" date at the top will be revised, and material changes will be announced in the support server where practical. Continued use of the bot after an update means you accept the updated terms.</p>
+    <p><a href="privacy.html">Read the Privacy Policy →</a></p>
+  </div>
+
+  <h2 id="contact">7. Contact, support, and owner</h2>
+  <div class="card">
+    <p><strong>Support and contact:</strong> Until a permanent Discord support server is announced, reach us through the <a href="https://shivxng3010.github.io/i-gentic/" rel="noopener">project site</a> or <a href="https://github.com/shivxng3010" rel="noopener">GitHub</a>.</p>
+    <p><strong>Documentation:</strong> <a href="https://shivxng3010.github.io/i-gentic/" rel="noopener">https://shivxng3010.github.io/i-gentic/</a></p>
+    <p><strong>Owner contact:</strong> <a href="https://github.com/shivxng3010" rel="noopener">shivxng3010 on GitHub</a> · <a href="https://shivxng3010.github.io/i-gentic/" rel="noopener">project site</a>.</p>
+    <p>Questions about these terms, abuse reports, and data deletion requests can be directed to the owner through GitHub or the project site, or via the support server.</p>
+  </div>
+
+  <footer>i-GENTIC · <a href="privacy.html">Privacy Policy</a> · <a href="terms.html">Terms of Service</a></footer>
+</main>
+</body>
+</html>

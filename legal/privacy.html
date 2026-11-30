@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy — i-GENTIC</title>
+  <style>
+    :root {
+      --ink: #1c2430;
+      --muted: #5b6675;
+      --accent: #3b5bdb;
+      --line: #e3e8ef;
+      --bg: #f7f9fc;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    .wrap { max-width: 860px; margin: 0 auto; padding: 32px 20px 72px; }
+    header {
+      background: #fff;
+      border-bottom: 1px solid var(--line);
+    }
+    header .wrap {
+      padding: 20px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: baseline;
+      justify-content: space-between;
+    }
+    .brand { font-size: 1.2rem; font-weight: 700; letter-spacing: -0.01em; }
+    .brand span { color: var(--accent); }
+    nav a {
+      color: var(--accent);
+      text-decoration: none;
+      margin-left: 18px;
+      font-weight: 600;
+    }
+    nav a:hover { text-decoration: underline; }
+    h1 { font-size: 2rem; margin: 0 0 8px; letter-spacing: -0.02em; }
+    h2 { font-size: 1.25rem; margin: 36px 0 10px; }
+    h3 { font-size: 1.05rem; margin: 22px 0 6px; }
+    p, li { color: var(--ink); }
+    .meta { color: var(--muted); margin: 0 0 28px; }
+    .card {
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 24px 28px;
+      margin-top: 24px;
+    }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    code {
+      background: #eef2f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    .note {
+      border-left: 4px solid var(--accent);
+      background: #eef3ff;
+      padding: 12px 16px;
+      border-radius: 0 8px 8px 0;
+      margin: 18px 0;
+    }
+    a { color: var(--accent); }
+    footer { color: var(--muted); font-size: 0.9rem; margin-top: 40px; }
+    @media (max-width: 600px) {
+      h1 { font-size: 1.6rem; }
+      .card { padding: 18px 16px; }
+    }
+  </style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="brand">i-<span>GENTIC</span> · Privacy Policy</div>
+    <nav>
+      <a href="privacy.html">Privacy Policy</a>
+      <a href="terms.html">Terms of Service</a>
+      <a href="#contact">Contact</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <h1>Privacy Policy</h1>
+  <p class="meta">Last updated: 29 November 2026 · Applies to the i-GENTIC Discord bot and its website.</p>
+
+  <div class="card">
+    <p>i-GENTIC ("the bot", "we", "us") is a study-tracking and AI-chat Discord bot. This policy explains what data the bot processes, why, how long it is kept, and how to ask for deletion. This policy covers the bot only; Discord's own handling of your account and messages is governed by <a href="https://discord.com/terms" rel="noopener">Discord's Terms of Service</a> and <a href="https://discord.com/privacy" rel="noopener">Discord's Privacy Policy</a>.</p>
+    <div class="note">Plain-language summary: the bot stores the identifiers and settings it needs to track study time, run your daily plan, and limit AI use. It does not sell your data, and it does not use your conversations or images to train models.</div>
+  </div>
+
+  <h2>1. Data we collect and store</h2>
+  <div class="card">
+    <table>
+      <thead>
+        <tr><th>Category</th><th>What is stored</th><th>Why</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Discord identity</td>
+          <td>Discord user IDs, and where relevant guild (server) IDs and channel IDs. Discord usernames are not stored in the database.</td>
+          <td>Attribute study sessions, tasks, reminders, and AI usage to the correct account and server.</td>
+        </tr>
+        <tr>
+          <td>Guild and channel configuration</td>
+          <td>Per-server settings configured by administrators: notification channel, temporary-VC hub, ignored voice channels, presence voice channels and their labels, AI chat channels, reminder mode (<code>once</code> or <code>repeat</code>), and premium status.</td>
+          <td>Apply the correct behaviour in each server and keep one server's settings separate from another's.</td>
+        </tr>
+        <tr>
+          <td>Study sessions and statistics</td>
+          <td>Session duration and date, the guild the session belonged to, and live-session state such as mode, channel, accumulated time, and resume timestamps.</td>
+          <td>Calculate personal stats, daily/weekly/monthly totals, and per-server leaderboards.</td>
+        </tr>
+        <tr>
+          <td>Daily tasks and reminders</td>
+          <td>Task names, scheduled times, completion state, owning guild (or none for DM-created plans), and the date a reminder was last sent.</td>
+          <td>Send task reminders and keep plans separate per user and per server; the reminder date prevents duplicate DMs on the same day.</td>
+        </tr>
+        <tr>
+          <td>AI usage counts</td>
+          <td>User ID, IST calendar date, and a count of successful AI replies.</td>
+          <td>Enforce the daily AI message limit reported by <code>/mystats</code>-style features and the bot's quota message. Rows older than 30 days are removed on startup.</td>
+        </tr>
+        <tr>
+          <td>Transient AI chat content and images</td>
+          <td>Recent conversation text (in memory only) and, when you attach an image, the image bytes and MIME type for that single request. Images are sent to Gemini to produce the reply and are not written to the database or retained in chat history.</td>
+          <td>Provide contextual replies in configured AI chat channels and DMs, including image understanding.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>2. How data is used</h2>
+  <div class="card">
+    <ul>
+      <li><strong>Study tracking:</strong> measure eligible voice sessions (camera, screen share, or permanent presence channels), save qualifying time, and display stats and leaderboards.</li>
+      <li><strong>Planning and reminders:</strong> store your schedule, mark tasks complete from channel checklists or DM buttons, and deliver reminders according to the server's chosen mode.</li>
+      <li><strong>AI chat:</strong> reply to messages in channels an administrator has configured for AI chat, and in DMs. Message text and any attached images are sent to Google's Gemini API to generate a reply.</li>
+      <li><strong>Quota control:</strong> count successful AI replies per user per day so the shared service stays available.</li>
+    </ul>
+    <p>We do not sell, rent, or trade your data. We do not use your messages or images to train models, and we do not use them for advertising.</p>
+    <p>Service providers are limited to Discord (the platform the bot runs on) and Google (Gemini, for generating AI replies). Image attachments are processed for the triggering message only.</p>
+  </div>
+
+  <h2>3. Retention, reset, and deletion</h2>
+  <div class="card">
+    <ul>
+      <li><strong>AI conversation memory:</strong> kept in memory only, limited to the most recent 12 messages per channel/user and at most 200 conversations. It is cleared on restart. Image bytes are never stored in this memory.</li>
+      <li><strong>AI usage rows:</strong> removed automatically when older than 30 days.</li>
+      <li><strong>Study sessions, tasks, and guild configuration:</strong> retained while the bot is in use so stats and plans keep working. There is no automatic purge of these records.</li>
+    </ul>
+    <p><code>!reset</code> or <code>/reset</code> clears <em>your AI conversation memory</em> in that channel or DM and cancels any pending reply. It does <strong>not</strong> delete study sessions, tasks, guild configuration, or AI usage counts.</p>
+    <p>To request deletion of stored data, contact the owner using the details in <a href="#contact">Contact</a>. Please include your Discord user ID and, for server data, the guild ID. We will confirm what can be deleted and remove it where technically possible; some information may be retained briefly for backup or abuse-prevention purposes.</p>
+  </div>
+
+  <h2>4. Your choices and safety</h2>
+  <div class="card">
+    <ul>
+      <li>Server administrators choose which channels are used for AI chat and notifications through <code>/setup</code>, and can remove channels at any time.</li>
+      <li>Do not send sensitive personal information, credentials, or confidential material to the bot. AI replies are generated by a language model and can be inaccurate.</li>
+      <li>Replies to another person's message in an AI chat channel are ignored, so side conversations do not consume your AI quota.</li>
+      <li>You can ask for data deletion at any time through the contact channel below.</li>
+    </ul>
+  </div>
+
+  <h2 id="contact">5. Contact, support, and owner</h2>
+  <div class="card">
+    <p><strong>Support and contact:</strong> Until a permanent Discord support server is announced, reach us through the <a href="https://shivxng3010.github.io/i-gentic/" rel="noopener">project site</a> or <a href="https://github.com/shivxng3010" rel="noopener">GitHub</a>.</p>
+    <p><strong>Documentation:</strong> <a href="https://shivxng3010.github.io/i-gentic/" rel="noopener">https://shivxng3010.github.io/i-gentic/</a></p>
+    <p><strong>Owner contact:</strong> <a href="https://github.com/shivxng3010" rel="noopener">shivxng3010 on GitHub</a> · <a href="https://shivxng3010.github.io/i-gentic/" rel="noopener">project site</a>.</p>
+    <p>For privacy or deletion requests, contact the owner directly through GitHub or the project site, or use the support server. Please do not post sensitive personal information in public channels.</p>
+  </div>
+
+  <h2>6. Changes to this policy</h2>
+  <div class="card">
+    <p>This policy may be updated as the bot changes. The "Last updated" date at the top will be revised, and material changes will be announced in the support server where practical. Continued use of the bot after an update means you accept the revised policy.</p>
+    <p><a href="terms.html">Read the Terms of Service →</a></p>
+  </div>
+
+  <footer>i-GENTIC · <a href="privacy.html">Privacy Policy</a> · <a href="terms.html">Terms of Service</a></footer>
+</main>
+</body>
+</html>

@@ -167,6 +167,10 @@ def get_entitlement(guild_id=None, user_id=None, now=None) -> Entitlement:
         ),
     }
 
+    # Operator servers can run AI chat with no daily cap.
+    if guild_id is not None and guild_id in _config.AI_UNLIMITED_GUILD_IDS:
+        limits["ai_messages"] = None
+
     return Entitlement(
         guild_id=guild_id,
         tier=tier,
@@ -251,6 +255,9 @@ class GuildConfig:
     premium: int = 0
     plan_tier: str = "free"
     premium_until: str = None
+    onboarding_chat_channel_id: int = None
+    onboarding_announce_channel_id: int = None
+    onboarding_enabled: int = 0
 
     def clone(self):
         return GuildConfig(
@@ -264,6 +271,11 @@ class GuildConfig:
             premium=self.premium,
             plan_tier=self.plan_tier,
             premium_until=self.premium_until,
+            onboarding_chat_channel_id=self.onboarding_chat_channel_id,
+            onboarding_announce_channel_id=(
+                self.onboarding_announce_channel_id
+            ),
+            onboarding_enabled=self.onboarding_enabled,
         )
 
 
@@ -307,7 +319,8 @@ def get_guild_config(guild_id) -> GuildConfig:
     row = conn.execute(
         "SELECT notification_channel_id, temp_hub_id, ignored_voice_ids, "
         "presence_voice_ids, chat_channel_ids, reminder_mode, premium, "
-        "plan_tier, premium_until "
+        "plan_tier, premium_until, onboarding_chat_channel_id, "
+        "onboarding_announce_channel_id, onboarding_enabled "
         "FROM guild_configs WHERE guild_id = ?",
         (guild_id,),
     ).fetchone()
@@ -333,6 +346,9 @@ def get_guild_config(guild_id) -> GuildConfig:
             premium=row[6] or 0,
             plan_tier=tier,
             premium_until=row[8],
+            onboarding_chat_channel_id=row[9],
+            onboarding_announce_channel_id=row[10],
+            onboarding_enabled=row[11] or 0,
         )
 
     state.guild_config_cache[guild_id] = config
@@ -357,8 +373,9 @@ def save_guild_config(config: GuildConfig):
             guild_id, notification_channel_id, temp_hub_id,
             ignored_voice_ids, presence_voice_ids, chat_channel_ids,
             reminder_mode, premium, plan_tier, premium_until,
-            created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            onboarding_chat_channel_id, onboarding_announce_channel_id,
+            onboarding_enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(guild_id) DO UPDATE SET
             notification_channel_id = excluded.notification_channel_id,
             temp_hub_id = excluded.temp_hub_id,
@@ -369,6 +386,11 @@ def save_guild_config(config: GuildConfig):
             premium = excluded.premium,
             plan_tier = excluded.plan_tier,
             premium_until = excluded.premium_until,
+            onboarding_chat_channel_id = excluded.onboarding_chat_channel_id,
+            onboarding_announce_channel_id = (
+                excluded.onboarding_announce_channel_id
+            ),
+            onboarding_enabled = excluded.onboarding_enabled,
             updated_at = excluded.updated_at
         """,
         (
@@ -387,6 +409,9 @@ def save_guild_config(config: GuildConfig):
             config.premium,
             tier,
             config.premium_until,
+            config.onboarding_chat_channel_id,
+            config.onboarding_announce_channel_id,
+            config.onboarding_enabled,
             now,
             now,
         ),
@@ -472,6 +497,288 @@ def auto_seed_legacy_configs(guilds) -> list:
     ]
 
 
+# --- MODULE PLATFORM: STATE, USAGE, ENTITLEMENTS ---
+@dataclass
+class GuildModuleState:
+    guild_id: int
+    mode: str
+    preset_version: int = 1
+    updated_at: str = None
+    updated_by: int = None
+
+
+def usage_period(now=None):
+    """Monthly usage bucket, e.g. 2026-12."""
+    return (now or datetime.datetime.now(_config.IST)).strftime("%Y-%m")
+
+
+def _invalidate_module_cache(guild_id):
+    state.module_enabled_cache.pop(guild_id, None)
+    state.module_mode_cache.pop(guild_id, None)
+
+
+def get_guild_module_state(guild_id):
+    if guild_id is None:
+        return None
+
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT guild_id, mode, preset_version, updated_at, updated_by "
+        "FROM guild_module_state WHERE guild_id = ?",
+        (guild_id,),
+    ).fetchone()
+    conn.close()
+
+    if row is None:
+        return None
+
+    return GuildModuleState(
+        guild_id=row[0],
+        mode=row[1],
+        preset_version=row[2],
+        updated_at=row[3],
+        updated_by=row[4],
+    )
+
+
+def get_guild_modules(guild_id):
+    """module_id -> enabled for every row stored for this guild."""
+    if guild_id is None:
+        return {}
+
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT module_id, enabled FROM guild_modules WHERE guild_id = ?",
+        (guild_id,),
+    ).fetchall()
+    conn.close()
+    return {module_id: bool(enabled) for module_id, enabled in rows}
+
+
+def ensure_guild_module_state(
+    guild_id,
+    mode="unconfigured",
+    modules=None,
+    preset_version=1,
+    updated_by=None,
+):
+    """Create the guild's module row once; never overwrite an existing mode."""
+    if guild_id is None:
+        return None
+
+    now = datetime.datetime.now(_config.IST).isoformat()
+    conn = db_connect()
+    conn.execute(
+        "INSERT INTO guild_module_state "
+        "(guild_id, mode, preset_version, updated_at, updated_by) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(guild_id) DO NOTHING",
+        (guild_id, mode, preset_version, now, updated_by),
+    )
+
+    for module_id in modules or ():
+        conn.execute(
+            "INSERT INTO guild_modules "
+            "(guild_id, module_id, enabled, updated_at, updated_by) "
+            "VALUES (?, ?, 1, ?, ?) "
+            "ON CONFLICT(guild_id, module_id) DO UPDATE SET "
+            "enabled = 1, updated_at = excluded.updated_at, "
+            "updated_by = excluded.updated_by",
+            (guild_id, module_id, now, updated_by),
+        )
+
+    conn.commit()
+    conn.close()
+    _invalidate_module_cache(guild_id)
+    return get_guild_module_state(guild_id)
+
+
+def set_guild_mode(
+    guild_id,
+    mode,
+    modules,
+    preset_version=1,
+    updated_by=None,
+):
+    """Store a mode and its enabled modules without deleting any rows."""
+    now = datetime.datetime.now(_config.IST).isoformat()
+    enabled = set(modules or ())
+    conn = db_connect()
+    conn.execute(
+        "INSERT INTO guild_module_state "
+        "(guild_id, mode, preset_version, updated_at, updated_by) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET "
+        "mode = excluded.mode, "
+        "preset_version = excluded.preset_version, "
+        "updated_at = excluded.updated_at, "
+        "updated_by = excluded.updated_by",
+        (guild_id, mode, preset_version, now, updated_by),
+    )
+    conn.execute(
+        "UPDATE guild_modules SET enabled = 0, updated_at = ?, updated_by = ? "
+        "WHERE guild_id = ?",
+        (now, updated_by, guild_id),
+    )
+
+    for module_id in sorted(enabled):
+        conn.execute(
+            "INSERT INTO guild_modules "
+            "(guild_id, module_id, enabled, updated_at, updated_by) "
+            "VALUES (?, ?, 1, ?, ?) "
+            "ON CONFLICT(guild_id, module_id) DO UPDATE SET "
+            "enabled = 1, updated_at = excluded.updated_at, "
+            "updated_by = excluded.updated_by",
+            (guild_id, module_id, now, updated_by),
+        )
+
+    conn.commit()
+    conn.close()
+    _invalidate_module_cache(guild_id)
+
+
+def get_guild_entitlement_row(guild_id):
+    if guild_id is None:
+        return None
+
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT guild_id, plan, ai_monthly_requests_cap, "
+        "ai_monthly_tokens_cap, updated_at FROM guild_entitlements "
+        "WHERE guild_id = ?",
+        (guild_id,),
+    ).fetchone()
+    conn.close()
+
+    if row is None:
+        return None
+
+    return {
+        "guild_id": row[0],
+        "plan": row[1],
+        "ai_monthly_requests_cap": row[2],
+        "ai_monthly_tokens_cap": row[3],
+        "updated_at": row[4],
+    }
+
+
+def ensure_guild_entitlement(guild_id, plan=None):
+    """Create the guild's entitlement row with the instance default plan."""
+    if guild_id is None:
+        return None
+
+    if plan is None:
+        plan = (
+            "pro"
+            if guild_id in _config.PRO_GUILD_IDS
+            else _config.DEFAULT_TIER
+        )
+
+    now = datetime.datetime.now(_config.IST).isoformat()
+    conn = db_connect()
+    conn.execute(
+        "INSERT INTO guild_entitlements "
+        "(guild_id, plan, ai_monthly_requests_cap, "
+        "ai_monthly_tokens_cap, updated_at) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(guild_id) DO NOTHING",
+        (
+            guild_id,
+            plan,
+            _config.AI_MONTHLY_REQUESTS_CAP,
+            _config.AI_MONTHLY_TOKENS_CAP,
+            now,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return get_guild_entitlement_row(guild_id)
+
+
+def set_guild_entitlement(
+    guild_id,
+    plan,
+    requests_cap=None,
+    tokens_cap=None,
+):
+    now = datetime.datetime.now(_config.IST).isoformat()
+    conn = db_connect()
+    conn.execute(
+        "INSERT INTO guild_entitlements "
+        "(guild_id, plan, ai_monthly_requests_cap, "
+        "ai_monthly_tokens_cap, updated_at) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET "
+        "plan = excluded.plan, "
+        "ai_monthly_requests_cap = excluded.ai_monthly_requests_cap, "
+        "ai_monthly_tokens_cap = excluded.ai_monthly_tokens_cap, "
+        "updated_at = excluded.updated_at",
+        (guild_id, plan, requests_cap, tokens_cap, now),
+    )
+    conn.commit()
+    conn.close()
+    return get_guild_entitlement_row(guild_id)
+
+
+def get_guild_usage_monthly(guild_id, period=None):
+    period = period or usage_period()
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT feature, requests, input_tokens, output_tokens "
+        "FROM guild_usage_monthly WHERE guild_id = ? AND period = ?",
+        (guild_id, period),
+    ).fetchall()
+    conn.close()
+    return {
+        feature: {
+            "requests": requests,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        }
+        for feature, requests, input_tokens, output_tokens in rows
+    }
+
+
+def increment_guild_usage(
+    guild_id,
+    feature,
+    requests=0,
+    input_tokens=0,
+    output_tokens=0,
+    period=None,
+):
+    """Add usage for one feature and month; returns the updated row."""
+    period = period or usage_period()
+    now = datetime.datetime.now(_config.IST).isoformat()
+    conn = db_connect()
+    conn.execute(
+        "INSERT INTO guild_usage_monthly "
+        "(guild_id, period, feature, requests, input_tokens, "
+        "output_tokens, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(guild_id, period, feature) DO UPDATE SET "
+        "requests = requests + excluded.requests, "
+        "input_tokens = input_tokens + excluded.input_tokens, "
+        "output_tokens = output_tokens + excluded.output_tokens, "
+        "updated_at = excluded.updated_at",
+        (
+            guild_id,
+            period,
+            feature,
+            requests,
+            input_tokens,
+            output_tokens,
+            now,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return get_guild_usage_monthly(guild_id, period).get(
+        feature,
+        {"requests": 0, "input_tokens": 0, "output_tokens": 0},
+    )
+
+
 def _init_db_sync():
     conn = db_connect()
     cursor = conn.cursor()
@@ -533,6 +840,9 @@ def _init_db_sync():
             chat_channel_ids TEXT NOT NULL DEFAULT '[]',
             reminder_mode TEXT NOT NULL DEFAULT 'once',
             premium INTEGER NOT NULL DEFAULT 0,
+            onboarding_chat_channel_id INTEGER,
+            onboarding_announce_channel_id INTEGER,
+            onboarding_enabled INTEGER NOT NULL DEFAULT 0,
             created_at TEXT,
             updated_at TEXT
         )
@@ -556,6 +866,24 @@ def _init_db_sync():
             "ALTER TABLE guild_configs ADD COLUMN premium_until TEXT"
         )
 
+    if "onboarding_chat_channel_id" not in guild_columns:
+        cursor.execute(
+            "ALTER TABLE guild_configs ADD COLUMN "
+            "onboarding_chat_channel_id INTEGER"
+        )
+
+    if "onboarding_announce_channel_id" not in guild_columns:
+        cursor.execute(
+            "ALTER TABLE guild_configs ADD COLUMN "
+            "onboarding_announce_channel_id INTEGER"
+        )
+
+    if "onboarding_enabled" not in guild_columns:
+        cursor.execute(
+            "ALTER TABLE guild_configs ADD COLUMN "
+            "onboarding_enabled INTEGER NOT NULL DEFAULT 0"
+        )
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS live_sessions (
             user_id INTEGER PRIMARY KEY,
@@ -575,6 +903,85 @@ def _init_db_sync():
         )
     """)
 
+    # Persisted first-join ping state: one row means this VC already announced
+    # its current occupancy, so a restart/reconnect must not ping again.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS vc_notifications (
+            channel_id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL,
+            notifier_id INTEGER,
+            notified_at TEXT,
+            updated_at TEXT
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_vc_notifications_guild "
+        "ON vc_notifications(guild_id)"
+    )
+
+    # Per-guild, per-user friend pings: watchers opt in to being pinged when
+    # their friend joins an eligible study VC.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS vc_friends (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            friend_id INTEGER NOT NULL,
+            created_at TEXT,
+            PRIMARY KEY (guild_id, user_id, friend_id)
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_vc_friends_guild_friend "
+        "ON vc_friends(guild_id, friend_id)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS vc_friend_messages (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            template TEXT NOT NULL,
+            updated_at TEXT,
+            PRIMARY KEY (guild_id, user_id)
+        )
+    """)
+
+    # Per-member onboarding threads: one private chat thread with the team and
+    # one read-only bot-announcement thread.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS onboarding_threads (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            chat_thread_id INTEGER,
+            announce_thread_id INTEGER,
+            created_at TEXT,
+            updated_at TEXT,
+            PRIMARY KEY (guild_id, user_id)
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_onboarding_announce_thread "
+        "ON onboarding_threads(announce_thread_id)"
+    )
+
+    # Persistent user timers ("remind me in 45m"). Statuses: pending,
+    # sent (claimed for delivery), failed, cancelled.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS task_reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            task_text TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            due_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_reminders_due "
+        "ON task_reminders(status, due_at)"
+    )
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS ai_usage (
             user_id INTEGER NOT NULL,
@@ -593,6 +1000,53 @@ def _init_db_sync():
             usage_date TEXT NOT NULL,
             count INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (scope_type, scope_id, feature, usage_date)
+        )
+    """)
+
+    # --- MODULE PLATFORM ---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_module_state (
+            guild_id INTEGER PRIMARY KEY,
+            mode TEXT NOT NULL DEFAULT 'unconfigured',
+            preset_version INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL,
+            updated_by INTEGER
+        )
+    """)
+
+    # Enablement only: rows are never deleted, so mode switches and toggles
+    # preserve the guild's data and history.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_modules (
+            guild_id INTEGER NOT NULL,
+            module_id TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            updated_by INTEGER,
+            PRIMARY KEY (guild_id, module_id)
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_usage_monthly (
+            guild_id INTEGER NOT NULL,
+            period TEXT NOT NULL,
+            feature TEXT NOT NULL,
+            requests INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, period, feature)
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_entitlements (
+            guild_id INTEGER PRIMARY KEY,
+            plan TEXT NOT NULL DEFAULT 'free',
+            ai_monthly_requests_cap INTEGER,
+            ai_monthly_tokens_cap INTEGER,
+            updated_at TEXT NOT NULL
         )
     """)
 
@@ -938,6 +1392,357 @@ async def remove_temp_channel(channel_id: int):
     await asyncio.to_thread(_remove_temp_channel_sync, channel_id)
 
 
+# --- FIRST-JOIN VC NOTIFICATION STATE ---
+# Sync helpers on purpose: the leave/rejoin path must clear and claim in event
+# order, otherwise a fast rejoin can see a stale row and skip its ping.
+def vc_get_notification(guild_id, channel_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT guild_id, channel_id, notifier_id, notified_at, updated_at "
+        "FROM vc_notifications WHERE guild_id = ? AND channel_id = ?",
+        (guild_id, channel_id),
+    ).fetchone()
+    conn.close()
+    return row
+
+
+def vc_claim_notification(guild_id, channel_id, notifier_id=None):
+    """Record a first-join ping; False when this VC was already recorded."""
+    now = datetime.datetime.now(_config.IST).isoformat()
+    conn = db_connect()
+    cursor = conn.execute(
+        "INSERT OR IGNORE INTO vc_notifications "
+        "(channel_id, guild_id, notifier_id, notified_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (channel_id, guild_id, notifier_id, now, now),
+    )
+    claimed = cursor.rowcount == 1
+    conn.commit()
+    conn.close()
+    return claimed
+
+
+def vc_clear_notification(guild_id, channel_id):
+    conn = db_connect()
+    conn.execute(
+        "DELETE FROM vc_notifications WHERE guild_id = ? AND channel_id = ?",
+        (guild_id, channel_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def vc_reconcile_guild_notifications(guild_id, occupied_channel_ids):
+    """Make a guild's rows exactly match its occupied eligible VCs."""
+    occupied = sorted(set(occupied_channel_ids))
+    now = datetime.datetime.now(_config.IST).isoformat()
+    conn = db_connect()
+    conn.execute("DELETE FROM vc_notifications WHERE guild_id = ?", (guild_id,))
+
+    if occupied:
+        conn.executemany(
+            "INSERT OR REPLACE INTO vc_notifications "
+            "(channel_id, guild_id, notifier_id, notified_at, updated_at) "
+            "VALUES (?, ?, NULL, NULL, ?)",
+            [(channel_id, guild_id, now) for channel_id in occupied],
+        )
+
+    conn.commit()
+    conn.close()
+
+
+# --- VC FRIEND PINGS ---
+def _add_vc_friend_sync(guild_id, user_id, friend_id):
+    now = datetime.datetime.now(_config.IST).isoformat()
+    conn = db_connect()
+    cursor = conn.execute(
+        "INSERT OR IGNORE INTO vc_friends "
+        "(guild_id, user_id, friend_id, created_at) VALUES (?, ?, ?, ?)",
+        (guild_id, user_id, friend_id, now),
+    )
+    added = cursor.rowcount == 1
+    conn.commit()
+    conn.close()
+    return added
+
+
+async def add_vc_friend(guild_id: int, user_id: int, friend_id: int) -> bool:
+    """Add one friend for a watcher; False when it already exists."""
+    return await asyncio.to_thread(
+        _add_vc_friend_sync, guild_id, user_id, friend_id
+    )
+
+
+def _remove_vc_friend_sync(guild_id, user_id, friend_id):
+    conn = db_connect()
+    cursor = conn.execute(
+        "DELETE FROM vc_friends "
+        "WHERE guild_id = ? AND user_id = ? AND friend_id = ?",
+        (guild_id, user_id, friend_id),
+    )
+    removed = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return removed
+
+
+async def remove_vc_friend(
+    guild_id: int, user_id: int, friend_id: int
+) -> bool:
+    """Remove one friend; False when it was not in the watcher's list."""
+    return await asyncio.to_thread(
+        _remove_vc_friend_sync, guild_id, user_id, friend_id
+    )
+
+
+def _list_vc_friends_sync(guild_id, user_id):
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT friend_id FROM vc_friends "
+        "WHERE guild_id = ? AND user_id = ? ORDER BY created_at",
+        (guild_id, user_id),
+    ).fetchall()
+    conn.close()
+    return [row[0] for row in rows]
+
+
+async def list_vc_friends(guild_id: int, user_id: int) -> list:
+    return await asyncio.to_thread(
+        _list_vc_friends_sync, guild_id, user_id
+    )
+
+
+def _get_watchers_for_friend_sync(guild_id, friend_id):
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT f.user_id, m.template "
+        "FROM vc_friends AS f "
+        "LEFT JOIN vc_friend_messages AS m "
+        "ON m.guild_id = f.guild_id AND m.user_id = f.user_id "
+        "WHERE f.guild_id = ? AND f.friend_id = ? "
+        "ORDER BY f.created_at",
+        (guild_id, friend_id),
+    ).fetchall()
+    conn.close()
+    return [(row[0], row[1]) for row in rows]
+
+
+async def get_watchers_for_friend(guild_id: int, friend_id: int) -> list:
+    """(watcher_user_id, custom_template) pairs for this guild only."""
+    return await asyncio.to_thread(
+        _get_watchers_for_friend_sync, guild_id, friend_id
+    )
+
+
+def _list_vc_watchers_sync(guild_id):
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT DISTINCT user_id FROM vc_friends "
+        "WHERE guild_id = ? ORDER BY user_id",
+        (guild_id,),
+    ).fetchall()
+    conn.close()
+    return [row[0] for row in rows]
+
+
+async def list_vc_watchers(guild_id: int) -> list:
+    """Distinct watcher user IDs that opted into friend pings in this guild."""
+    return await asyncio.to_thread(_list_vc_watchers_sync, guild_id)
+
+
+def _set_vc_friend_message_sync(guild_id, user_id, template):
+    conn = db_connect()
+    normalized = (template or "").strip()
+
+    if not normalized or normalized.lower() in ("default", "reset"):
+        conn.execute(
+            "DELETE FROM vc_friend_messages "
+            "WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+    else:
+        now = datetime.datetime.now(_config.IST).isoformat()
+        conn.execute(
+            "INSERT OR REPLACE INTO vc_friend_messages "
+            "(guild_id, user_id, template, updated_at) "
+            "VALUES (?, ?, ?, ?)",
+            (guild_id, user_id, normalized, now),
+        )
+
+    conn.commit()
+    conn.close()
+
+
+async def set_vc_friend_message(
+    guild_id: int, user_id: int, template: str = None
+) -> None:
+    """Store a watcher template; None/"default"/"reset" restores default."""
+    await asyncio.to_thread(
+        _set_vc_friend_message_sync, guild_id, user_id, template
+    )
+
+
+def _get_vc_friend_message_sync(guild_id, user_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT template FROM vc_friend_messages "
+        "WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id),
+    ).fetchone()
+    conn.close()
+
+    if row is None or not (row[0] or "").strip():
+        return _config.VC_FRIEND_DEFAULT_TEMPLATE
+
+    return row[0]
+
+
+async def get_vc_friend_message(guild_id: int, user_id: int) -> str:
+    return await asyncio.to_thread(
+        _get_vc_friend_message_sync, guild_id, user_id
+    )
+
+
+# --- ONBOARDING THREADS ---
+def _get_onboarding_thread_sync(guild_id, user_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT chat_thread_id, announce_thread_id "
+        "FROM onboarding_threads "
+        "WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id),
+    ).fetchone()
+    conn.close()
+    return row
+
+
+async def get_onboarding_thread(guild_id: int, user_id: int):
+    """(chat_thread_id, announce_thread_id) or None."""
+    return await asyncio.to_thread(
+        _get_onboarding_thread_sync, guild_id, user_id
+    )
+
+
+def _save_onboarding_thread_sync(
+    guild_id, user_id, chat_thread_id, announce_thread_id
+):
+    now = datetime.datetime.now(_config.IST).isoformat()
+    conn = db_connect()
+    conn.execute(
+        """
+        INSERT INTO onboarding_threads (
+            guild_id, user_id, chat_thread_id, announce_thread_id,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(guild_id, user_id) DO UPDATE SET
+            chat_thread_id = COALESCE(
+                excluded.chat_thread_id,
+                onboarding_threads.chat_thread_id
+            ),
+            announce_thread_id = COALESCE(
+                excluded.announce_thread_id,
+                onboarding_threads.announce_thread_id
+            ),
+            updated_at = excluded.updated_at
+        """,
+        (
+            guild_id,
+            user_id,
+            chat_thread_id,
+            announce_thread_id,
+            now,
+            now,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+async def save_onboarding_thread(
+    guild_id: int,
+    user_id: int,
+    chat_thread_id: int = None,
+    announce_thread_id: int = None,
+) -> None:
+    await asyncio.to_thread(
+        _save_onboarding_thread_sync,
+        guild_id,
+        user_id,
+        chat_thread_id,
+        announce_thread_id,
+    )
+
+
+def _delete_onboarding_thread_sync(guild_id, user_id):
+    conn = db_connect()
+    conn.execute(
+        "DELETE FROM onboarding_threads "
+        "WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+async def delete_onboarding_thread(guild_id: int, user_id: int) -> None:
+    await asyncio.to_thread(
+        _delete_onboarding_thread_sync, guild_id, user_id
+    )
+
+
+def _get_onboarding_thread_by_announce_sync(thread_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT guild_id, user_id FROM onboarding_threads "
+        "WHERE announce_thread_id = ?",
+        (thread_id,),
+    ).fetchone()
+    conn.close()
+    return row
+
+
+async def get_onboarding_thread_by_announce(thread_id: int):
+    """(guild_id, user_id) for a bot-announcement thread, or None."""
+    return await asyncio.to_thread(
+        _get_onboarding_thread_by_announce_sync, thread_id
+    )
+
+
+def _get_onboarding_thread_by_chat_sync(thread_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT guild_id, user_id FROM onboarding_threads "
+        "WHERE chat_thread_id = ?",
+        (thread_id,),
+    ).fetchone()
+    conn.close()
+    return row
+
+
+async def get_onboarding_thread_by_chat(thread_id: int):
+    """(guild_id, user_id) for a member's onboarding chat thread, or None."""
+    return await asyncio.to_thread(
+        _get_onboarding_thread_by_chat_sync, thread_id
+    )
+
+
+def _list_onboarding_threads_sync(guild_id):
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT user_id, chat_thread_id, announce_thread_id "
+        "FROM onboarding_threads WHERE guild_id = ? ORDER BY created_at",
+        (guild_id,),
+    ).fetchall()
+    conn.close()
+    return [tuple(row) for row in rows]
+
+
+async def list_onboarding_threads(guild_id: int) -> list:
+    return await asyncio.to_thread(
+        _list_onboarding_threads_sync, guild_id
+    )
+
+
 def _save_study_session_sync(
     user_id: int,
     seconds: float,
@@ -1109,6 +1914,109 @@ def mark_task_reminded(task_id: int, date_str: str):
     )
     conn.commit()
     conn.close()
+
+
+# --- PERSISTENT USER REMINDERS ---
+def create_task_reminder(
+    guild_id,
+    channel_id,
+    user_id,
+    task_text,
+    due_at,
+):
+    created_at = datetime.datetime.now(_config.IST).isoformat()
+    conn = db_connect()
+    cursor = conn.execute(
+        "INSERT INTO task_reminders "
+        "(guild_id, channel_id, user_id, task_text, created_at, due_at, "
+        "status) VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+        (guild_id, channel_id, user_id, task_text, created_at, due_at),
+    )
+    reminder_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return reminder_id
+
+
+def list_pending_task_reminders(guild_id, user_id):
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT id, task_text, created_at, due_at FROM task_reminders "
+        "WHERE guild_id = ? AND user_id = ? AND status = 'pending' "
+        "ORDER BY due_at",
+        (guild_id, user_id),
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def cancel_task_reminder(reminder_id, guild_id, user_id) -> bool:
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE task_reminders SET status = 'cancelled' "
+        "WHERE id = ? AND guild_id = ? AND user_id = ? "
+        "AND status = 'pending'",
+        (reminder_id, guild_id, user_id),
+    )
+    cancelled = cursor.rowcount == 1
+    conn.commit()
+    conn.close()
+    return cancelled
+
+
+def fetch_due_task_reminders(now_iso, limit=100):
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT id, guild_id, channel_id, user_id, task_text, due_at "
+        "FROM task_reminders WHERE status = 'pending' AND due_at <= ? "
+        "ORDER BY due_at LIMIT ?",
+        (now_iso, max(1, int(limit))),
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def mark_task_reminder_sent(reminder_id) -> bool:
+    """Atomically claim a pending reminder before delivery.
+
+    A False result means another tick/process already handled it. Claiming
+    before sending is what makes a duplicate ping impossible across
+    overlapping ticks or a restart.
+    """
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE task_reminders SET status = 'sent' "
+        "WHERE id = ? AND status = 'pending'",
+        (reminder_id,),
+    )
+    claimed = cursor.rowcount == 1
+    conn.commit()
+    conn.close()
+    return claimed
+
+
+def mark_task_reminder_failed(reminder_id) -> bool:
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE task_reminders SET status = 'failed' "
+        "WHERE id = ? AND status = 'sent'",
+        (reminder_id,),
+    )
+    failed = cursor.rowcount == 1
+    conn.commit()
+    conn.close()
+    return failed
+
+
+def get_task_reminder(reminder_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT id, guild_id, channel_id, user_id, task_text, created_at, "
+        "due_at, status FROM task_reminders WHERE id = ?",
+        (reminder_id,),
+    ).fetchone()
+    conn.close()
+    return row
 
 
 # --- KNOWLEDGE BASE DATA ACCESS (guild_id is always required) ---

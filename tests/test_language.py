@@ -1,4 +1,4 @@
-"""Offline tests for i-GENTIC's English-default / language-mirroring rules."""
+"""Offline tests for i-GENTIC's English-only reply policy."""
 
 import os
 import sys
@@ -53,13 +53,13 @@ def system_instruction_for(user_text, history=()):
 
 
 class TestLanguageRules(unittest.TestCase):
-    def test_english_input_defaults_to_english(self):
+    def test_english_input_gets_english_policy(self):
         instruction = system_instruction_for("Explain photosynthesis simply.")
 
         self.assertIn(app.ai_chat.DEFAULT_LANGUAGE_DIRECTIVE, instruction)
-        self.assertIn("clear, natural English", app.CHAT_SYSTEM_PROMPT)
+        self.assertIn("Always reply in clear, natural English", instruction)
 
-    def test_short_ambiguous_and_nonnlinguistic_input_defaults_to_english(self):
+    def test_short_ambiguous_and_nonnlinguistic_input_gets_english_policy(self):
         for text in ("hi", "hello", "ok", "hm", "🙂", "123", "😂", "print(1)"):
             with self.subTest(text=text):
                 instruction = system_instruction_for(text)
@@ -67,25 +67,28 @@ class TestLanguageRules(unittest.TestCase):
                     app.ai_chat.DEFAULT_LANGUAGE_DIRECTIVE, instruction
                 )
 
-    def test_hinglish_input_is_mirrored(self):
+    def test_hinglish_input_still_gets_english_policy(self):
         instruction = system_instruction_for("kya kar rahe ho?")
 
-        self.assertIn(app.ai_chat.HINGLISH_LANGUAGE_DIRECTIVE, instruction)
+        self.assertIn(app.ai_chat.DEFAULT_LANGUAGE_DIRECTIVE, instruction)
+        self.assertNotIn("Mirror the user's Hinglish", instruction)
 
-    def test_hindi_input_is_mirrored_in_script(self):
+    def test_hindi_input_still_gets_english_policy(self):
         instruction = system_instruction_for("तुम क्या कर रहे हो?")
 
-        self.assertIn(app.ai_chat.HINDI_LANGUAGE_DIRECTIVE, instruction)
+        self.assertIn(app.ai_chat.DEFAULT_LANGUAGE_DIRECTIVE, instruction)
+        self.assertNotIn("Devanagari", instruction)
 
-    def test_other_language_input_is_mirrored(self):
+    def test_other_language_input_still_gets_english_policy(self):
         instruction = system_instruction_for("¿Qué pasa?")
 
-        self.assertIn(app.ai_chat.OTHER_LANGUAGE_DIRECTIVE, instruction)
+        self.assertIn(app.ai_chat.DEFAULT_LANGUAGE_DIRECTIVE, instruction)
+        self.assertNotIn("Mirror the user's language", instruction)
 
-    def test_latest_message_wins_over_earlier_turns(self):
+    def test_latest_message_does_not_change_policy(self):
         hinglish_history = (
             {"role": "user", "content": "kya kar rahe ho?"},
-            {"role": "assistant", "content": "Main padhai kar raha hoon."},
+            {"role": "assistant", "content": "I am studying."},
         )
         english_instruction = system_instruction_for(
             "Please answer in English.", history=hinglish_history
@@ -102,16 +105,19 @@ class TestLanguageRules(unittest.TestCase):
             "ab kya padhu?", history=english_history
         )
         self.assertIn(
-            app.ai_chat.HINGLISH_LANGUAGE_DIRECTIVE, hinglish_instruction
+            app.ai_chat.DEFAULT_LANGUAGE_DIRECTIVE, hinglish_instruction
         )
 
-    def test_prompt_states_code_and_latest_message_rules(self):
-        prompt = app.CHAT_SYSTEM_PROMPT
+    def test_prompt_states_english_only_rule(self):
+        prompt = app.CHAT_SYSTEM_PROMPT.lower()
 
-        self.assertIn("Mirror the user's language and script", prompt)
-        self.assertIn("latest user message", prompt)
+        self.assertIn("always reply in clear, natural english", prompt)
+        self.assertIn("regardless of the language or script", prompt)
+        self.assertIn(
+            "do not mirror hinglish, hindi, or any other language", prompt
+        )
+        self.assertIn("even if the user asks for another language", prompt)
         self.assertIn("identifiers", prompt)
-        self.assertIn("too short, ambiguous, or non-linguistic", prompt)
 
     def test_custom_system_prompt_is_unchanged(self):
         messages = [
@@ -127,7 +133,8 @@ class TestLanguageRules(unittest.TestCase):
             app.generate_chat_reply(messages)
 
         self.assertEqual(
-            models.calls[0]["config"].system_instruction, "SYS PROMPT"
+            models.calls[0]["config"].system_instruction,
+            "SYS PROMPT",
         )
 
 

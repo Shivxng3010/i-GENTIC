@@ -13,6 +13,10 @@ active_bot = None
 # Config cache, keyed by guild_id.
 guild_config_cache = {}
 
+# Module enablement, keyed by guild_id. A missing entry means "load from DB".
+module_enabled_cache = {}
+module_mode_cache = {}
+
 # guild_id -> temporary-VC hub category_id (resolved at startup).
 temp_category_ids = {}
 

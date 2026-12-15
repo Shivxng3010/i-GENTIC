@@ -22,12 +22,17 @@ This checklist is for running one i-GENTIC bot instance per client. It does **no
 
 1. Create a Discord application and bot for the client; rotate its token and put it **only** in `.env.client-*`.
 2. Enable privileged intents: **Message Content** (reads `#bot-chat` messages, attachments, and prefix commands) and **Voice States** (study sessions).
-3. Invite the bot with the permissions it needs: send messages/embeds, read message history, mention `@everyone`, connect/move/disconnect in voice channels, and read message content.
+3. Invite the bot with the permissions it needs: send messages/embeds, read message history, mention `@everyone`, connect/move/disconnect in voice channels, and read message content. For onboarding threads, also grant **Manage Threads**, **Create Private Threads**, **Send Messages in Threads**, and **View Channel**. These must be effective in both onboarding parent channels (chat and announcements), so check for channel-level overrides.
 4. In the Discord Developer Portal, set:
    - Privacy Policy URL: `https://shivxng3010.github.io/i-gentic/legal/privacy.html`
    - Terms of Service URL: `https://shivxng3010.github.io/i-gentic/legal/terms.html`
    - Support server and documentation links are still placeholders in the published pages; update those before client rollout.
 5. Configure the client's channels in Discord with `/setup` (notification channel, temp VC hub, ignored/presence VCs, AI chat channels, reminder mode). Do not reuse operator channel IDs.
+6. Set up onboarding (optional, per client), in this order:
+   1. `/setup onboarding chat-channel` and `/setup onboarding announce-channel`. Both validate the bot's permissions and reject non-text channels.
+   2. `/setup onboarding enable`. New members get their private threads automatically after this.
+   3. `/setup onboarding backfill` for members who joined earlier. `enable` does not create their threads. Use `scope:watchers` first, and `scope:all confirm:true` only when needed.
+   4. `/setup onboarding status` and check that the Health field says "Permissions look good" and that Active threads stays well below 1000.
 
 ## 3. Secret hygiene and verification
 

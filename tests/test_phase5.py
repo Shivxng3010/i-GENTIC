@@ -415,6 +415,7 @@ class TestMultiInstance(unittest.TestCase):
 
 class TestConfiguredProGuilds(unittest.TestCase):
     PRO_GUILDS = (1538888634835673168, 1544032495895314595)
+    UNLIMITED_GUILD = 1544032495895314595
 
     def setUp(self):
         reset_all()
@@ -428,10 +429,12 @@ class TestConfiguredProGuilds(unittest.TestCase):
                 self.assertIn(guild_id, app.PRO_GUILD_IDS)
                 entitlement = app.get_entitlement(guild_id, 7001)
                 self.assertEqual(entitlement.tier, "pro")
-                self.assertEqual(
-                    entitlement.limits["ai_messages"],
-                    app.AI_DAILY_LIMIT_PRO,
+                expected = (
+                    None
+                    if guild_id in app.AI_UNLIMITED_GUILD_IDS
+                    else app.AI_DAILY_LIMIT_PRO
                 )
+                self.assertEqual(entitlement.limits["ai_messages"], expected)
 
     def test_unlisted_guild_stays_free(self):
         entitlement = app.get_entitlement(9999, 7001)
@@ -448,12 +451,35 @@ class TestConfiguredProGuilds(unittest.TestCase):
         ):
             for guild_id in self.PRO_GUILDS:
                 status = app.check_quota(7001, "ai_messages", guild_id)
-                self.assertEqual(status.limit, 5)
                 self.assertTrue(status.allowed)
+                expected = (
+                    0
+                    if guild_id in app.AI_UNLIMITED_GUILD_IDS
+                    else 5
+                )
+                self.assertEqual(status.limit, expected)
 
             self.assertEqual(
                 app.check_quota(7001, "ai_messages", 9999).limit, 2
             )
+
+    def test_unlimited_ai_guild_ignores_daily_cap(self):
+        with config_overrides(
+            INSTANCE_MODE="saas",
+            AI_DAILY_LIMIT_PRO=2,
+        ):
+            for _ in range(5):
+                app.record_usage(7001, "ai_messages", self.UNLIMITED_GUILD)
+
+            status = app.check_quota(
+                7001, "ai_messages", self.UNLIMITED_GUILD
+            )
+            self.assertTrue(status.allowed)
+
+            capped = app.check_quota(
+                7001, "ai_messages", self.PRO_GUILDS[0]
+            )
+            self.assertFalse(capped.allowed)
 
     def test_configured_pro_overrides_saved_free_tier(self):
         app.save_guild_config(

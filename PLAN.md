@@ -1,7 +1,7 @@
 # i-GENTIC — SaaS Roadmap & Execution Plan
 
-**Last updated:** 2026-11-30
-**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phase 6 implemented, PAWS verification pending.
+**Last updated:** 2026-12-15
+**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12 implemented locally; PAWS deployment & live verification pending.
 **Target:** Single-server study bot → public multi-server Discord SaaS.
 
 ---
@@ -9,8 +9,8 @@
 ## 1. Current State (verified)
 
 ### Files
-- Entrypoint: `D:\Desktop\discord-bots\bot.py` (bot setup, `setup_hook`, `on_ready`); `i_GENTIC.py` is a compatibility shim re-exporting the cogs-based API. All modules pass `python -m py_compile`.
-- Database: `D:\Desktop\discord-bots\bot_database.db`.
+- Entrypoint: `D:\Desktop\i-GENTIC\bot.py` (bot setup, `setup_hook`, `on_ready`); `i_GENTIC.py` is a compatibility shim re-exporting the cogs-based API. All modules pass `python -m py_compile`.
+- Database: `D:\Desktop\i-GENTIC\bot_database.db`.
 - Older unrelated copy: `C:\Users\Lenovo\OneDrive\Desktop\i-GENTIC_bot\i_GENTIC.py` — **do not use**.
 
 ### DB tables
@@ -77,7 +77,7 @@
 ### 0.1 Backup
 - Copy `i_GENTIC.py` → `i_GENTIC.py.bak_20261129`.
 - Copy `bot_database.db` → `bot_database.db.bak_20261129`.
-- Optionally initialize git in `D:\Desktop\discord-bots` for rollback.
+- Optionally initialize git in `D:\Desktop\i-GENTIC` for rollback.
 
 ### 0.2 Token rotation (manual, user)
 1. Discord Developer Portal → Applications → i-GENTIC → Bot → **Reset Token**.
@@ -121,7 +121,7 @@ __pycache__/
 ## 4. Phase 1 — Gemini, SQLite, Pagination, Persistent Views ✅
 
 **Completed 2026-11-29.** What shipped:
-- Gemini via `google-genai`; default model `gemini-3.5-flash-lite` (2.5-flash returns 404, 3.8-flash returns 503 on the operator's key). Hinglish error mapping for 400/401/403/404/429/500/503.
+- Gemini via `google-genai`; default model `gemini-3.5-flash-lite` (2.5-flash returns 404, 3.8-flash returns 503 on the operator's key). English error guidance for 400/401/403/404/429/500/503.
 - `db_connect()` + WAL + `busy_timeout`; actual direct-connect count was **17**, not 19.
 - Absolute `DB_PATH` next to the script, `IGENTIC_DB_PATH` override for tests.
 - 25-task pagination with `Page i/n`, multi-message refs, and per-page re-render.
@@ -143,7 +143,7 @@ __pycache__/
   - Return `response.text`; validate non-empty.
 - Update `on_message` error handling:
   - Replace `requests.HTTPError` with Gemini `APIError` (or catch both during transition).
-  - Map 401/403/404/429 to Hinglish guidance.
+  - Map 401/403/404/429 to English guidance.
 - Remove `CHAT_MODEL = "gpt-6-astra"`, `CHAT_API_KEY`, OpenAI endpoint.
 - Keep `CHAT_SYSTEM_PROMPT` and 12-message history cap.
 
@@ -332,7 +332,7 @@ Per-guild state:
 - `ai_usage` table with `(user_id, usage_date)` PK; `AI_DAILY_LIMIT` default 15 (env). Count checked before the AI call, incremented only on success, limit reply shows IST-midnight reset time; rows older than 30 days cleaned on startup.
 - Multimodal AI chat: up to 3 images/message, `image/png|jpeg|webp|gif`, 4 MB each, via `Part.from_bytes`; image-only messages get an empty-caption fallback. Images are used for the triggering message only and never stored in `chat_histories`; an image call counts as one usage.
 - Human-to-human replies in AI chat channels are ignored before any AI call, so side-banter does not consume quota.
-- Transient Gemini 503/overload gets two short retries (1s, 2s) before the Hinglish overloaded message; non-transient errors fail immediately. Usage increments only after a successful generation.
+- Transient Gemini 503/overload gets two short retries (1s, 2s) before the English overloaded message; non-transient errors fail immediately. Usage increments only after a successful generation.
 - `tests/test_phase3.py`: 26 offline tests; full suite is 68 passing tests.
 
 ### 6.1 Hybrid commands
@@ -382,7 +382,7 @@ CREATE TABLE IF NOT EXISTS ai_usage (
 - `split_chat_messages` builds one user `Content` with a text part plus `types.Part.from_bytes(data=..., mime_type=...)` for each image. Empty caption falls back to `What's in this image?` (or `What's in these images?` for multiple).
 - Images apply to the triggering message only; `chat_histories` keeps text-only dicts. One image message = one AI usage count.
 - `is_human_reply(message, bot_id)` ignores replies whose target is another human (or cannot be resolved), preventing side-banter from consuming the 15/day quota.
-- `generate_chat_reply` retries transient Gemini 503/overload errors twice with 1s then 2s backoff before re-raising for the normal Hinglish guidance. `ai_usage` is incremented only after a successful response.
+- `generate_chat_reply` retries transient Gemini 503/overload errors twice with 1s then 2s backoff before re-raising for the normal English guidance. `ai_usage` is incremented only after a successful response.
 
 ---
 
@@ -495,7 +495,101 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 
 ---
 
-## 10. Risks & Gotchas
+## 10. Phase 7 — Reliable VC First-Join Notifications (implemented; live verification pending)
+
+**Status 2026-12-11:** code and offline tests in place; not yet verified against live Discord reconnects.
+
+- `cogs/voice.py` derives the first join from the cached non-bot member count of the destination VC (`0 -> 1`, excluding the event member), not from the in-memory `study_vc_members` flag alone. `sync_vc_notification_state()` runs before the ignored-VC/hub early returns, so moving from a normal VC to the hub or an ignored VC clears occupancy correctly.
+- Persisted state: `vc_notifications` (one row per notified VC, `channel_id` PK + `guild_id`) in `db.py`. `vc_claim_notification` uses `INSERT OR IGNORE` before sending, so duplicate gateway events or a reconnect cannot double-ping. `vc_clear_notification` runs on the last non-bot leave and on channel delete. Helpers are synchronous on purpose so leave-then-rejoin keeps event ordering.
+- Restart reconcile: `on_ready` seeds `study_vc_members` and then calls `VoiceCog.reconcile_notifications()`, which marks every occupied eligible VC in `vc_notifications` and deletes rows for channels that emptied while the bot was offline. A restart never re-pings an already-occupied VC.
+- Eligible channels: normal VCs and `presence_voice_ids` VCs. Skipped: temp category channels, `temp_hub_id`, and `ignored_voice_ids` (the ignored path still returns early for kick/session handling).
+- Logging: `notify_study_start` distinguishes unset `notification_channel_id`, missing channel, wrong channel type, missing `guild.me`, and missing permissions (names logged). Send failures catch `discord.Forbidden` at ERROR, other `discord.HTTPException` at WARNING with HTTP status/code, and unexpected exceptions via `logger.exception`; successes log an INFO audit line.
+- Tests: `tests/test_phase7.py` (12 tests) covers first join + row persistence, second join silence, last-leave cleanup, leave/rejoin, occupied/empty restart reconcile, presence/ignored/hub/temp rules, channel-resolution warnings, Forbidden/HTTPException logging, and guild isolation. Full suite: **125 tests passing**.
+
+---
+
+## 11. Phase 8 — Persistent reminders/timers (implemented; live check pending)
+
+**Status 2026-12-12:** code and offline tests in place; not yet verified live.
+
+- `db.py` adds `task_reminders` (`guild_id`, `channel_id`, `user_id`, `task_text`, `created_at`, `due_at`, `status`) with `idx_task_reminders_due (status, due_at)`. Statuses: `pending`, `sent` (claimed for delivery), `failed`, `cancelled`. Timestamps are IST ISO strings.
+- Helpers: `create_task_reminder`, `list_pending_task_reminders` (guild+user scoped, due order), `cancel_task_reminder` (owner/guild scoped, pending only), `fetch_due_task_reminders` (pending and `due_at <= now`, batch limit), `mark_task_reminder_sent` (atomic `pending -> sent` claim), `mark_task_reminder_failed` (`sent -> failed`), and `get_task_reminder` for diagnostics. All re-exported by `i_GENTIC.py`.
+- `cogs/reminders.py` (`ReminderCog`): `parse_duration` accepts bare minutes (`45`), `25m`, `2h`, `1h 30m`/`1h30m`, days (`2d`, `1d 4h`, `1d 2h 30m`), and `H:MM` (`1:30`, `0:45`), rejecting empty/zero/negative/invalid input and capping at `MAX_DURATION_MINUTES` (one year). `/remind add|at|list|cancel` are guild-only, ephemeral, and per-user; cancel cannot touch another user's or guild's row.
+- `/remind at date time task` supports absolute reminders in IST: date `YYYY-MM-DD` or `DD-MM-YYYY` (e.g. `30-10-2027`), `today`, or `tomorrow`; time `HH:MM` in 24-hour format (e.g. `00:00`). Past/equal times and dates more than one year ahead are rejected. The command hints explicitly show both date formats and the 24-hour time requirement. `/remind list` and `cancel` work for both relative and absolute reminders.
+- Delivery: the `process_reminders` loop runs every 15 seconds, backed by testable `process_due_reminders_once()`. It claims each row with `mark_task_reminder_sent` **before** sending, so overlapping ticks or a restart cannot double-fire. It posts in the originating channel, pings the user, and falls back to DM when the channel is missing, deleted, or `Forbidden`; if both fail the row becomes `failed`. `AllowedMentions(users=True, roles=False, everyone=False)` plus escaped task text prevents `@everyone`/`@here` injection.
+- Restart recovery: overdue `pending` rows are delivered on the next tick; claimed/sent rows are never reposted. The loop is started from the cog's `on_ready` listener (`is_running()` guard) and cancelled in `cog_unload`.
+- Tests: `tests/test_phase8.py` (26 tests) covers parser forms (minutes/hours/days/H:MM), absolute date/time parsing and validation (ISO and DD-MM-YYYY, invalid day/month/year), create/list/order/scoping, owner-scoped cancel, atomic claim, due firing, duplicate suppression, overdue restart recovery, future and cancelled exclusion, channel `Forbidden` + missing-channel DM fallbacks, total-failure `failed`, the `/remind at` command callback, and the `/remind` command tree. Full suite: **151 tests passing**.
+
+---
+
+## 12. Phase 9 — Per-guild SON meme pools (implemented; live check pending)
+
+**Status 2026-12-12:** code and offline tests in place; not yet verified live.
+
+- Storage: `assets/son_memes/<guild_id>/normal/` and `assets/son_memes/<guild_id>/error/`. Each guild owns independent pools; DMs (`guild_id is None`) and missing/empty folders are skipped without failing the message. Uploaded assets are gitignored.
+- `son_meme_pools.py` (self-contained, injectable RNG):
+  - `guild_pool_dir(guild_id, pool, root_dir="assets/son_memes")` — allowlisted pools only (`normal`, `error`); relative roots resolve against the project root, not CWD.
+  - `init_guild_son_pools(guild_id, root_dir=...)` — creates both folders idempotently.
+  - `pick_normal_son_meme(guild_id, root_dir=..., odds=30, rng=None)` — `rng.randrange(30) == 0`, then a random valid image as `discord.File`; miss → `None`.
+  - `pick_error_son_meme(guild_id, root_dir=..., rng=None)` — no roll; always one valid `error` image when available.
+  - `count_pool_images(...)` — diagnostics for `/son_pool status` and tests.
+  - `list_pool_files(...)`, `resolve_pool_file(...)`, `remove_pool_file(...)`, `clear_pool_files(...)` — safe pool management; preview/delete resolve one file and reject path separators, traversal, symlinks outside the pool, and missing files.
+  - Validity: `.png/.jpg/.jpeg/.webp/.gif`, `size > 0`, regular files. Pickers never raise (missing folder, deleted-in-race file, `OSError` → `None` + warning).
+- `cogs/son_memes.py`: `/son_pool` group (`guild_only`, `default_permissions=manage_guild` plus runtime `manage_guild` check):
+  - `init` creates both pools for the current guild.
+  - `add pool:<normal|error> image:<attachment>` validates extension and `MAX_SON_MEME_BYTES` (8 MiB), reads the attachment, writes via `asyncio.to_thread`, and picks a unique filename on collisions.
+  - `status` shows both counts and the 1-in-30 normal-reply odds.
+  - `list pool:<normal|error>` shows stored filenames (20 per page, long names truncated).
+  - `show pool:<normal|error> name:<file>` previews one stored file as an ephemeral attachment; missing/invalid names are reported without crashing.
+  - `remove pool:<normal|error> name:<file>` deletes one file by exact name; missing/invalid names are reported without crashing.
+  - `clear pool:<normal|error> confirm:<true>` deletes every file in the chosen pool; without `confirm:true` it cancels and changes nothing.
+  - `test` sends the real generic AI error text (`AI_ERROR_FALLBACK_TEXT`, shared with the AI chat handler) as a normal channel message with a random `error`-pool meme, for live testing without calling Gemini or spending quota. Empty pool still sends the error text.
+- AI chat integration (`cogs/ai_chat.py`): `send_reply(text, *, error=False, file=_UNSET)` picks from the matching pool. Normal answers roll once per response and attach only to the first 1900-char chunk; `/reset` uses the normal pool. Error/guidance messages (missing key, busy, skipped images, quota, API error, generic failure) always use the error pool. On `discord.HTTPException` the file is closed and the text is retried without an attachment, so replies never fail because of the feature.
+- Tests: `tests/test_phase9.py` (34 tests) covers guild isolation, pool path validation/traversal, invalid/empty file filtering, deterministic 1-in-30 hit/miss, error-pool always-attach without `randrange`, missing/empty/DM fallbacks, `/son_pool init/add/status/test/list/show/remove/clear`, non-admin/DM rejection, and the command tree. Full suite: **185 tests passing**.
+
+### 12.1 English-only bot copy
+- Every user-facing bot message is English: AI replies, Gemini errors, quota/busy/image notices, `/kb`, `/setup`, `/remind`, `/plan`, `/mystats`, `/leaderboard`, voice session DMs, and `/son_pool`.
+- `CHAT_SYSTEM_PROMPT` and `DEFAULT_LANGUAGE_DIRECTIVE` require English regardless of the user's language; Hinglish/Hindi mirroring was removed.
+- `tests/test_language.py` verifies the policy for English, Hinglish, Hindi, and other-script inputs. Full suite: **185 tests passing**.
+
+### 12.2 Phase 10 — Normal-chat KB replies (implemented locally; not deployed)
+- `cogs/knowledge.py`: a mention/reply listener answers guild KB questions anywhere outside the configured AI chat channels. A mention without a KB match replies with `ABSTAIN_TEXT` instead of guessing.
+- `cogs/ai_chat.py`: configured AI chat channels get the guild KB context injected, so normal chat answers stay grounded in the same per-guild documents.
+- Replies stay guild-scoped: retrieval never crosses server boundaries.
+- Tests: `tests/test_phase10.py` (17 tests) covers mention/reply handling, abstention, channel exclusion, and guild isolation.
+
+### 12.3 Phase 11 — Per-guild VC friend pings (implemented locally; not deployed)
+**Status 2026-12-14:** code and offline tests in place; replaces the old `@everyone` join ping and is not yet live.
+
+- `db.py`: `vc_friends (guild_id, user_id, friend_id, created_at)` with PK `(guild_id, user_id, friend_id)` and index `(guild_id, friend_id)`; `vc_friend_messages (guild_id, user_id, template, updated_at)` with PK `(guild_id, user_id)`. Async helpers: `add_vc_friend`, `remove_vc_friend`, `list_vc_friends`, `get_watchers_for_friend`, `set_vc_friend_message`, `get_vc_friend_message`; all scoped by `guild_id` and `user_id`.
+- `cogs/voice.py`: `render_vc_friend_message()` substitutes `{user}`/`{user_that_added_friend}`, `{friend}`/`{your_friend}`, and `{channel}`/`{link_of_voice_channel}` with plain `str.replace`, so stray braces never raise; it prepends the watcher mention when the template omits it.
+- Commands: `/friend_add`, `/remove_friend`, `/friend_list`, `/friend_ping_message` (guild-only, ephemeral, per-user). Self and bots are rejected; duplicate adds are idempotent; `default`/`reset` restores the default (`{user} {friend} is in {channel}, you can also join the VC!`); custom templates are capped at `VC_FRIEND_MESSAGE_MAX_CHARS` (400) and get `{user}` prepended when missing.
+- `notify_study_start()` claims the persisted occupancy row first, then looks up only `(guild_id, friend_id)` watchers. It skips the joining member and watchers already in the same VC, sends one message per watcher, and never falls back to another guild.
+- Mentions are restricted per message with `discord.AllowedMentions(users=[watcher], everyone=False, roles=False)`: only the watcher is pinged, and `@everyone`/`@here`, roles, or a custom `{friend}` mention cannot notify anyone else.
+- With no watchers the join is silent; the occupancy claim remains until the last human leaves, matching the existing leave/rejoin clearing path.
+- Tests: `tests/test_phase11.py` (27 tests) covers DB idempotency and guild/user scoping, template defaults/reset/aliases/stray braces, command validation and DM refusal, multi-watcher pings, same-VC and no-watcher silence, claim-once behavior, watcher-only mention filtering, and custom `@everyone` blocking. Full suite: **230 tests passing**.
+
+### 12.4 Phase 12 — Per-member onboarding threads, backfill & bulk cleanup (implemented locally; ready for PAWS)
+**Status 2026-12-15:** code and offline tests in place; full suite passing.
+
+- Two parent text channels are configured per guild with `/setup onboarding chat-channel` and `/setup onboarding announce-channel`; `/setup onboarding enable|disable|status|backfill|remove-members|remove-all` controls the feature. Both parents and the bot's `View Channel`, `Manage Threads`, `Create Private Threads`, `Send Messages in Threads`, and `Read Message History` permissions are validated before enabling or backfilling. Private threads work on unboosted (Level 0) servers; no Boost Level 2 gate is enforced.
+- On join, `onboarding_threads.ensure_onboarding_threads()` (guarded by `_CREATING` to prevent duplicate pairs on rapid events, with optional `send_welcome`) creates two private threads under those parents: `<name> • Chat` (member can send; 3-day auto-archive) and `<name> • Announcements` (member is read-only and thread is `locked`; 7-day auto-archive). The bot gets an explicit allow and `@everyone` gets an explicit send deny. Bots are skipped on join.
+- Staff do not get explicit thread adds. Staff with **Manage Threads** can see private threads and admins/owner can always see them, matching Discord's private-thread visibility model (staff with Manage Threads can override the lock).
+- Rejoins reuse the persisted thread IDs, unarchive them, and re-add the member. Leaves archive both threads without deleting history or DB rows. Notification paths do not call `ensure_onboarding_threads()` — thread creation happens only on join/rejoin and backfill.
+- `send_member_thread_message(bot, guild_id, user_id, content, *, thread="announce", view=None)` handles thread delivery and ensures a member mention with `AllowedMentions(users=[member], everyone=False, roles=False)`:
+  - **Friend VC pings (`cogs/voice.py`):** route with `thread="chat"` into the watcher's existing join-time `• Chat` thread. If the thread is missing, the ping is skipped with a debug log (no recreation, no public-channel or DM fallback).
+  - **Other automatic events (`cogs/voice.py`, `cogs/reminders.py`, `cogs/planner.py`):** use the default `thread="announce"` path and keep their existing channel/DM fallback when unavailable.
+- **Thread-scoped AI chat (`cogs/ai_chat.py`):** `is_ai_chat_allowed()` allows Gemini replies inside a member's own `• Chat` thread (verified via `is_member_chat_thread()`), keeping history keyed per `(channel_id, user_id)` and ignoring staff/other users in that thread as well as `• Announcements`.
+- **Cap-aware backfill (`onboarding_backfill.py`):** `/setup onboarding backfill` supports `watchers` (default), `all` (`confirm:true`), and `member` (`member:@user`), respecting Discord's 1,000 active-thread cap with a 50-thread headroom buffer (`1000 - active_threads - 50`), ordering watchers first then newest joins, saving rows incrementally without welcome spam, and sending DM progress/summary. `/setup onboarding status` also displays current active threads against the cap.
+- **Bulk removal (`onboarding_threads.py`, `cogs/setup.py`):**
+  - `/setup onboarding remove-members` (`member1`–`member10`, `confirm:true`) deletes both registered threads for selected members and removes their DB rows (cleaning DB rows if already missing on Discord, and retaining DB records on deletion errors for retry).
+  - `/setup onboarding remove-all` (`confirm:true`) runs a background purge of all registered onboarding threads in the guild (leaving unregistered/stray threads untouched), temporarily pausing `onboarding_enabled` during the purge and restoring its previous state on completion with DM progress/summary.
+- `cogs/onboarding.py` handles `on_member_join`, `on_member_remove`, and blocks member slash commands inside `• Announcements` via a tree `interaction_check`; persistent task-view buttons still work because they are component interactions.
+- Tests: `tests/test_phase12.py` (58 tests) covers DB helpers, setup/enable/backfill/remove commands (including Level 0 servers, cap-pending handling, missing-thread cleanup, failure retention, and purge state restoration), duplicate-safe thread creation, read-only overwrites/lock, rejoin/leave lifecycle, chat vs. announce delivery, watcher listing, and backfill ordering/idempotency. `tests/test_phase7.py` and `tests/test_phase11.py` cover chat-thread friend-ping routing, archived unarchiving, missing-thread skip, and error logging. Full suite: **289 tests passing**.
+
+---
+
+## 13. Risks & Gotchas
 
 1. **Token leak:** rotate before anything public; never commit `.env`.
 2. **DM spam:** public default `once`; `repeat` only opt-in; 36 DMs/task can trigger reports.
@@ -509,10 +603,11 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 10. **Multi-server config:** missing config must not crash; use safe defaults.
 11. **Current server regression:** auto-seed must run before removing old constants.
 12. **Discord verification:** prepare legal pages early.
+13. **SON meme storage:** uploads live on the host filesystem; ephemeral hosting wipes them on redeploy — mount persistent storage or re-upload after deploys.
 
 ---
 
-## 11. Verification Checklist (per phase)
+## 14. Verification Checklist (per phase)
 
 - `python -m py_compile i_GENTIC.py`
 - Import test (bot.run guarded by `__main__`).
@@ -524,12 +619,14 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
   - Camera pause/resume/kick
   - Leaderboard per-server
   - `!plan` + checklist + DM reminders + tick sync
+  - `/remind add|list|cancel` + due ping + DM fallback + restart backlog
+  - `/son_pool init|add|status|test|list|show|remove|clear` + normal/error attachment behavior
 - New phase-specific tests (see each phase).
 - Backup before each phase.
 
 ---
 
-## 12. Open Questions / Pending Confirmations
+## 15. Open Questions / Pending Confirmations
 
 - [x] Token rotated by user? — **confirmed done 2026-11-29** (see §0.2).
 - [ ] Billing provider: Discord App Subscriptions vs Razorpay? — **deferred**; provider and `premium`/`premium_until` schema to be decided later (§8.3).
@@ -543,7 +640,7 @@ Legal pages are live at the §8.2 URLs and configured in the Discord Developer P
 
 ---
 
-## 13. How to Resume After Context Loss
+## 16. How to Resume After Context Loss
 
 1. Read this file.
 2. Check which phase is complete by inspecting code/DB.

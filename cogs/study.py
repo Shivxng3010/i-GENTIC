@@ -1,10 +1,13 @@
-"""Study cog: personal stats and the per-server leaderboard."""
+"""Study cog: personal stats, leaderboard, and the /study group."""
 
 import asyncio
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
+import modules_runtime
+from command_groups import study_group
 from db import db_connect, get_user_stats
 
 
@@ -17,18 +20,25 @@ def format_time(seconds: float) -> str:
 class StudyCog(commands.Cog):
     """Study statistics and leaderboard commands."""
 
-    @commands.hybrid_command(
-        name="mystats",
-        aliases=["stats", "hours"],
+    def __init__(self, bot):
+        self.bot = bot
+
+    @study_group.command(
+        name="stats",
         description="Show your verified study statistics.",
     )
-    async def mystats(self, ctx):
-        today_s, week_s, month_s, total_s = await get_user_stats(ctx.author.id)
+    @modules_runtime.require_module("study.stats")
+    @app_commands.guild_only()
+    async def stats(self, interaction: discord.Interaction):
+        today_s, week_s, month_s, total_s = await get_user_stats(
+            interaction.user.id
+        )
 
         embed = discord.Embed(
             title="📊 Your Study Statistics",
             description=(
-                f"Verified study report for **{ctx.author.display_name}**:"
+                f"Verified study report for "
+                f"**{interaction.user.display_name}**:"
             ),
             color=discord.Color.blue(),
         )
@@ -54,22 +64,23 @@ class StudyCog(commands.Cog):
             inline=False,
         )
 
-        await ctx.send(embed=embed)
+        await interaction.response.send_message(embed=embed)
 
-
-    @commands.hybrid_command(
+    @study_group.command(
         name="leaderboard",
-        aliases=["lb"],
         description="Show this server's study leaderboard.",
     )
-    async def leaderboard(self, ctx):
-        if ctx.guild is None:
-            await ctx.send(
-                "❌ Ye command sirf server ke andar chal sakta hai."
+    @modules_runtime.require_module("study.stats")
+    @app_commands.guild_only()
+    async def leaderboard(self, interaction: discord.Interaction):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "❌ This command can only be used inside a server.",
+                ephemeral=True,
             )
             return
 
-        guild = ctx.guild
+        guild = interaction.guild
 
         def _fetch_leaderboard(guild_id: int):
             conn = db_connect()
@@ -152,12 +163,12 @@ class StudyCog(commands.Cog):
             embed = discord.Embed(
                 title=title,
                 description=(
-                    "Is server me abhi tak koi valid 30+ minute "
-                    "study session record nahi hui."
+                    "This server has no valid 30+ minute "
+                    "study sessions recorded yet."
                 ),
                 color=discord.Color.gold(),
             )
-            await ctx.send(embed=embed)
+            await interaction.response.send_message(embed=embed)
             return
 
         # Embed description 4096 characters tak allowed hai. Saare
@@ -195,8 +206,14 @@ class StudyCog(commands.Cog):
 
             embed.set_footer(text=footer)
 
-            await ctx.send(embed=embed)
+            if page_index == 0:
+                await interaction.response.send_message(embed=embed)
+            else:
+                await interaction.followup.send(embed=embed)
 
 
 async def setup(bot):
     await bot.add_cog(StudyCog(bot))
+
+    if bot.tree.get_command("study") is None:
+        bot.tree.add_command(study_group)

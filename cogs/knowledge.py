@@ -17,17 +17,20 @@ from google.genai import types
 from google.genai.errors import APIError
 
 import config
+import modules_runtime
 import state
 from cogs.ai_chat import (
+    bot_user_id,
     generate_chat_reply,
     get_gemini_client,
     language_instruction_for,
-    latest_user_text,
 )
+from command_groups import interaction_context
 from db import (
     check_quota,
     feature_limit,
     get_entitlement,
+    get_guild_config,
     kb_clear_guild,
     kb_delete_document,
     kb_document_counts,
@@ -246,6 +249,72 @@ async def retrieve(guild_id, question):
     return scored[: config.RAG_TOP_K]
 
 
+def build_context_block(hits, titles):
+    """Retrieved hits -> (CONTEXT text, {label: chunk_id} aliases)."""
+    lines = []
+    aliases = {}
+
+    for index, (score, chunk_id, doc_id, text) in enumerate(hits, start=1):
+        source = titles.get(doc_id, "document")
+        lines.append(f"[A{index}] (source: {source})\n{text}")
+        aliases[f"A{index}"] = chunk_id
+
+    return "\n\n".join(lines), aliases
+
+
+def grounded_system_prompt(question):
+    """System prompt for KB-grounded answers, constrained to the context."""
+    return (
+        "Answer the user's question using ONLY the CONTEXT provided. "
+        "Do not use outside knowledge. If the context is insufficient, "
+        "reply exactly: \"" + ABSTAIN_TEXT + "\". "
+        "Cite evidence with the short labels like [A1] that appear in "
+        "the context.\n\n"
+        + language_instruction_for(question)
+    )
+
+
+async def kb_context_for(guild_id, question):
+    """Guild-scoped KB context for a chat message, or None.
+
+    The lookup is strictly per-guild: a missing/empty KB for this guild
+    returns None instead of falling back to any other server's documents.
+    """
+    question = (question or "").strip()
+
+    if guild_id is None or not question:
+        return None
+
+    try:
+        _, chunk_count = await asyncio.to_thread(
+            kb_document_counts, guild_id
+        )
+    except Exception as error:
+        logger.warning("KB count lookup failed: %s", error)
+        return None
+
+    if not chunk_count:
+        return None
+
+    try:
+        hits = await retrieve(guild_id, question)
+    except APIError as error:
+        logger.warning("KB retrieval failed: %s", error)
+        return None
+    except Exception as error:
+        logger.warning("KB retrieval crashed: %s", error)
+        return None
+
+    if not hits:
+        return None
+
+    titles = {
+        row[0]: row[1]
+        for row in await asyncio.to_thread(kb_get_documents, guild_id)
+    }
+    return build_context_block(hits, titles)
+
+
 class KnowledgeCog(commands.Cog):
     """Server-scoped knowledge base and grounded question answering."""
 
@@ -253,23 +322,137 @@ class KnowledgeCog(commands.Cog):
         name="kb",
         description="Manage this server's knowledge base.",
         guild_only=True,
+        default_permissions=discord.Permissions(manage_guild=True),
     )
 
     def __init__(self, bot):
         self.bot = bot
 
+    @commands.Cog.listener()
+    async def on_message(self, message):
+        """Answer KB questions in normal chat when the bot is addressed."""
+        if message.author.bot or getattr(message, "webhook_id", None):
+            return
+
+        # KBs are per-guild; DMs have no guild scope to search.
+        if message.guild is None:
+            return
+
+        if not modules_runtime.is_module_enabled(
+            message.guild.id, "ai.knowledge"
+        ):
+            return
+
+        ctx = await self.bot.get_context(message)
+
+        # Prefix commands (including hybrid /ask) stay with the command layer.
+        if ctx.prefix is not None:
+            return
+
+        bot_id = bot_user_id()
+
+        if not self._is_direct_question(message, bot_id):
+            return
+
+        guild_config = get_guild_config(message.guild.id)
+
+        # Configured chat channels already answer via AIChatCog, which gets
+        # the same guild-scoped KB context; skip to avoid double replies.
+        if message.channel.id in guild_config.chat_channel_ids:
+            return
+
+        question = self._strip_bot_mentions(message.content, bot_id).strip()
+
+        if not question:
+            return
+
+        kb = await kb_context_for(message.guild.id, question)
+
+        if kb is None:
+            await self._reply_kb(message, ABSTAIN_TEXT)
+            return
+
+        context, aliases = kb
+        messages = [
+            {"role": "system", "content": grounded_system_prompt(question)},
+            {
+                "role": "user",
+                "content": f"CONTEXT:\n{context}\n\nQUESTION:\n{question}",
+            },
+        ]
+
+        try:
+            answer = await asyncio.to_thread(generate_chat_reply, messages)
+        except APIError as error:
+            logger.warning("KB chat answer failed: %s", error)
+            return
+        except Exception as error:
+            logger.warning("KB chat answer crashed: %s", error)
+            return
+
+        state.kb_aliases[(message.guild.id, message.author.id)] = aliases
+        await self._reply_kb(message, answer)
+
+    @staticmethod
+    def _is_direct_question(message, bot_id):
+        if bot_id is None:
+            return False
+
+        for user in getattr(message, "mentions", ()) or ():
+            if getattr(user, "id", None) == bot_id:
+                return True
+
+        reference = getattr(message, "reference", None)
+
+        if reference is None:
+            return False
+
+        resolved = getattr(reference, "resolved", None)
+        author = getattr(resolved, "author", None) if resolved is not None else None
+
+        if author is None:
+            author = getattr(message, "referred_user", None)
+
+        return getattr(author, "id", None) == bot_id
+
+    @staticmethod
+    def _strip_bot_mentions(text, bot_id):
+        value = text or ""
+
+        if bot_id is not None:
+            value = value.replace(f"<@{bot_id}>", " ")
+            value = value.replace(f"<@!{bot_id}>", " ")
+
+        return re.sub(r"<@!?\d+>", " ", value)
+
+    @staticmethod
+    async def _reply_kb(message, text):
+        chunks = [
+            text[index:index + 1900]
+            for index in range(0, len(text), 1900)
+        ]
+
+        for index, chunk in enumerate(chunks):
+            if index == 0:
+                await message.reply(
+                    chunk,
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                await message.channel.send(chunk)
+
     async def _require_guild(self, interaction):
         if interaction.guild is None:
             await interaction.response.send_message(
-                "❌ Ye command sirf server ke andar chal sakta hai.",
+                "❌ This command can only be used inside a server.",
                 ephemeral=True,
             )
             return None
 
         if not interaction.user.guild_permissions.manage_guild:
             await interaction.response.send_message(
-                "❌ Sirf Manage Server permission wale members ye command "
-                "use kar sakte hain.",
+                "❌ You need the Manage Server permission to use this command.",
                 ephemeral=True,
             )
             return None
@@ -295,6 +478,7 @@ class KnowledgeCog(commands.Cog):
         attachment="Optional .txt/.md attachment.",
     )
     @app_commands.guild_only()
+    @modules_runtime.require_module("ai.knowledge")
     async def kb_add(
         self,
         interaction: discord.Interaction,
@@ -311,7 +495,7 @@ class KnowledgeCog(commands.Cog):
 
         if not title:
             await interaction.response.send_message(
-                "❌ Title zaroori hai.", ephemeral=True
+                "❌ A title is required.", ephemeral=True
             )
             return
 
@@ -322,14 +506,15 @@ class KnowledgeCog(commands.Cog):
 
             if not name.endswith((".txt", ".md", ".markdown")):
                 await interaction.response.send_message(
-                    "❌ Sirf .txt / .md attachments support hote hain.",
+                    "❌ Only .txt and .md attachments are supported.",
                     ephemeral=True,
                 )
                 return
 
             if attachment.size > config.RAG_MAX_DOC_BYTES:
                 await interaction.response.send_message(
-                    f"❌ File {config.RAG_MAX_DOC_BYTES} bytes se choti honi chahiye.",
+                    "❌ The file must be "
+                    f"{config.RAG_MAX_DOC_BYTES} bytes or smaller.",
                     ephemeral=True,
                 )
                 return
@@ -340,20 +525,21 @@ class KnowledgeCog(commands.Cog):
             except Exception as error:
                 logger.warning("Could not read KB attachment: %s", error)
                 await interaction.response.send_message(
-                    "❌ Attachment padhi nahi ja saki.", ephemeral=True
+                    "❌ Could not read the attachment.", ephemeral=True
                 )
                 return
 
         if not raw_text:
             await interaction.response.send_message(
-                "❌ Text ya attachment do mein se ek zaroori hai.",
+                "❌ Provide either text or an attachment.",
                 ephemeral=True,
             )
             return
 
         if len(raw_text.encode("utf-8")) > config.RAG_MAX_DOC_BYTES:
             await interaction.response.send_message(
-                f"❌ Document {config.RAG_MAX_DOC_BYTES} bytes se chota hona chahiye.",
+                "❌ The document must be "
+                f"{config.RAG_MAX_DOC_BYTES} bytes or smaller.",
                 ephemeral=True,
             )
             return
@@ -371,14 +557,14 @@ class KnowledgeCog(commands.Cog):
 
         if not replacing and docs >= max_docs:
             await interaction.followup.send(
-                f"❌ Is server ki {max_docs} document limit poori ho gayi hai.",
+                f"❌ This server has reached its {max_docs}-document limit.",
                 ephemeral=True,
             )
             return
 
         if len(proposed_chunks) > max_chunks:
             await interaction.followup.send(
-                f"❌ Ye document {max_chunks} chunk limit se zyada hai.",
+                f"❌ This document exceeds the {max_chunks}-chunk limit.",
                 ephemeral=True,
             )
             return
@@ -392,7 +578,8 @@ class KnowledgeCog(commands.Cog):
         except APIError as error:
             logger.warning("KB embed failed: %s", error)
             await interaction.followup.send(
-                "❌ Embedding service abhi available nahi hai. Thodi der baad try karo.",
+                "❌ The embedding service is unavailable right now. "
+                "Please try again later.",
                 ephemeral=True,
             )
             return
@@ -419,7 +606,7 @@ class KnowledgeCog(commands.Cog):
         )
 
         await interaction.followup.send(
-            f"✅ **{title}** index ho gaya ({len(proposed_chunks)} chunks). "
+            f"✅ Indexed **{title}** ({len(proposed_chunks)} chunks). "
             f"Doc ID: `{doc_id[:8]}`",
             ephemeral=True,
         )
@@ -428,6 +615,7 @@ class KnowledgeCog(commands.Cog):
         name="list", description="List this server's knowledge documents."
     )
     @app_commands.guild_only()
+    @modules_runtime.require_module("ai.knowledge")
     async def kb_list(self, interaction: discord.Interaction):
         guild_id = await self._require_guild(interaction)
 
@@ -438,7 +626,7 @@ class KnowledgeCog(commands.Cog):
 
         if not rows:
             await interaction.response.send_message(
-                "Is server ka knowledge base abhi khali hai.", ephemeral=True
+                "This server's knowledge base is empty.", ephemeral=True
             )
             return
 
@@ -455,6 +643,7 @@ class KnowledgeCog(commands.Cog):
     )
     @app_commands.describe(doc_id="Document ID (short or full).")
     @app_commands.guild_only()
+    @modules_runtime.require_module("ai.knowledge")
     async def kb_delete(self, interaction: discord.Interaction, doc_id: str):
         guild_id = await self._require_guild(interaction)
 
@@ -465,14 +654,14 @@ class KnowledgeCog(commands.Cog):
 
         if resolved is None:
             await interaction.response.send_message(
-                "❌ Ye doc is server ke knowledge base me nahi hai.",
+                "❌ That document is not in this server's knowledge base.",
                 ephemeral=True,
             )
             return
 
         kb_delete_document(guild_id, resolved)
         await interaction.response.send_message(
-            "✅ Document aur uske chunks delete ho gaye.", ephemeral=True
+            "✅ Document and its chunks deleted.", ephemeral=True
         )
 
     @kb.command(
@@ -480,6 +669,7 @@ class KnowledgeCog(commands.Cog):
     )
     @app_commands.describe(confirm="Type true to confirm deletion.")
     @app_commands.guild_only()
+    @modules_runtime.require_module("ai.knowledge")
     async def kb_clear(self, interaction: discord.Interaction, confirm: bool = False):
         guild_id = await self._require_guild(interaction)
 
@@ -488,24 +678,31 @@ class KnowledgeCog(commands.Cog):
 
         if not confirm:
             await interaction.response.send_message(
-                "❌ Poori KB delete karne ke liye `/kb clear confirm:True` "
-                "chalaayein.",
+                "❌ To delete the entire knowledge base, run "
+                "`/kb clear confirm:True`.",
                 ephemeral=True,
             )
             return
 
         kb_clear_guild(guild_id)
         await interaction.response.send_message(
-            "✅ Is server ka knowledge base clear ho gaya.", ephemeral=True
+            "✅ This server's knowledge base has been cleared.",
+            ephemeral=True,
         )
 
-    @commands.hybrid_command(
-        name="ask", description="Ask a question from this server's knowledge base."
+    @kb.command(
+        name="ask",
+        description="Ask a question from this server's knowledge base.",
     )
     @app_commands.describe(question="Your question.")
+    @modules_runtime.require_module("ai.knowledge")
+    @app_commands.guild_only()
+    async def kb_ask(self, interaction: discord.Interaction, question: str):
+        await self.ask(interaction_context(interaction), question=question)
+
     async def ask(self, ctx, *, question: str):
         if ctx.guild is None:
-            await ctx.send("❌ Ye command sirf server ke andar chal sakta hai.")
+            await ctx.send("❌ This command can only be used inside a server.")
             return
 
         guild_id = ctx.guild.id
@@ -514,15 +711,15 @@ class KnowledgeCog(commands.Cog):
 
         if not quota.allowed:
             await ctx.send(
-                f"❌ Aaj ki {quota.limit} knowledge questions ki limit khatam "
-                f"ho gayi. Limit {quota.reset_text} me reset hogi."
+                f"❌ The daily limit of {quota.limit} knowledge questions "
+                f"has been reached. It resets in {quota.reset_text}."
             )
             return
 
         question = (question or "").strip()
 
         if not question:
-            await ctx.send("❌ Question likho.")
+            await ctx.send("❌ Please enter a question.")
             return
 
         try:
@@ -530,7 +727,8 @@ class KnowledgeCog(commands.Cog):
         except APIError as error:
             logger.warning("KB retrieval failed: %s", error)
             await ctx.send(
-                "❌ Knowledge search abhi available nahi hai. Thodi der baad try karo."
+                "❌ Knowledge search is unavailable right now. "
+                "Please try again later."
             )
             kb_log_query(
                 guild_id, ctx.author.id, "error", _elapsed_ms(started), []
@@ -548,26 +746,10 @@ class KnowledgeCog(commands.Cog):
         titles = {
             row[0]: row[1] for row in kb_get_documents(guild_id)
         }
-        lines = []
-
-        for index, (score, chunk_id, doc_id, text) in enumerate(hits, start=1):
-            source = titles.get(doc_id, "document")
-            lines.append(
-                f"[A{index}] (source: {source})\n{text}"
-            )
-
-        context = "\n\n".join(lines)
-        aliases = {f"A{index}": item[1] for index, item in enumerate(hits, 1)}
+        context, aliases = build_context_block(hits, titles)
         state.kb_aliases[(guild_id, ctx.author.id)] = aliases
 
-        system_prompt = (
-            "Answer the user's question using ONLY the CONTEXT provided. "
-            "Do not use outside knowledge. If the context is insufficient, "
-            "reply exactly: \"" + ABSTAIN_TEXT + "\". "
-            "Cite evidence with the short labels like [A1] that appear in "
-            "the context.\n\n"
-            + language_instruction_for(latest_user_text([{"role": "user", "content": question}]))
-        )
+        system_prompt = grounded_system_prompt(question)
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -582,7 +764,8 @@ class KnowledgeCog(commands.Cog):
         except APIError as error:
             logger.warning("KB answer generation failed: %s", error)
             await ctx.send(
-                "❌ Jawab abhi generate nahi ho paaya. Thodi der baad try karo."
+                "❌ Could not generate an answer right now. "
+                "Please try again later."
             )
             kb_log_query(
                 guild_id, ctx.author.id, "error", _elapsed_ms(started), []
@@ -598,6 +781,10 @@ class KnowledgeCog(commands.Cog):
             _elapsed_ms(started),
             [item[1] for item in hits],
         )
+
+
+# /kb ask is member-facing; the admin subcommands inherit Manage Server.
+KnowledgeCog.kb_ask.default_permissions = discord.Permissions()
 
 
 def _elapsed_ms(started):

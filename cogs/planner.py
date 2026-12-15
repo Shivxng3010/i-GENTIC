@@ -11,6 +11,7 @@ from discord.ext import commands, tasks
 from discord.ui import Button, View
 
 import state
+from command_groups import study_group
 from config import IST
 from db import (
     complete_task,
@@ -19,6 +20,8 @@ from db import (
     resolve_reminder_mode,
     save_plan_tasks,
 )
+from onboarding_threads import send_member_thread_message
+import modules_runtime
 
 logger = logging.getLogger("i_GENTIC")
 
@@ -27,7 +30,7 @@ PLAN_PAGE_SIZE = 25
 
 
 def chunk_tasks(tasks_list, size=PLAN_PAGE_SIZE):
-    """Discord ek message me max 25 buttons deta hai, isliye pages."""
+    """Discord allows at most 25 buttons per message, so split into pages."""
     return [
         tasks_list[index:index + size]
         for index in range(0, len(tasks_list), size)
@@ -36,7 +39,7 @@ def chunk_tasks(tasks_list, size=PLAN_PAGE_SIZE):
 
 def make_embed(tasks_list, page_index=1, page_count=1) -> discord.Embed:
     embed = discord.Embed(
-        title="📝 Aaj Ka Master Plan",
+        title="📝 Today's Master Plan",
         color=discord.Color.blue(),
     )
 
@@ -48,7 +51,7 @@ def make_embed(tasks_list, page_index=1, page_count=1) -> discord.Embed:
         task_display = f"~~{task_name}~~" if is_done else task_name
         desc += f"{status_emoji} | ⏰ **{time_str}** {task_display}\n\n"
 
-    embed.description = desc if desc else "Koi task set nahi hai!"
+    embed.description = desc if desc else "No tasks set yet!"
 
     if page_count > 1:
         embed.set_footer(text=f"Page {page_index}/{page_count}")
@@ -100,7 +103,7 @@ class DMTaskView(View):
 
             if status == "already":
                 return await interaction.response.send_message(
-                    "✅ Ye task pehle hi complete ho chuka hai.",
+                    "✅ This task is already complete.",
                     ephemeral=True,
                 )
 
@@ -219,7 +222,7 @@ class ChecklistView(View):
         async def callback(interaction: discord.Interaction):
             if interaction.user.id != self.user_id:
                 return await interaction.response.send_message(
-                    "Ye kisi aur ka task hai!",
+                    "This task belongs to someone else.",
                     ephemeral=True,
                 )
 
@@ -336,27 +339,31 @@ async def register_task_views():
 class PlannerCog(commands.Cog):
     """Plan creation and checklist commands for every guild."""
 
-    @commands.hybrid_command(
+    @study_group.command(
         name="plan",
         description="Set today's study schedule. One task per line, e.g. 6:00 Math",
     )
+    @modules_runtime.require_module("study.planner")
     @app_commands.describe(
         schedule="One task per line, e.g. '6:00 Math\n7:00 Physics'."
     )
-    async def plan(self, ctx, *, schedule: str):
-        guild_id = ctx.guild.id if ctx.guild else None
+    @app_commands.guild_only()
+    async def plan(self, interaction: discord.Interaction, schedule: str):
+        guild_id = (
+            interaction.guild.id if interaction.guild else None
+        )
 
         tasks_list, old_task_ids = await asyncio.to_thread(
-            save_plan_tasks, ctx.author.id, guild_id, schedule
+            save_plan_tasks, interaction.user.id, guild_id, schedule
         )
 
         for task_id in old_task_ids:
             remove_task_view(task_id)
 
         # Purane plan messages delete karo. Missing message ya permission
-        # na ho to !plan fail na ho.
+        # na ho to plan fail na ho.
         for channel_id, message_id in state.plan_messages.pop(
-            (ctx.author.id, guild_id), []
+            (interaction.user.id, guild_id), []
         ):
             try:
                 channel = self.bot.get_channel(channel_id)
@@ -375,20 +382,28 @@ class PlannerCog(commands.Cog):
         refs = []
 
         for index, page in enumerate(pages, start=1):
-            message = await ctx.send(
-                content=(
-                    f"Hey {ctx.author.mention}, aapka aaj ka routine set ho gaya!"
-                    if index == 1
-                    else None
-                ),
-                embed=make_embed(page, index, len(pages)),
-                view=ChecklistView(
-                    ctx.author.id, page, index, len(pages), guild_id
-                ),
+            embed = make_embed(page, index, len(pages))
+            view = ChecklistView(
+                interaction.user.id, page, index, len(pages), guild_id
             )
-            refs.append((ctx.channel.id, message.id))
 
-        state.plan_messages[(ctx.author.id, guild_id)] = refs
+            if index == 1:
+                message = await interaction.response.send_message(
+                    content=(
+                        f"Hey {interaction.user.mention}, your schedule for "
+                        "today is set!"
+                    ),
+                    embed=embed,
+                    view=view,
+                )
+            else:
+                message = await interaction.followup.send(
+                    embed=embed, view=view
+                )
+
+            refs.append((interaction.channel_id, message.id))
+
+        state.plan_messages[(interaction.user.id, guild_id)] = refs
 
 
 # --- BACKGROUND LOOP ---
@@ -479,6 +494,11 @@ async def check_time():
         time_str,
         last_reminded_date,
     ) in pending_tasks:
+        if guild_id is not None and not modules_runtime.is_module_enabled(
+            guild_id, "study.planner"
+        ):
+            continue
+
         scheduled_time = parse_task_time(time_str)
 
         if scheduled_time is None or not is_task_due(now, scheduled_time):
@@ -490,6 +510,24 @@ async def check_time():
             continue
 
         try:
+            view = register_task_view(
+                task_id, task_name, user_id, guild_id
+            )
+
+            # Thread 2 first; DM is the fallback.
+            if await send_member_thread_message(
+                state.active_bot,
+                guild_id,
+                user_id,
+                f"⏰ TIME FOR {task_name}",
+                view=view,
+            ):
+                if mode == "once":
+                    await asyncio.to_thread(
+                        mark_task_reminded, task_id, today
+                    )
+                continue
+
             user = state.task_alert_users.get(user_id)
 
             if user is None:
@@ -510,9 +548,7 @@ async def check_time():
             # isliye restart ke baad bhi button kaam karta hai.
             await dm_channel.send(
                 f"⏰ TIME FOR {task_name}",
-                view=register_task_view(
-                    task_id, task_name, user_id, guild_id
-                ),
+                view=view,
             )
 
             # once mode me dobara wahi DM na jaye (restart-safe).
@@ -526,5 +562,18 @@ async def check_time():
             )
 
 
+async def _disable_study_planner(guild_id):
+    """Drop this guild's plan views and message refs; delete no records."""
+    for task_id, view in list(state.task_views.items()):
+        if getattr(view, "guild_id", None) == guild_id:
+            state.task_views.pop(task_id, None)
+
+    for key in [key for key in state.plan_messages if key[1] == guild_id]:
+        state.plan_messages.pop(key, None)
+
+
 async def setup(bot):
+    modules_runtime.register_disable_hook(
+        "study.planner", _disable_study_planner
+    )
     await bot.add_cog(PlannerCog(bot))

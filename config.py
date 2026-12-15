@@ -76,6 +76,14 @@ PRO_GUILD_IDS = _parse_guild_ids(
     )
 )
 
+# Guilds where AI chat has no daily message cap at all.
+AI_UNLIMITED_GUILD_IDS = _parse_guild_ids(
+    os.getenv(
+        "IGENTIC_AI_UNLIMITED_GUILD_IDS",
+        "1544032495895314595",
+    )
+)
+
 # --- LEGACY SINGLE-SERVER IDS (sirf pehli baar auto-seed ke liye) ---
 LEGACY_NOTIFICATION_CHANNEL_ID = 1559459459527614484
 LEGACY_TEMP_VC_HUB_ID = 1574747669602238524
@@ -101,6 +109,31 @@ CAMERA_GRACE_SECONDS = 120  # 2 minutes
 PRESENCE_START_MESSAGE = (
     "⏱️ **Study Timer Started!** STAY IN THIS VC FOR ATLEAST 30 MINUTES "
     "IN ORDER TO COUNT THIS SESSION IN YOUR STUDY TIME ."
+)
+
+# --- VC FRIEND PINGS ---
+VC_FRIEND_DEFAULT_TEMPLATE = (
+    "{user} {friend} is in {channel}, you can also join the VC!"
+)
+VC_FRIEND_MESSAGE_MAX_CHARS = 400
+
+# --- ONBOARDING THREADS ---
+ONBOARDING_CHAT_THREAD_SUFFIX = " • Chat"
+ONBOARDING_ANNOUNCE_THREAD_SUFFIX = " • Announcements"
+ONBOARDING_THREAD_NAME_MAX_CHARS = 100
+ONBOARDING_CHAT_ARCHIVE_MINUTES = 4320  # 3 days
+ONBOARDING_ANNOUNCE_ARCHIVE_MINUTES = 10080  # 7 days
+ONBOARDING_ACTIVE_THREAD_CAP = 1000
+ONBOARDING_THREAD_HEADROOM_BUFFER = 50
+ONBOARDING_BACKFILL_DELAY_SECONDS = 0.5
+ONBOARDING_BACKFILL_PROGRESS_EVERY = 10
+ONBOARDING_CHAT_WELCOME = (
+    "👋 Welcome {user}! This is your private chat thread with the team. "
+    "Feel free to ask anything here."
+)
+ONBOARDING_ANNOUNCE_WELCOME = (
+    "🔔 {user} this private thread is for bot announcements. "
+    "You can read messages here, but replies are disabled."
 )
 
 # --- DATABASE PATH ---
@@ -157,6 +190,15 @@ def _env_float(name, default, minimum=None, maximum=None):
     return value
 
 
+# Guild-level monthly AI caps. None means uncapped; Step 2 enforces them.
+AI_MONTHLY_REQUESTS_CAP = (
+    _env_int("IGENTIC_AI_MONTHLY_REQUESTS_CAP", 0, minimum=0) or None
+)
+AI_MONTHLY_TOKENS_CAP = (
+    _env_int("IGENTIC_AI_MONTHLY_TOKENS_CAP", 0, minimum=0) or None
+)
+
+
 # --- PER-GUILD RAG / KNOWLEDGE BASE ---
 # Lightweight API embeddings only; no local ML dependencies.
 EMBED_MODEL = (os.getenv("IGENTIC_EMBED_MODEL") or "gemini-embedding-001").strip()
@@ -203,17 +245,13 @@ IMAGE_ONLY_CAPTION = "What's in this image?"
 MULTI_IMAGE_CAPTION = "What's in these images?"
 
 CHAT_SYSTEM_PROMPT = (
-    "You are i-GENTIC, a helpful AI Discord assistant. Follow these language rules exactly: "
-    "1) Default to clear, natural English when the user writes in English, or when the "
-    "message is too short, ambiguous, or non-linguistic to clearly indicate another "
-    "language (for example 'hi', 'hello', 'ok', 'hm', emojis, numbers, or standalone "
-    "code/commands). "
-    "2) Mirror the user's language and script when they write in Hinglish (Latin-script "
-    "Hindi), Hindi, or another language. If the user switches languages, follow the "
-    "latest user message rather than earlier turns. "
-    "3) Keep code blocks, syntax, identifiers, and technical terms accurate; do not "
-    "awkwardly translate code or identifiers. "
-    "Keep replies concise unless more detail is requested. You have no access to tools, "
-    "files, or the Codex chat session. Never claim to have performed actions outside "
-    "this conversation."
+    "You are i-GENTIC, a helpful AI Discord assistant. Always reply in "
+    "clear, natural English, regardless of the language or script the user "
+    "writes in; even if the user asks for another language, reply in English. "
+    "Do not mirror Hinglish, Hindi, or any other language. "
+    "Keep code blocks, syntax, identifiers, and technical terms accurate; "
+    "do not awkwardly translate code or identifiers. "
+    "Keep replies concise unless more detail is requested. You have no access "
+    "to tools, files, or the Codex chat session. Never claim to have performed "
+    "actions outside this conversation."
 )

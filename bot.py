@@ -7,9 +7,16 @@ import discord
 from discord.ext import commands
 
 import config
+import modules_runtime
 import state
 from config import BOT_NAME, COMMAND_PREFIX, DISCORD_BOT_TOKEN, INSTANCE_ID
-from db import auto_seed_legacy_configs, cleanup_ai_usage, get_guild_config
+from config import PRO_GUILD_IDS
+from db import (
+    auto_seed_legacy_configs,
+    cleanup_ai_usage,
+    ensure_guild_entitlement,
+    get_guild_config,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -20,17 +27,23 @@ logger = logging.getLogger("i_GENTIC")
 intents = discord.Intents.default()
 intents.message_content = True
 intents.voice_states = True
+intents.members = True
 
 bot = commands.Bot(command_prefix=COMMAND_PREFIX, intents=intents)
+bot.help_command = None
 state.active_bot = bot
 
 EXTENSIONS = (
     "cogs.voice",
     "cogs.planner",
+    "cogs.reminders",
+    "cogs.son_memes",
     "cogs.ai_chat",
     "cogs.study",
     "cogs.setup",
     "cogs.knowledge",
+    "cogs.onboarding",
+    "cogs.modules",
 )
 
 tree_synced = False
@@ -58,6 +71,21 @@ async def on_ready():
 
     if seeded:
         logger.info(f"Auto-seeded guild config for: {seeded}")
+
+    # Module presets are seeded once per guild: the operator guilds keep their
+    # current feature set, every other guild starts unconfigured (core only).
+    for guild in bot.guilds:
+        try:
+            if modules_runtime.seed_guild(
+                guild.id, legacy=guild.id in PRO_GUILD_IDS
+            ):
+                logger.info(f"Seeded module state for guild {guild.id}")
+
+            ensure_guild_entitlement(guild.id)
+        except Exception as e:
+            logger.warning(
+                f"Could not seed module state for guild {guild.id}: {e}"
+            )
 
     # Per-guild hub category resolve karo.
     state.temp_category_ids.clear()
@@ -109,6 +137,7 @@ async def on_ready():
     voice_cog = bot.get_cog("VoiceCog")
 
     if voice_cog is not None:
+        await voice_cog.reconcile_notifications()
         await voice_cog.reconcile_temp_channels()
         await voice_cog.reconcile_presence_channels()
         await voice_cog.reconcile_ignored_channels()

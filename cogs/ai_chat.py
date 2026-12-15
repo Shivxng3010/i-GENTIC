@@ -3,15 +3,16 @@
 import asyncio
 import datetime
 import logging
-import re
 import time
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
 
+import modules_runtime
 import state
 from config import (
     ALLOWED_IMAGE_MIMES,
@@ -28,8 +29,29 @@ from db import (
     get_guild_config,
     record_usage,
 )
+from son_meme_pools import pick_error_son_meme, pick_normal_son_meme
+
+try:
+    from onboarding_threads import is_member_chat_thread
+except ImportError:
+    try:
+        from db import is_member_chat_thread
+    except ImportError:
+        from db import get_onboarding_thread
+
+        async def is_member_chat_thread(
+            guild_id, channel_id, user_id
+        ) -> bool:
+            row = await get_onboarding_thread(guild_id, user_id)
+            return row is not None and row[0] == channel_id
 
 logger = logging.getLogger("i_GENTIC")
+
+_UNSET = object()
+
+AI_ERROR_FALLBACK_TEXT = (
+    "The AI could not answer right now. Please try again in a moment."
+)
 
 
 _gemini_client = None
@@ -140,153 +162,61 @@ def gemini_error_guidance(error) -> str:
     if status == 400:
         if "api key" in detail or "api_key" in detail:
             return (
-                "GEMINI_API_KEY invalid hai. .env me key check karke "
-                "bot dobara run karo."
+                "GEMINI_API_KEY is invalid. Check the key in .env and "
+                "restart the bot."
             )
 
         return (
-            "Gemini ne request reject kar di (400). Message ya model "
-            "settings check karo."
+            "Gemini rejected the request (400). Check the message and "
+            "model settings."
         )
 
     guidance = {
         401: (
-            "GEMINI_API_KEY invalid ya missing hai. .env me key check "
-            "karke bot dobara run karo."
+            "GEMINI_API_KEY is invalid or missing. Check the key in .env "
+            "and restart the bot."
         ),
         403: (
-            "Gemini API ne is key ko permission nahi di. Google AI Studio "
-            "me project access check karo."
+            "This key does not have permission for the Gemini API. Check "
+            "project access in Google AI Studio."
         ),
         404: (
-            f"Gemini model '{GEMINI_MODEL}' is key ke liye available nahi "
-            "hai. GEMINI_MODEL check karo."
+            f"The Gemini model '{GEMINI_MODEL}' is not available for this "
+            "key. Check GEMINI_MODEL."
         ),
         429: (
-            "Gemini quota ya rate limit aa gayi. Free-tier limits check "
-            "karo aur thodi der baad try karo."
+            "The Gemini quota or rate limit was reached. Check the "
+            "free-tier limits and try again later."
         ),
-        500: "Gemini server error hai. Thodi der baad try karo.",
-        503: "Gemini abhi overloaded hai. Thodi der baad try karo.",
+        500: "Gemini had a server error. Please try again later.",
+        503: "Gemini is overloaded right now. Please try again later.",
     }
 
     return guidance.get(
-        status, "Gemini request fail hui. Thodi der baad try karo."
+        status, "The Gemini request failed. Please try again later."
     )
 
 
-# --- PER-TURN LANGUAGE RULES ---
-DEFAULT_LANGUAGE_DIRECTIVE = "Reply in clear, natural English."
-HINGLISH_LANGUAGE_DIRECTIVE = (
-    "Mirror the user's Hinglish (Latin-script Hindi): reply in the same "
-    "romanized Hindi/Hinglish style."
-)
-HINDI_LANGUAGE_DIRECTIVE = (
-    "Mirror the user's Hindi language and Devanagari script in your reply."
-)
-OTHER_LANGUAGE_DIRECTIVE = (
-    "Mirror the user's language and script in your reply."
-)
-
-_HINGLISH_MARKERS = (
-    "kya",
-    "kyun",
-    "kyon",
-    "kaise",
-    "kahin",
-    "hai",
-    "hain",
-    "tha",
-    "thi",
-    "nahi",
-    "nahin",
-    "haan",
-    "accha",
-    "acha",
-    "theek",
-    "thik",
-    "batao",
-    "bataiye",
-    "padhai",
-    "padho",
-    "yaar",
-    "thoda",
-    "thodi",
-    "mujhe",
-    "tum",
-    "aap",
-    "chahiye",
-    "samajh",
-    "karunga",
-    "karungi",
-    "raha",
-    "rahi",
-    "dekho",
-    "bhai",
-    "milta",
-    "milti",
-    "sab",
-    "kuch",
-    "aur",
-    "abhi",
-    "aaj",
-    "kal",
-    "chalo",
-    "sirf",
-    "bahut",
-    "zyada",
-)
-_HINGLISH_RE = re.compile(
-    r"\b(?:" + "|".join(_HINGLISH_MARKERS) + r")\b", re.IGNORECASE
+# --- LANGUAGE POLICY ---
+DEFAULT_LANGUAGE_DIRECTIVE = (
+    "Always reply in clear, natural English, regardless of the language or "
+    "script the user writes in. Even if the user asks for another language, "
+    "reply in English. Do not mirror Hinglish, Hindi, or any other language."
 )
 
 
-def _has_devanagari(text) -> bool:
-    return any("\u0900" <= char <= "\u097f" for char in text)
-
-
-def _has_other_script(text) -> bool:
-    return any(
-        char.isalpha()
-        and not char.isascii()
-        and not ("\u0900" <= char <= "\u097f")
-        for char in text
-    )
-
-
-def language_instruction_for(message_text) -> str:
-    """Pick the language rule for the latest user message."""
-    text = message_text or ""
-
-    if _has_devanagari(text):
-        return HINDI_LANGUAGE_DIRECTIVE
-
-    if _has_other_script(text):
-        return OTHER_LANGUAGE_DIRECTIVE
-
-    if _HINGLISH_RE.search(text):
-        return HINGLISH_LANGUAGE_DIRECTIVE
-
+def language_instruction_for(_message_text=None) -> str:
+    """Return the English-only policy for every user message."""
     return DEFAULT_LANGUAGE_DIRECTIVE
-
-
-def latest_user_text(messages) -> str:
-    """Latest user message wins when the user switches languages."""
-    for message in reversed(messages or []):
-        if message.get("role") == "user":
-            return message.get("content") or ""
-
-    return ""
 
 
 def generate_chat_reply(messages):
     system_instruction, contents = split_chat_messages(messages)
 
     # Real chat turns carry our own prompt; custom callers keep theirs intact.
-    if system_instruction == CHAT_SYSTEM_PROMPT:
+    if system_instruction.startswith(CHAT_SYSTEM_PROMPT):
         system_instruction = (
-            f"{system_instruction}\n\n"
-            f"{language_instruction_for(latest_user_text(messages))}"
+            f"{system_instruction}\n\n{DEFAULT_LANGUAGE_DIRECTIVE}"
         )
 
     config = types.GenerateContentConfig(
@@ -349,6 +279,32 @@ def is_human_reply(message, bot_id) -> bool:
     return getattr(author, "id", None) != bot_id
 
 
+async def is_ai_chat_allowed(message, config) -> bool:
+    """True for configured AI channels or the author's own onboarding chat thread."""
+    if message.channel.id in config.chat_channel_ids:
+        return True
+
+    channel = message.channel
+
+    if (
+        config.onboarding_enabled
+        and isinstance(channel, discord.Thread)
+        and getattr(channel, "parent_id", None)
+        == config.onboarding_chat_channel_id
+    ):
+        return await is_member_chat_thread(
+            message.guild.id, channel.id, message.author.id
+        )
+
+    return False
+
+
+ai_group = app_commands.Group(
+    name="ai",
+    description="AI chat controls.",
+)
+
+
 class AIChatCog(commands.Cog):
     """Gemini chat handling for configured channels and DMs."""
 
@@ -366,10 +322,15 @@ class AIChatCog(commands.Cog):
             await self.bot.invoke(ctx)
             return
 
+        if message.guild is not None and not modules_runtime.is_module_enabled(
+            message.guild.id, "ai.chat"
+        ):
+            return
+
         if message.guild is not None:
             config = get_guild_config(message.guild.id)
 
-            if message.channel.id not in config.chat_channel_ids:
+            if not await is_ai_chat_allowed(message, config):
                 return
 
         # Do logon ki aapasi baat par AI trigger mat karo; quota bachega.
@@ -384,23 +345,51 @@ class AIChatCog(commands.Cog):
             return
 
         key = (message.channel.id, message.author.id)
+        guild_id = message.guild.id if message.guild is not None else None
 
-        async def send_reply(text):
-            await message.reply(
-                text,
-                mention_author=False,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+        async def send_reply(text, *, error=False, file=_UNSET):
+            attachment = file
+
+            if attachment is _UNSET:
+                if guild_id is not None and not modules_runtime.is_module_enabled(
+                    guild_id, "ai.memes"
+                ):
+                    attachment = None
+                else:
+                    picker = (
+                        pick_error_son_meme if error else pick_normal_son_meme
+                    )
+                    attachment = await asyncio.to_thread(picker, guild_id)
+
+            try:
+                await message.reply(
+                    text,
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    file=attachment,
+                )
+            except discord.HTTPException:
+                if attachment is not None:
+                    attachment.close()
+
+                await message.reply(
+                    text,
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
 
         if not GEMINI_API_KEY:
             await send_reply(
-                "Gemini ke liye GEMINI_API_KEY .env me set karke bot dobara run karo."
+                "Set GEMINI_API_KEY in .env and restart the bot to use Gemini.",
+                error=True,
             )
             return
 
         if key in state.chat_busy:
             await send_reply(
-                "Pehle message ka jawab aa raha hai; uske baad agla message bhejo."
+                "Please wait for the current reply before sending another "
+                "message.",
+                error=True,
             )
             return
 
@@ -410,21 +399,40 @@ class AIChatCog(commands.Cog):
         try:
             if skipped_images:
                 await send_reply(
-                    f"⚠️ {skipped_images} image skip ho gayi "
-                    "(sirf PNG/JPEG/WebP/GIF, ≤4 MB, max 3)."
+                    f"⚠️ Skipped {skipped_images} image(s) "
+                    "(only PNG/JPEG/WebP/GIF, ≤4 MB, max 3).",
+                    error=True,
                 )
 
-            guild_id = message.guild.id if message.guild is not None else None
             quota = await asyncio.to_thread(
                 check_quota, message.author.id, "ai_messages", guild_id
             )
 
             if not quota.allowed:
                 await send_reply(
-                    f"❌ Aaj ki {quota.limit} AI messages ki limit khatam ho gayi. "
-                    f"Limit {quota.reset_text} me reset hogi."
+                    f"❌ The daily limit of {quota.limit} AI messages has "
+                    f"been reached. It resets in {quota.reset_text}.",
+                    error=True,
                 )
                 return
+
+            system_prompt = CHAT_SYSTEM_PROMPT
+
+            if guild_id is not None and message.content.strip():
+                # Local import: cogs.knowledge imports this module at load.
+                from cogs.knowledge import kb_context_for
+
+                kb = await kb_context_for(guild_id, message.content)
+
+                if kb is not None:
+                    kb_context, aliases = kb
+                    system_prompt = (
+                        f"{CHAT_SYSTEM_PROMPT}\n\n"
+                        "When the server knowledge base context below is "
+                        "relevant, answer from it and cite labels like "
+                        f"[A1]. Otherwise answer normally.\n\n{kb_context}"
+                    )
+                    state.kb_aliases[(guild_id, message.author.id)] = aliases
 
             history = list(state.chat_histories.get(key, []))
             user_message = {
@@ -436,7 +444,7 @@ class AIChatCog(commands.Cog):
                 user_message["images"] = images
 
             messages = [
-                {"role": "system", "content": CHAT_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 *history,
                 user_message,
             ]
@@ -455,10 +463,17 @@ class AIChatCog(commands.Cog):
             except Exception as error:
                 logger.warning("Could not record AI usage: %s", error)
 
-            for start in range(0, len(answer), 1900):
+            for index, start in enumerate(range(0, len(answer), 1900)):
                 if state.chat_busy.get(key) is not request_id:
                     return
-                await send_reply(answer[start:start + 1900])
+
+                chunk = answer[start:start + 1900]
+
+                if index == 0:
+                    # Roll once per response; later chunks stay text-only.
+                    await send_reply(chunk)
+                else:
+                    await send_reply(chunk, file=None)
 
             if state.chat_busy.get(key) is not request_id:
                 return
@@ -484,7 +499,7 @@ class AIChatCog(commands.Cog):
             )
 
             if state.chat_busy.get(key) is request_id:
-                await send_reply(gemini_error_guidance(error))
+                await send_reply(gemini_error_guidance(error), error=True)
 
         except discord.HTTPException:
             logger.warning(
@@ -496,34 +511,70 @@ class AIChatCog(commands.Cog):
             logger.warning("AI chat failed: %s", type(error).__name__)
 
             if state.chat_busy.get(key) is request_id:
-                await send_reply(
-                    "Abhi AI se jawab nahi aa paaya. Thodi der baad try karo."
-                )
+                await send_reply(AI_ERROR_FALLBACK_TEXT, error=True)
 
         finally:
             if state.chat_busy.get(key) is request_id:
                 state.chat_busy.pop(key, None)
 
-    @commands.hybrid_command(
+    @ai_group.command(
         name="reset",
-        aliases=["clear", "newchat"],
         description="Clear your AI conversation in this channel or DM.",
     )
-    async def reset_chat(self, ctx):
+    @modules_runtime.require_module("ai.chat")
+    async def reset_chat(self, interaction: discord.Interaction):
         """Clear your AI conversation in this channel or DM and start fresh."""
-        key = (ctx.channel.id, ctx.author.id)
+        key = (interaction.channel_id, interaction.user.id)
         state.chat_histories.pop(key, None)
 
         # Invalidate any pending reply so it cannot restore the old conversation.
         # The HTTP request may finish in its worker thread, but its result is ignored.
         state.chat_busy.pop(key, None)
 
-        await ctx.send(
-            "Conversation reset ho gayi! Tumhari is channel/DM ki AI memory clear hai. "
-            "Ab nayi baat shuru karo. Discord ke purane messages delete nahi hue.",
-            allowed_mentions=discord.AllowedMentions.none(),
+        text = (
+            "Conversation reset! Your AI memory for this channel/DM has "
+            "been cleared. Start a new conversation. Old Discord messages "
+            "were not deleted."
         )
+        guild_id = (
+            interaction.guild.id if interaction.guild is not None else None
+        )
+        meme = await asyncio.to_thread(pick_normal_son_meme, guild_id)
+
+        try:
+            await interaction.response.send_message(
+                text,
+                allowed_mentions=discord.AllowedMentions.none(),
+                file=meme,
+            )
+        except discord.HTTPException:
+            if meme is not None:
+                meme.close()
+
+            await interaction.response.send_message(
+                text,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+
+async def _disable_ai_chat(guild_id):
+    """Forget this guild's channel histories; DMs and other guilds stay."""
+    bot = state.active_bot
+    guild = bot.get_guild(guild_id) if bot is not None else None
+    channel_ids = (
+        {channel.id for channel in guild.channels}
+        if guild is not None
+        else set()
+    )
+
+    for key in [key for key in state.chat_histories if key[0] in channel_ids]:
+        state.chat_histories.pop(key, None)
+        state.chat_busy.pop(key, None)
 
 
 async def setup(bot):
+    modules_runtime.register_disable_hook("ai.chat", _disable_ai_chat)
     await bot.add_cog(AIChatCog(bot))
+
+    if bot.tree.get_command("ai") is None:
+        bot.tree.add_command(ai_group)

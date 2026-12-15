@@ -313,25 +313,44 @@ class TestSetup(unittest.TestCase):
         names = {child.name for child in setup.commands}
 
         self.assertLessEqual(
+            {"study", "ai", "onboarding", "mode", "show"},
+            names,
+        )
+
+        study = setup.get_command("study")
+        self.assertIsNotNone(study)
+        self.assertLessEqual(
             {
                 "notification",
                 "temp-hub",
                 "ignored-vc",
                 "presence-vc",
-                "chat-channel",
                 "reminder-mode",
-                "show",
             },
-            names,
+            {child.name for child in study.commands},
         )
 
-        for group_name in ("ignored-vc", "presence-vc", "chat-channel"):
-            group = setup.get_command(group_name)
-            self.assertIsNotNone(group, group_name)
-            self.assertEqual(
-                {child.name for child in group.commands},
-                {"add", "remove"},
-            )
+        ai = setup.get_command("ai")
+        self.assertIsNotNone(ai)
+        self.assertEqual(
+            {child.name for child in ai.commands}, {"chat-channel"}
+        )
+
+        onboarding = setup.get_command("onboarding")
+        self.assertIsNotNone(onboarding)
+        self.assertLessEqual(
+            {
+                "chat-channel",
+                "announce-channel",
+                "enable",
+                "disable",
+                "status",
+                "backfill",
+                "remove-members",
+                "remove-all",
+            },
+            {child.name for child in onboarding.commands},
+        )
 
 
 class TestTaskCompletion(unittest.TestCase):
@@ -598,7 +617,7 @@ class TestDuplicateDMCallback(unittest.TestCase):
         self.assertEqual(len(second_click.response.messages), 1)
 
         content, kwargs = second_click.response.messages[0]
-        self.assertIn("pehle hi complete", content)
+        self.assertIn("already complete", content)
         self.assertTrue(kwargs["ephemeral"])
 
     def test_unauthorized_click_is_rejected(self):

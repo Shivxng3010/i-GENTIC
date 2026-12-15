@@ -12,6 +12,10 @@ import types as _std_types
 
 import config
 import db
+import module_registry
+import modules_runtime
+import onboarding_backfill
+import onboarding_threads
 import state
 
 from config import (
@@ -23,6 +27,7 @@ from config import (
     BOT_NAME,
     DEFAULT_TIER,
     PRO_GUILD_IDS,
+    AI_UNLIMITED_GUILD_IDS,
     DISCORD_BOT_TOKEN,
     LEGACY_NOTIFICATION_CHANNEL_ID,
     LEGACY_TEMP_VC_HUB_ID,
@@ -117,6 +122,33 @@ from db import (
     add_temp_channel,
     _remove_temp_channel_sync,
     remove_temp_channel,
+    vc_get_notification,
+    vc_claim_notification,
+    vc_clear_notification,
+    vc_reconcile_guild_notifications,
+    add_vc_friend,
+    remove_vc_friend,
+    list_vc_friends,
+    list_vc_watchers,
+    get_watchers_for_friend,
+    set_vc_friend_message,
+    get_vc_friend_message,
+    get_onboarding_thread,
+    save_onboarding_thread,
+    delete_onboarding_thread,
+    get_onboarding_thread_by_announce,
+    list_onboarding_threads,
+    GuildModuleState,
+    usage_period,
+    get_guild_module_state,
+    get_guild_modules,
+    ensure_guild_module_state,
+    set_guild_mode,
+    get_guild_entitlement_row,
+    ensure_guild_entitlement,
+    set_guild_entitlement,
+    get_guild_usage_monthly,
+    increment_guild_usage,
     _save_study_session_sync,
     save_study_session,
     _get_user_stats_sync,
@@ -124,6 +156,13 @@ from db import (
     complete_task,
     save_plan_tasks,
     mark_task_reminded,
+    create_task_reminder,
+    list_pending_task_reminders,
+    cancel_task_reminder,
+    fetch_due_task_reminders,
+    mark_task_reminder_sent,
+    mark_task_reminder_failed,
+    get_task_reminder,
     kb_document_counts,
     kb_get_documents,
     kb_get_document,
@@ -147,10 +186,14 @@ if not bot.extensions:
     for extension in (
         "cogs.voice",
         "cogs.planner",
+        "cogs.reminders",
+        "cogs.son_memes",
         "cogs.ai_chat",
         "cogs.study",
         "cogs.setup",
         "cogs.knowledge",
+        "cogs.onboarding",
+        "cogs.modules",
     ):
         asyncio.run(bot.load_extension(extension))
 
@@ -159,10 +202,14 @@ if not bot.extensions:
 # cogs' handlers execute in.
 voice = sys.modules["cogs.voice"]
 planner = sys.modules["cogs.planner"]
+reminders = sys.modules["cogs.reminders"]
+son_memes = sys.modules["cogs.son_memes"]
 ai_chat = sys.modules["cogs.ai_chat"]
 study = sys.modules["cogs.study"]
 setup = sys.modules["cogs.setup"]
 knowledge = sys.modules["cogs.knowledge"]
+onboarding = sys.modules["cogs.onboarding"]
+modules_cog = sys.modules["cogs.modules"]
 
 from cogs.planner import (
     PLAN_PAGE_SIZE,
@@ -185,6 +232,18 @@ from cogs.voice import (
     is_temp_channel,
     is_presence_vc,
     is_ignored_vc,
+)
+from cogs.reminders import parse_duration
+from son_meme_pools import (
+    clear_pool_files,
+    count_pool_images,
+    guild_pool_dir,
+    init_guild_son_pools,
+    list_pool_files,
+    pick_error_son_meme,
+    pick_normal_son_meme,
+    remove_pool_file,
+    resolve_pool_file,
 )
 from cogs.ai_chat import (
     get_gemini_client,

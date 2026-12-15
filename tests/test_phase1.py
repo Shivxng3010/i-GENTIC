@@ -145,7 +145,7 @@ class TestGemini(unittest.TestCase):
             (429, "quota", "rate limit"),
             (500, "boom", "server"),
             (503, "busy", "overloaded"),
-            (418, "teapot", "thodi der baad"),
+            (418, "teapot", "try again later"),
         ]
 
         for code, message, needle in cases:
@@ -375,17 +375,49 @@ class TestPersistentViews(unittest.TestCase):
 
 class TestSurface(unittest.TestCase):
     def test_commands_and_aliases(self):
-        expected = {
-            "plan": set(),
-            "mystats": {"stats", "hours"},
-            "leaderboard": {"lb"},
-            "reset": {"clear", "newchat"},
-        }
+        tree = app.bot.tree
 
-        for name, aliases in expected.items():
-            command = app.bot.get_command(name)
-            self.assertIsNotNone(command, name)
-            self.assertEqual(set(command.aliases), aliases, name)
+        for name in (
+            "study",
+            "ai",
+            "kb",
+            "memes",
+            "remind",
+            "setup",
+            "modules",
+            "help",
+        ):
+            self.assertIsNotNone(tree.get_command(name), name)
+
+        study = tree.get_command("study")
+        self.assertEqual(
+            {child.name for child in study.commands},
+            {"stats", "leaderboard", "plan", "friend"},
+        )
+
+        friend = study.get_command("friend")
+        self.assertIsNotNone(friend)
+        self.assertEqual(
+            {child.name for child in friend.commands},
+            {"add", "remove", "list", "message"},
+        )
+
+        for legacy in (
+            "plan",
+            "mystats",
+            "leaderboard",
+            "reset",
+            "ask",
+            "son_pool",
+            "friend_add",
+            "remove_friend",
+            "friend_list",
+            "friend_ping_message",
+        ):
+            self.assertIsNone(app.bot.get_command(legacy), legacy)
+            self.assertIsNone(tree.get_command(legacy), legacy)
+
+        self.assertIsNone(app.bot.help_command)
 
     def test_events_registered(self):
         handler = getattr(app.bot, "on_ready", None)

@@ -37,6 +37,7 @@ def reset_all():
         "ai_usage",
         "feature_usage",
         "guild_configs",
+        "onboarding_threads",
     ):
         conn.execute(f"DELETE FROM {table}")
 
@@ -306,19 +307,24 @@ class TestRagQuotaAndCommands(unittest.TestCase):
         cog = app.bot.get_cog("KnowledgeCog")
         self.assertIsNotNone(cog)
 
-        ask = app.bot.get_command("ask")
-        self.assertIsNotNone(ask)
-
         kb = app.bot.tree.get_command("kb")
         self.assertIsNotNone(kb)
         self.assertEqual(
             {child.name for child in kb.commands},
-            {"add", "list", "delete", "clear"},
+            {"add", "list", "delete", "clear", "ask"},
         )
 
-        # Existing command surface is unchanged.
-        for name in ("plan", "reset", "mystats", "leaderboard", "setup"):
-            self.assertIsNotNone(app.bot.get_command(name) or app.bot.tree.get_command(name))
+        # Canonical namespace surface.
+        for name in (
+            "study",
+            "ai",
+            "memes",
+            "remind",
+            "setup",
+            "modules",
+            "help",
+        ):
+            self.assertIsNotNone(app.bot.tree.get_command(name))
 
     def test_ask_grounded_flow(self):
         cog = app.bot.get_cog("KnowledgeCog")
@@ -343,11 +349,71 @@ class TestRagQuotaAndCommands(unittest.TestCase):
         ), mock.patch.object(
             app.knowledge, "record_usage"
         ) as recorded:
-            asyncio.run(cog.ask.callback(cog, ctx, question="what?"))
+            asyncio.run(cog.ask(ctx, question="what?"))
 
         self.assertEqual(ctx.sent, ["Grounded answer [A1]"])
         recorded.assert_called_once()
         self.assertIn("chunk-1", app.state.kb_aliases[(41, 7001)].values())
+
+
+class _DeniedResponse:
+    def __init__(self):
+        self.messages = []
+
+    async def send_message(self, content=None, **kwargs):
+        self.messages.append((content, kwargs))
+
+
+class _DeniedInteraction:
+    def __init__(self, guild_id=51):
+        self.guild = SimpleNamespace(id=guild_id)
+        self.user = SimpleNamespace(
+            id=7001,
+            guild_permissions=SimpleNamespace(manage_guild=False),
+        )
+        self.response = _DeniedResponse()
+
+
+class TestKbPermissions(unittest.TestCase):
+    def setUp(self):
+        reset_all()
+
+    def tearDown(self):
+        reset_all()
+
+    def test_kb_group_default_requires_manage_guild(self):
+        cog = app.bot.get_cog("KnowledgeCog")
+
+        self.assertTrue(cog.kb.default_permissions.manage_guild)
+        self.assertTrue(
+            app.bot.tree.get_command("kb").default_permissions.manage_guild
+        )
+
+    def test_management_commands_deny_without_manage_guild(self):
+        asyncio.run(ingest(51, "keep", "keep this content"))
+        before = app.kb_document_counts(51)
+        cog = app.bot.get_cog("KnowledgeCog")
+        interactions = []
+
+        interaction = _DeniedInteraction()
+        asyncio.run(cog.kb_add.callback(cog, interaction, "new doc"))
+        interactions.append(interaction)
+
+        interaction = _DeniedInteraction()
+        asyncio.run(cog.kb_delete.callback(cog, interaction, "abc"))
+        interactions.append(interaction)
+
+        interaction = _DeniedInteraction()
+        asyncio.run(cog.kb_clear.callback(cog, interaction))
+        interactions.append(interaction)
+
+        for interaction in interactions:
+            self.assertEqual(len(interaction.response.messages), 1)
+            content, kwargs = interaction.response.messages[0]
+            self.assertIn("Manage Server", content)
+            self.assertTrue(kwargs.get("ephemeral"))
+
+        self.assertEqual(app.kb_document_counts(51), before)
 
 
 if __name__ == "__main__":

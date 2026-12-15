@@ -139,34 +139,45 @@ def reference_to(user_id):
 
 
 class TestHybridCommands(unittest.TestCase):
-    def test_prefix_commands_are_hybrid(self):
-        expected = {
-            "reset": {"clear", "newchat"},
-            "mystats": {"stats", "hours"},
-            "leaderboard": {"lb"},
-            "plan": set(),
-        }
-
-        for name, aliases in expected.items():
-            command = app.bot.get_command(name)
-            self.assertIsNotNone(command, name)
-            self.assertIsInstance(command, commands.HybridCommand, name)
-            self.assertEqual(set(command.aliases), aliases, name)
-
-    def test_slash_commands_registered(self):
+    def test_canonical_tree_registered(self):
         names = {command.name for command in app.bot.tree.get_commands()}
 
         self.assertTrue(
-            {"reset", "mystats", "leaderboard", "plan", "setup"} <= names
+            {
+                "study",
+                "ai",
+                "kb",
+                "memes",
+                "remind",
+                "setup",
+                "modules",
+                "help",
+            }
+            <= names
         )
+
+        for legacy in (
+            "reset",
+            "mystats",
+            "leaderboard",
+            "plan",
+            "ask",
+            "son_pool",
+            "friend_add",
+            "remove_friend",
+            "friend_list",
+            "friend_ping_message",
+        ):
+            self.assertIsNone(app.bot.get_command(legacy), legacy)
+            self.assertIsNone(app.bot.tree.get_command(legacy), legacy)
 
     def test_plan_slash_option_is_schedule(self):
-        params = list(
-            inspect.signature(
-                app.bot.get_command("plan").callback
-            ).parameters
-        )
+        study = app.bot.tree.get_command("study")
+        self.assertIsNotNone(study)
+        plan = study.get_command("plan")
+        self.assertIsNotNone(plan)
 
+        params = list(inspect.signature(plan.callback).parameters)
         self.assertIn("schedule", params)
         self.assertNotIn("schedule_text", params)
 
@@ -293,6 +304,7 @@ class TestChatGuards(unittest.TestCase):
         # get_guild_config is deliberately NOT patched: a missing import in
         # cogs/ai_chat.py must raise here instead of silently passing.
         guild = SimpleNamespace(id=4242)
+        app.modules_runtime.seed_guild(4242, legacy=True)
         app.save_guild_config(
             app.GuildConfig(guild_id=4242, chat_channel_ids={9001})
         )
@@ -571,10 +583,10 @@ class TestSourceHygiene(unittest.TestCase):
         ) as study_file:
             study_source = study_file.read()
 
-        self.assertIn("commands.hybrid_command", study_source)
+        self.assertIn("study_group.command", study_source)
         self.assertIn("PRIMARY KEY (user_id, usage_date)", db_source)
         self.assertIn("Part.from_bytes", ai_source)
-        self.assertIn("commands.hybrid_command", ai_source)
+        self.assertIn("ai_group.command", ai_source)
         self.assertNotIn("schedule_text: str", source)
 
 

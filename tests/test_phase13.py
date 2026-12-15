@@ -121,6 +121,7 @@ def reset_all():
 
     app.state.module_enabled_cache.clear()
     app.state.module_mode_cache.clear()
+    app.state.guild_entitlement_cache.clear()
     app.state.kick_timers.clear()
     app.state.ignored_channel_timers.clear()
     app.state.voice_warning_sent.clear()
@@ -320,9 +321,12 @@ class TestDatabase(ModuleTestCase):
 
     def test_entitlement_defaults_to_instance_tier(self):
         row = app.ensure_guild_entitlement(GUILD_A)
+        caps = app.config.plan_caps(row["plan"])
 
         self.assertEqual(row["plan"], app.config.DEFAULT_TIER)
-        self.assertIsNone(row["ai_monthly_requests_cap"])
+        self.assertEqual(row["ai_monthly_requests_cap"], caps["requests"])
+        self.assertEqual(row["ai_monthly_tokens_cap"], caps["tokens"])
+        self.assertEqual(row["caps_version"], 1)
 
     def test_entitlement_upsert(self):
         app.ensure_guild_entitlement(GUILD_A)

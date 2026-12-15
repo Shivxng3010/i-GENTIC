@@ -75,7 +75,7 @@ class Entitlement:
 
     @property
     def is_pro(self) -> bool:
-        return self.tier == "pro"
+        return self.tier in ("pro", "white_label")
 
 
 @dataclass
@@ -109,7 +109,7 @@ def _tier_is_active(premium_until, now) -> bool:
 
 
 def get_entitlement(guild_id=None, user_id=None, now=None) -> Entitlement:
-    """Resolve Free/Pro access for a guild, instance, or DM."""
+    """Resolve plan, legacy Pro flags, and monthly AI caps for a guild/DM."""
     now = now or datetime.datetime.now(_config.IST)
     mode = _config.INSTANCE_MODE
     fallback = "free" if mode == "saas" else _config.DEFAULT_TIER
@@ -118,30 +118,54 @@ def get_entitlement(guild_id=None, user_id=None, now=None) -> Entitlement:
         guild_id is not None and guild_id in _config.PRO_GUILD_IDS
     )
 
-    if guild_id is None:
-        tier = fallback
-        premium_until = None
-    else:
+    row = None if guild_id is None else _entitlement_row_cached(guild_id)
+    premium_until = None
+    tier = fallback
+
+    if guild_id is not None:
         guild_config = get_guild_config(guild_id)
         premium_until = guild_config.premium_until
-        tier = "pro" if pro_by_config else (guild_config.plan_tier or "free").lower()
+        row_plan = (row or {}).get("plan")
+        row_plan = (
+            row_plan.strip().lower() if isinstance(row_plan, str) else None
+        )
 
-    if tier not in ("free", "pro"):
-        tier = fallback
+        if pro_by_config:
+            tier = "pro"
+        elif row_plan in _config.PLAN_TIERS:
+            tier = row_plan
 
-    # Configured Pro guilds keep their entitlement regardless of expiry.
-    if premium_until and not pro_by_config:
-        tier = "pro" if _tier_is_active(premium_until, now) else fallback
+            # An active legacy premium_until still upgrades a free row.
+            if tier == "free" and premium_until:
+                tier = (
+                    "pro"
+                    if _tier_is_active(premium_until, now)
+                    else fallback
+                )
+        else:
+            tier = (guild_config.plan_tier or "free").lower()
 
-    # Untouched client rows inherit the configured white-label default.
-    if (
-        mode == "white_label"
-        and tier == "free"
-        and not premium_until
-        and not pro_by_config
-    ):
-        tier = fallback
+            if tier not in ("free", "pro"):
+                tier = fallback
 
+            # Configured Pro guilds keep their entitlement regardless of expiry.
+            if premium_until and not pro_by_config:
+                tier = (
+                    "pro"
+                    if _tier_is_active(premium_until, now)
+                    else fallback
+                )
+
+            # Untouched client rows inherit the configured white-label default.
+            if (
+                mode == "white_label"
+                and tier == "free"
+                and not premium_until
+                and not pro_by_config
+            ):
+                tier = fallback
+
+    caps = _monthly_caps_for(guild_id, tier, row)
     is_free = tier == "free"
 
     limits = {
@@ -165,11 +189,15 @@ def get_entitlement(guild_id=None, user_id=None, now=None) -> Entitlement:
             if is_free
             else _config.RAG_MAX_DOCS_PRO
         ),
+        "ai_monthly_requests": caps["requests"],
+        "ai_monthly_tokens": caps["tokens"],
     }
 
-    # Operator servers can run AI chat with no daily cap.
+    # Operator servers can run AI chat with no daily or monthly cap.
     if guild_id is not None and guild_id in _config.AI_UNLIMITED_GUILD_IDS:
         limits["ai_messages"] = None
+        limits["ai_monthly_requests"] = None
+        limits["ai_monthly_tokens"] = None
 
     return Entitlement(
         guild_id=guild_id,
@@ -508,8 +536,13 @@ class GuildModuleState:
 
 
 def usage_period(now=None):
-    """Monthly usage bucket, e.g. 2026-12."""
-    return (now or datetime.datetime.now(_config.IST)).strftime("%Y-%m")
+    """Monthly usage bucket in UTC, e.g. 2026-12."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+
+    if now.tzinfo is not None:
+        now = now.astimezone(datetime.timezone.utc)
+
+    return now.strftime("%Y-%m")
 
 
 def _invalidate_module_cache(guild_id):
@@ -637,6 +670,39 @@ def set_guild_mode(
     _invalidate_module_cache(guild_id)
 
 
+_UNSET_CAP = object()
+
+
+def _invalidate_entitlement_cache(guild_id):
+    state.guild_entitlement_cache.pop(guild_id, None)
+
+
+def _entitlement_row_cached(guild_id):
+    """Raw entitlement row; a sentinel keeps a cached None a cache hit."""
+    cached = state.guild_entitlement_cache.get(guild_id, _UNSET_CAP)
+
+    if cached is not _UNSET_CAP:
+        return cached
+
+    row = get_guild_entitlement_row(guild_id)
+    state.guild_entitlement_cache[guild_id] = row
+    return row
+
+
+def _monthly_caps_for(guild_id, tier, row):
+    """Stored caps win once configured; otherwise use the plan defaults."""
+    if guild_id is None:
+        return {"requests": None, "tokens": None}
+
+    if row is not None and row.get("caps_version", 0) >= 1:
+        return {
+            "requests": row.get("ai_monthly_requests_cap"),
+            "tokens": row.get("ai_monthly_tokens_cap"),
+        }
+
+    return _config.plan_caps(tier)
+
+
 def get_guild_entitlement_row(guild_id):
     if guild_id is None:
         return None
@@ -644,8 +710,8 @@ def get_guild_entitlement_row(guild_id):
     conn = db_connect()
     row = conn.execute(
         "SELECT guild_id, plan, ai_monthly_requests_cap, "
-        "ai_monthly_tokens_cap, updated_at FROM guild_entitlements "
-        "WHERE guild_id = ?",
+        "ai_monthly_tokens_cap, updated_at, caps_version "
+        "FROM guild_entitlements WHERE guild_id = ?",
         (guild_id,),
     ).fetchone()
     conn.close()
@@ -659,11 +725,12 @@ def get_guild_entitlement_row(guild_id):
         "ai_monthly_requests_cap": row[2],
         "ai_monthly_tokens_cap": row[3],
         "updated_at": row[4],
+        "caps_version": row[5],
     }
 
 
 def ensure_guild_entitlement(guild_id, plan=None):
-    """Create the guild's entitlement row with the instance default plan."""
+    """Create the guild's entitlement row with plan-default caps."""
     if guild_id is None:
         return None
 
@@ -674,50 +741,92 @@ def ensure_guild_entitlement(guild_id, plan=None):
             else _config.DEFAULT_TIER
         )
 
+    caps = _config.plan_caps(plan)
     now = datetime.datetime.now(_config.IST).isoformat()
     conn = db_connect()
     conn.execute(
         "INSERT INTO guild_entitlements "
         "(guild_id, plan, ai_monthly_requests_cap, "
-        "ai_monthly_tokens_cap, updated_at) "
-        "VALUES (?, ?, ?, ?, ?) "
+        "ai_monthly_tokens_cap, updated_at, caps_version) "
+        "VALUES (?, ?, ?, ?, ?, 1) "
         "ON CONFLICT(guild_id) DO NOTHING",
-        (
-            guild_id,
-            plan,
-            _config.AI_MONTHLY_REQUESTS_CAP,
-            _config.AI_MONTHLY_TOKENS_CAP,
-            now,
-        ),
+        (guild_id, plan, caps["requests"], caps["tokens"], now),
     )
     conn.commit()
     conn.close()
+    _invalidate_entitlement_cache(guild_id)
     return get_guild_entitlement_row(guild_id)
 
 
 def set_guild_entitlement(
     guild_id,
     plan,
-    requests_cap=None,
-    tokens_cap=None,
+    requests_cap=_UNSET_CAP,
+    tokens_cap=_UNSET_CAP,
 ):
+    """Store a plan and caps; omitted caps use defaults, None means uncapped."""
+    plan = (plan or "").strip().lower()
+
+    if plan not in _config.PLAN_TIERS:
+        raise ValueError(f"unknown plan: {plan}")
+
+    defaults = _config.plan_caps(plan)
+
+    if requests_cap is _UNSET_CAP:
+        requests_cap = defaults["requests"]
+
+    if tokens_cap is _UNSET_CAP:
+        tokens_cap = defaults["tokens"]
+
     now = datetime.datetime.now(_config.IST).isoformat()
     conn = db_connect()
     conn.execute(
         "INSERT INTO guild_entitlements "
         "(guild_id, plan, ai_monthly_requests_cap, "
-        "ai_monthly_tokens_cap, updated_at) "
-        "VALUES (?, ?, ?, ?, ?) "
+        "ai_monthly_tokens_cap, updated_at, caps_version) "
+        "VALUES (?, ?, ?, ?, ?, 1) "
         "ON CONFLICT(guild_id) DO UPDATE SET "
         "plan = excluded.plan, "
         "ai_monthly_requests_cap = excluded.ai_monthly_requests_cap, "
         "ai_monthly_tokens_cap = excluded.ai_monthly_tokens_cap, "
-        "updated_at = excluded.updated_at",
+        "updated_at = excluded.updated_at, "
+        "caps_version = 1",
         (guild_id, plan, requests_cap, tokens_cap, now),
     )
     conn.commit()
     conn.close()
+    _invalidate_entitlement_cache(guild_id)
     return get_guild_entitlement_row(guild_id)
+
+
+def backfill_entitlement_caps(conn=None):
+    """Materialize plan caps for rows created before caps_version existed."""
+    owns_connection = conn is None
+    conn = conn or db_connect()
+    rows = conn.execute(
+        "SELECT guild_id, plan FROM guild_entitlements WHERE caps_version = 0"
+    ).fetchall()
+
+    for guild_id, plan in rows:
+        plan = (plan or "").strip().lower()
+        caps = _config.plan_caps(
+            plan if plan in _config.PLAN_TIERS else _config.DEFAULT_TIER
+        )
+        conn.execute(
+            "UPDATE guild_entitlements SET ai_monthly_requests_cap = ?, "
+            "ai_monthly_tokens_cap = ?, caps_version = 1 "
+            "WHERE guild_id = ?",
+            (caps["requests"], caps["tokens"], guild_id),
+        )
+        _invalidate_entitlement_cache(guild_id)
+
+    if rows and owns_connection:
+        conn.commit()
+
+    if owns_connection:
+        conn.close()
+
+    return len(rows)
 
 
 def get_guild_usage_monthly(guild_id, period=None):
@@ -1046,9 +1155,23 @@ def _init_db_sync():
             plan TEXT NOT NULL DEFAULT 'free',
             ai_monthly_requests_cap INTEGER,
             ai_monthly_tokens_cap INTEGER,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            caps_version INTEGER NOT NULL DEFAULT 0
         )
     """)
+
+    # Phase 14 migration: rows seeded before caps_version existed inherit their
+    # plan's caps once. Explicitly configured caps (version 1) are untouched.
+    cursor.execute("PRAGMA table_info(guild_entitlements)")
+    entitlement_columns = {row[1] for row in cursor.fetchall()}
+
+    if "caps_version" not in entitlement_columns:
+        cursor.execute(
+            "ALTER TABLE guild_entitlements ADD COLUMN "
+            "caps_version INTEGER NOT NULL DEFAULT 0"
+        )
+
+    backfill_entitlement_caps(cursor)
 
     # --- PER-GUILD KNOWLEDGE BASE (strictly tenant-scoped) ---
     cursor.execute("""

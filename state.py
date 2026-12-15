@@ -17,6 +17,9 @@ guild_config_cache = {}
 module_enabled_cache = {}
 module_mode_cache = {}
 
+# guild_id -> raw guild_entitlements row (dict) or None; invalidated on write.
+guild_entitlement_cache = {}
+
 # guild_id -> temporary-VC hub category_id (resolved at startup).
 temp_category_ids = {}
 

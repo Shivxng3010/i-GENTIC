@@ -84,6 +84,9 @@ AI_UNLIMITED_GUILD_IDS = _parse_guild_ids(
     )
 )
 
+# Bot owners allowed to run the prefix-only operator commands (!entitlement).
+BOT_OWNER_IDS = _parse_guild_ids(os.getenv("IGENTIC_BOT_OWNER_IDS", ""))
+
 # --- LEGACY SINGLE-SERVER IDS (sirf pehli baar auto-seed ke liye) ---
 LEGACY_NOTIFICATION_CHANNEL_ID = 1559459459527614484
 LEGACY_TEMP_VC_HUB_ID = 1574747669602238524
@@ -190,13 +193,62 @@ def _env_float(name, default, minimum=None, maximum=None):
     return value
 
 
-# Guild-level monthly AI caps. None means uncapped; Step 2 enforces them.
+# --- PLAN TIERS & MONTHLY AI CAPS ---
+PLAN_TIERS = ("free", "pro", "white_label")
+
+# Legacy global override: when set (> 0), it replaces every plan's cap.
 AI_MONTHLY_REQUESTS_CAP = (
     _env_int("IGENTIC_AI_MONTHLY_REQUESTS_CAP", 0, minimum=0) or None
 )
 AI_MONTHLY_TOKENS_CAP = (
     _env_int("IGENTIC_AI_MONTHLY_TOKENS_CAP", 0, minimum=0) or None
 )
+
+
+def _plan_cap(env_name, default):
+    """Monthly cap from env; 0 and none/uncapped mean no cap."""
+    raw = (os.getenv(env_name) or "").strip().lower()
+
+    if raw in ("none", "uncapped"):
+        return None
+
+    value = _env_int(env_name, default, minimum=0)
+    return value or None
+
+
+def build_plan_caps():
+    """Effective monthly AI caps per plan (global env override wins)."""
+    return {
+        plan: {
+            "requests": (
+                AI_MONTHLY_REQUESTS_CAP
+                if AI_MONTHLY_REQUESTS_CAP is not None
+                else _plan_cap(
+                    f"IGENTIC_AI_MONTHLY_REQUESTS_{plan.upper()}", default[0]
+                )
+            ),
+            "tokens": (
+                AI_MONTHLY_TOKENS_CAP
+                if AI_MONTHLY_TOKENS_CAP is not None
+                else _plan_cap(
+                    f"IGENTIC_AI_MONTHLY_TOKENS_{plan.upper()}", default[1]
+                )
+            ),
+        }
+        for plan, default in (
+            ("free", (200, 200_000)),
+            ("pro", (3_000, 2_500_000)),
+            ("white_label", (15_000, 10_000_000)),
+        )
+    }
+
+
+PLAN_AI_CAPS = build_plan_caps()
+
+
+def plan_caps(plan):
+    """Caps for a plan name; unknown plans fall back to free."""
+    return dict(PLAN_AI_CAPS.get(plan, PLAN_AI_CAPS["free"]))
 
 
 # --- PER-GUILD RAG / KNOWLEDGE BASE ---

@@ -19,11 +19,13 @@ from google.genai.errors import APIError
 import config
 import modules_runtime
 import state
+import usage_caps
 from cogs.ai_chat import (
     bot_user_id,
     generate_chat_reply,
     get_gemini_client,
     language_instruction_for,
+    split_generation_result,
 )
 from command_groups import interaction_context
 from db import (
@@ -366,6 +368,14 @@ class KnowledgeCog(commands.Cog):
         if not question:
             return
 
+        cap = await asyncio.to_thread(
+            usage_caps.check_guild_cap, message.guild.id
+        )
+
+        if not cap.allowed:
+            await self._reply_kb(message, usage_caps.cap_block_message(cap))
+            return
+
         kb = await kb_context_for(message.guild.id, question)
 
         if kb is None:
@@ -382,13 +392,28 @@ class KnowledgeCog(commands.Cog):
         ]
 
         try:
-            answer = await asyncio.to_thread(generate_chat_reply, messages)
+            result = await asyncio.to_thread(
+                generate_chat_reply, messages, True
+            )
         except APIError as error:
             logger.warning("KB chat answer failed: %s", error)
             return
         except Exception as error:
             logger.warning("KB chat answer crashed: %s", error)
             return
+
+        answer, usage = split_generation_result(result, messages)
+
+        try:
+            await asyncio.to_thread(
+                usage_caps.record_ai_usage,
+                message.guild.id,
+                "ai.knowledge",
+                usage["input_tokens"],
+                usage["output_tokens"],
+            )
+        except Exception as error:
+            logger.warning("Could not record guild AI usage: %s", error)
 
         state.kb_aliases[(message.guild.id, message.author.id)] = aliases
         await self._reply_kb(message, answer)
@@ -716,6 +741,12 @@ class KnowledgeCog(commands.Cog):
             )
             return
 
+        cap = await asyncio.to_thread(usage_caps.check_guild_cap, guild_id)
+
+        if not cap.allowed:
+            await ctx.send(usage_caps.cap_block_message(cap))
+            return
+
         question = (question or "").strip()
 
         if not question:
@@ -760,7 +791,9 @@ class KnowledgeCog(commands.Cog):
         ]
 
         try:
-            answer = await asyncio.to_thread(generate_chat_reply, messages)
+            result = await asyncio.to_thread(
+                generate_chat_reply, messages, True
+            )
         except APIError as error:
             logger.warning("KB answer generation failed: %s", error)
             await ctx.send(
@@ -772,8 +805,21 @@ class KnowledgeCog(commands.Cog):
             )
             return
 
+        answer, usage = split_generation_result(result, messages)
+
         await ctx.send(answer)
         record_usage(ctx.author.id, "rag_queries", guild_id)
+
+        try:
+            await asyncio.to_thread(
+                usage_caps.record_ai_usage,
+                guild_id,
+                "ai.knowledge",
+                usage["input_tokens"],
+                usage["output_tokens"],
+            )
+        except Exception as error:
+            logger.warning("Could not record guild AI usage: %s", error)
         kb_log_query(
             guild_id,
             ctx.author.id,

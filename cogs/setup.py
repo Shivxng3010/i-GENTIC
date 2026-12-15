@@ -8,16 +8,15 @@ from discord import app_commands
 import module_registry as registry
 import modules_runtime
 import state
+import usage_caps
 import onboarding_backfill
 import onboarding_threads
 from db import (
+    get_entitlement,
     get_guild_config,
-    get_guild_entitlement_row,
     get_guild_module_state,
-    get_guild_usage_monthly,
     list_onboarding_threads,
     save_guild_config,
-    usage_period,
 )
 
 
@@ -80,6 +79,10 @@ def _presence_map_text(config) -> str:
         f"<#{channel_id}> — {label}"
         for channel_id, label in config.presence_voice_ids.items()
     )
+
+
+def _cap_text(value) -> str:
+    return f"{value:,}" if value is not None else "uncapped"
 
 
 @setup_study_group.command(
@@ -343,9 +346,8 @@ async def setup_show(interaction: discord.Interaction):
     mode = modules_runtime.get_guild_mode(guild_id)
     enabled = modules_runtime.enabled_modules(guild_id) or frozenset()
     module_state = get_guild_module_state(guild_id)
-    entitlement = get_guild_entitlement_row(guild_id)
-    usage = get_guild_usage_monthly(guild_id)
-    ai_usage = usage.get("ai.chat", {})
+    entitlement = get_entitlement(guild_id)
+    summary = usage_caps.usage_summary(guild_id)
 
     embed = discord.Embed(
         title=f"⚙️ i-GENTIC setup — {interaction.guild.name}",
@@ -363,7 +365,7 @@ async def setup_show(interaction: discord.Interaction):
     )
     embed.add_field(
         name="Plan",
-        value=(entitlement or {}).get("plan", "free"),
+        value=entitlement.tier,
         inline=True,
     )
     embed.add_field(
@@ -379,8 +381,13 @@ async def setup_show(interaction: discord.Interaction):
         inline=False,
     )
     embed.add_field(
-        name=f"AI usage ({usage_period()})",
-        value=f"{ai_usage.get('requests', 0)} requests",
+        name=f"AI usage ({summary['period']} UTC)",
+        value=(
+            f"Requests: {summary['requests']:,} / "
+            f"{_cap_text(summary['request_cap'])}\n"
+            f"Tokens: {summary['tokens']:,} / "
+            f"{_cap_text(summary['token_cap'])}"
+        ),
         inline=False,
     )
     embed.add_field(
@@ -428,11 +435,14 @@ async def setup_show(interaction: discord.Interaction):
         value="Yes" if config.onboarding_enabled else "No",
         inline=True,
     )
-    embed.add_field(
-        name="Premium",
-        value="Yes" if config.premium else "No",
-        inline=False,
-    )
+    # The Plan field is the entitlement source of truth; only surface the
+    # legacy expiry when the guild is actually entitled and one is set.
+    if entitlement.is_pro and config.premium_until:
+        embed.add_field(
+            name="Premium until",
+            value=str(config.premium_until),
+            inline=False,
+        )
 
     await interaction.response.send_message(embed=embed, ephemeral=True)
 

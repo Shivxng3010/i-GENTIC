@@ -17,6 +17,7 @@ import modules_runtime
 import onboarding_backfill
 import onboarding_threads
 import state
+import usage_caps
 
 from config import (
     IST,
@@ -149,6 +150,7 @@ from db import (
     set_guild_entitlement,
     get_guild_usage_monthly,
     increment_guild_usage,
+    backfill_entitlement_caps,
     _save_study_session_sync,
     save_study_session,
     _get_user_stats_sync,
@@ -175,6 +177,16 @@ from db import (
     kb_log_query,
 )
 
+from usage_caps import (
+    MonthlyCapStatus,
+    usage_totals,
+    check_guild_cap,
+    record_ai_usage,
+    month_reset_text,
+    cap_block_message,
+    usage_summary,
+)
+
 from bot import bot
 
 logger = logging.getLogger("i_GENTIC")
@@ -194,6 +206,7 @@ if not bot.extensions:
         "cogs.knowledge",
         "cogs.onboarding",
         "cogs.modules",
+        "cogs.owner",
     ):
         asyncio.run(bot.load_extension(extension))
 
@@ -210,6 +223,7 @@ setup = sys.modules["cogs.setup"]
 knowledge = sys.modules["cogs.knowledge"]
 onboarding = sys.modules["cogs.onboarding"]
 modules_cog = sys.modules["cogs.modules"]
+owner_cog = sys.modules["cogs.owner"]
 
 from cogs.planner import (
     PLAN_PAGE_SIZE,

@@ -44,6 +44,7 @@ EXTENSIONS = (
     "cogs.knowledge",
     "cogs.onboarding",
     "cogs.modules",
+    "cogs.owner",
 )
 
 tree_synced = False

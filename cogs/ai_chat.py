@@ -14,6 +14,7 @@ from google.genai.errors import APIError
 
 import modules_runtime
 import state
+import usage_caps
 from config import (
     ALLOWED_IMAGE_MIMES,
     CHAT_SYSTEM_PROMPT,
@@ -210,7 +211,64 @@ def language_instruction_for(_message_text=None) -> str:
     return DEFAULT_LANGUAGE_DIRECTIVE
 
 
-def generate_chat_reply(messages):
+def _estimate_tokens(chars):
+    """Rough fallback: about four characters per token."""
+    return max(1, chars // 4) if chars > 0 else 0
+
+
+def estimate_usage(messages, answer):
+    """Approximate token usage when Gemini metadata is unavailable."""
+    prompt_chars = sum(
+        len(message.get("content", ""))
+        for message in messages
+        if isinstance(message.get("content"), str)
+    )
+    return {
+        "input_tokens": _estimate_tokens(prompt_chars),
+        "output_tokens": _estimate_tokens(len(answer or "")),
+    }
+
+
+def _usage_from_response(response, messages, answer):
+    """Prompt/completion tokens, including billed thinking tokens."""
+    meta = getattr(response, "usage_metadata", None)
+    input_tokens = getattr(meta, "prompt_token_count", None)
+    output_tokens = getattr(meta, "candidates_token_count", None)
+    thoughts = getattr(meta, "thoughts_token_count", None) or 0
+
+    if input_tokens is None or output_tokens is None:
+        estimate = estimate_usage(messages, answer)
+
+        if input_tokens is None:
+            input_tokens = estimate["input_tokens"]
+
+        if output_tokens is None:
+            output_tokens = estimate["output_tokens"]
+
+    return {
+        "input_tokens": max(0, int(input_tokens or 0)),
+        "output_tokens": max(0, int(output_tokens or 0))
+        + max(0, int(thoughts or 0)),
+    }
+
+
+def split_generation_result(result, messages):
+    """Accept (answer, usage) from real calls or a plain string from mocks."""
+    if isinstance(result, tuple) and len(result) == 2:
+        answer, usage = result
+    else:
+        answer, usage = result, None
+
+    if not isinstance(usage, dict):
+        usage = estimate_usage(messages, answer)
+
+    return answer, {
+        "input_tokens": max(0, int(usage.get("input_tokens") or 0)),
+        "output_tokens": max(0, int(usage.get("output_tokens") or 0)),
+    }
+
+
+def generate_chat_reply(messages, with_usage=False):
     system_instruction, contents = split_chat_messages(messages)
 
     # Real chat turns carry our own prompt; custom callers keep theirs intact.
@@ -252,7 +310,12 @@ def generate_chat_reply(messages):
     if not isinstance(answer, str) or not answer.strip():
         raise ValueError("Empty AI response")
 
-    return answer.strip()
+    answer = answer.strip()
+
+    if with_usage:
+        return answer, _usage_from_response(response, messages, answer)
+
+    return answer
 
 
 def bot_user_id():
@@ -319,7 +382,8 @@ class AIChatCog(commands.Cog):
 
         ctx = await self.bot.get_context(message)
         if ctx.prefix is not None:
-            await self.bot.invoke(ctx)
+            # Prefix commands (including !entitlement) are handled once by
+            # Bot.process_commands; AI chat must never reply to them.
             return
 
         if message.guild is not None and not modules_runtime.is_module_enabled(
@@ -416,6 +480,17 @@ class AIChatCog(commands.Cog):
                 )
                 return
 
+            if guild_id is not None:
+                cap = await asyncio.to_thread(
+                    usage_caps.check_guild_cap, guild_id
+                )
+
+                if not cap.allowed:
+                    await send_reply(
+                        usage_caps.cap_block_message(cap), error=True
+                    )
+                    return
+
             system_prompt = CHAT_SYSTEM_PROMPT
 
             if guild_id is not None and message.content.strip():
@@ -450,7 +525,11 @@ class AIChatCog(commands.Cog):
             ]
 
             async with message.channel.typing():
-                answer = await asyncio.to_thread(generate_chat_reply, messages)
+                result = await asyncio.to_thread(
+                    generate_chat_reply, messages, True
+                )
+
+            answer, usage = split_generation_result(result, messages)
 
             if state.chat_busy.get(key) is not request_id:
                 return
@@ -460,6 +539,15 @@ class AIChatCog(commands.Cog):
                 await asyncio.to_thread(
                     record_usage, message.author.id, "ai_messages", guild_id
                 )
+
+                if guild_id is not None:
+                    await asyncio.to_thread(
+                        usage_caps.record_ai_usage,
+                        guild_id,
+                        "ai.chat",
+                        usage["input_tokens"],
+                        usage["output_tokens"],
+                    )
             except Exception as error:
                 logger.warning("Could not record AI usage: %s", error)
 

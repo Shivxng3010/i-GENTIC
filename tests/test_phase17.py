@@ -73,6 +73,8 @@ class FakeMember:
         self.timeout_error = None
         self.timed_out = False
         self.timeout_duration = None
+        self.dm_sent = []
+        self.dm_error = None
 
     def is_timed_out(self):
         return self.timed_out
@@ -85,6 +87,12 @@ class FakeMember:
 
         self.timeout_duration = duration
         self.timed_out = duration is not None
+
+    async def send(self, content=None, **kwargs):
+        if self.dm_error is not None:
+            raise self.dm_error
+
+        self.dm_sent.append((content, kwargs))
 
 
 class FakeChannel:
@@ -570,6 +578,51 @@ class TestModerationFlows(ModerationTestCase):
             "🛡️ Member timeout removed",
         )
 
+    def test_timeout_dm_contains_server_duration_and_reason(self):
+        self.invoke(
+            "timeout", self.interaction(), self.target, 25, "cool down"
+        )
+        dm_text = self.target.dm_sent[-1][0]
+
+        self.assertIn(self.guild.name, dm_text)
+        self.assertIn("timed out", dm_text)
+        self.assertIn("25", dm_text)
+        self.assertIn("cool down", dm_text)
+
+    def test_untimeout_dm_contains_server_and_optional_reason(self):
+        self.invoke(
+            "untimeout", self.interaction(), self.target, "appeal accepted"
+        )
+        dm_text = self.target.dm_sent[-1][0]
+
+        self.assertIn(self.guild.name, dm_text)
+        self.assertIn("timeout was removed", dm_text)
+        self.assertIn("appeal accepted", dm_text)
+
+        self.invoke("untimeout", self.interaction(), self.target, None)
+        self.assertNotIn("Reason:", self.target.dm_sent[-1][0])
+
+    def test_clearwarns_dm_contains_server_and_cleared_count(self):
+        app.db.add_mod_warning(GUILD_A, TARGET, MODERATOR, "old warning")
+        self.invoke("clearwarns", self.interaction(), self.target)
+        dm_text = self.target.dm_sent[-1][0]
+
+        self.assertIn(self.guild.name, dm_text)
+        self.assertIn("warnings were cleared", dm_text)
+        self.assertIn("Warnings removed: 1", dm_text)
+
+    def test_manual_dm_forbidden_does_not_stop_timeout(self):
+        self.target.dm_error = discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"), "closed DMs"
+        )
+        interaction = self.invoke(
+            "timeout", self.interaction(), self.target, 5, "reason"
+        )
+
+        self.assertTrue(self.target.timed_out)
+        self.assertIn("Timed out", self.texts(interaction))
+        self.assertEqual(self.target.dm_sent, [])
+
     def test_purge_defers_filters_and_logs_actual_count(self):
         self.save_settings(mod_log_channel_id=LOG_CHANNEL)
         self.channel.messages = [
@@ -628,6 +681,21 @@ class TestModerationFlows(ModerationTestCase):
         self.assertIn("Moderation logs", self.texts(accepted))
         self.assertEqual(self.settings().mod_log_channel_id, LOG_CHANNEL)
         self.assertEqual(len(self.log_channel.sent), 1)
+
+    def test_logchannel_clear_needs_no_channel_or_permissions(self):
+        self.save_settings(mod_log_channel_id=LOG_CHANNEL)
+        unavailable = FakeChannel(
+            17103,
+            channel_type=discord.ChannelType.voice,
+            permissions=FakePermissions(),
+        )
+        interaction = self.invoke(
+            "logchannel", self.interaction(channel=unavailable), None, True
+        )
+
+        self.assertIsNone(self.settings().mod_log_channel_id)
+        self.assertIn("logging is cleared", self.texts(interaction))
+        self.assertEqual(self.log_channel.sent, [])
 
     def test_log_failure_does_not_roll_back_warning(self):
         self.save_settings(mod_log_channel_id=LOG_CHANNEL)
@@ -784,6 +852,68 @@ class TestAutomodListener(ModerationTestCase):
             self.target.timeout_duration,
             datetime.timedelta(minutes=app.config.MOD_AUTO_TIMEOUT_MINUTES),
         )
+
+    def test_automod_warning_sends_dm_and_auto_deleting_notice(self):
+        app.set_guild_entitlement(GUILD_A, "pro")
+        self.save_settings(
+            invite_guard_enabled=True, auto_timeout_threshold=2
+        )
+
+        for expected_count in (1, 2):
+            self.run_message(
+                FakeMessage(
+                    self.guild,
+                    self.channel,
+                    self.target,
+                    "discord.gg/example",
+                )
+            )
+            dm_text = self.target.dm_sent[-1][0]
+            notice, notice_kwargs = self.channel.sent[-1]
+            self.assertIn(self.guild.name, dm_text)
+            self.assertIn("Discord invite", dm_text)
+            self.assertIn(f"{expected_count}/2", dm_text)
+            self.assertIn(self.target.mention, notice)
+            self.assertIn("Discord invite", notice)
+            self.assertIn(f"{expected_count}/2", notice)
+            self.assertEqual(notice_kwargs["delete_after"], 6)
+
+        self.assertIn("Automatic timeout applied", self.target.dm_sent[-1][0])
+        self.assertIn(
+            "Automatic timeout applied", self.channel.sent[-1][0]
+        )
+
+    def test_automod_notification_forbidden_does_not_stop_moderation(self):
+        app.set_guild_entitlement(GUILD_A, "pro")
+        self.save_settings(
+            invite_guard_enabled=True,
+            auto_timeout_threshold=3,
+            mod_log_channel_id=LOG_CHANNEL,
+        )
+        forbidden = discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"), "closed"
+        )
+        self.target.dm_error = forbidden
+        first = FakeMessage(
+            self.guild, self.channel, self.target, "discord.gg/example"
+        )
+        self.run_message(first)
+
+        self.assertTrue(first.deleted)
+        self.assertEqual(app.db.count_mod_warnings(GUILD_A, TARGET), 1)
+        self.assertEqual(self.channel.sent[-1][1]["delete_after"], 6)
+
+        self.target.dm_error = None
+        self.channel.send_error = forbidden
+        second = FakeMessage(
+            self.guild, self.channel, self.target, "discord.gg/example"
+        )
+        self.run_message(second)
+
+        self.assertTrue(second.deleted)
+        self.assertEqual(app.db.count_mod_warnings(GUILD_A, TARGET), 2)
+        self.assertEqual(len(self.target.dm_sent), 1)
+        self.assertEqual(len(self.log_channel.sent), 2)
 
     def test_staff_bots_and_disabled_module_are_ignored(self):
         self.save_settings(invite_guard_enabled=True)

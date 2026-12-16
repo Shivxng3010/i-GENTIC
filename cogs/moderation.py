@@ -64,6 +64,18 @@ async def _reply(interaction, text=None, *, embed=None):
     )
 
 
+async def _safe_dm(member, content, guild_id):
+    """Best-effort user notification; closed DMs never block moderation."""
+    try:
+        await member.send(content)
+    except (discord.Forbidden, discord.HTTPException) as error:
+        logger.debug(
+            "Moderation DM failed for guild %s: %s",
+            guild_id,
+            type(error).__name__,
+        )
+
+
 def permission_required(permission):
     """Enforce a leaf's permission without hiding the public /mod group."""
 
@@ -308,6 +320,55 @@ class ModerationCog(commands.Cog):
             f"{config.MOD_AUTO_TIMEOUT_MINUTES} minutes."
         )
 
+    async def _notify_automod_warning(
+        self, message, reason, warning_count, threshold, outcome
+    ):
+        """Notify the offender without letting delivery failures stop logging."""
+        author = message.author
+        count_text = str(warning_count)
+
+        if threshold is not None:
+            count_text += f"/{threshold}"
+
+        timeout_note = (
+            outcome
+            if outcome and outcome.startswith("Automatic timeout applied")
+            else None
+        )
+        dm_lines = [
+            f"🛡️ Automod removed your message in **{message.guild.name}**.",
+            f"Rule violated: {reason}",
+            f"Current warnings: {count_text}",
+        ]
+
+        if timeout_note:
+            dm_lines.append(timeout_note)
+
+        await _safe_dm(author, "\n".join(dm_lines), message.guild.id)
+
+        notice = (
+            f"{author.mention} Automod removed your message: {reason}. "
+            f"Warnings: {count_text}."
+        )
+
+        if timeout_note:
+            notice += f" {timeout_note}"
+
+        try:
+            await message.channel.send(
+                notice,
+                delete_after=6,
+                allowed_mentions=discord.AllowedMentions(
+                    users=[author], everyone=False, roles=False
+                ),
+            )
+        except (discord.Forbidden, discord.HTTPException) as error:
+            logger.debug(
+                "Automod channel notice failed for guild %s: %s",
+                message.guild.id,
+                type(error).__name__,
+            )
+
     @mod_group.command(name="warn", description="Warn a server member.")
     @modules_runtime.require_module("community.moderation")
     @permission_required("moderate_members")
@@ -420,6 +481,12 @@ class ModerationCog(commands.Cog):
             f"✅ Cleared **{removed}** warning(s) for {member.mention}. "
             "The auto-timeout count now starts from zero.",
         )
+        await _safe_dm(
+            member,
+            f"🛡️ Your warnings were cleared in "
+            f"**{interaction.guild.name}**.\nWarnings removed: {removed}.",
+            interaction.guild.id,
+        )
         await self._send_mod_log(
             interaction.guild,
             "Warnings cleared",
@@ -495,6 +562,12 @@ class ModerationCog(commands.Cog):
             interaction,
             f"✅ Timed out {member.mention} for **{minutes}** minute(s).",
         )
+        await _safe_dm(
+            member,
+            f"🛡️ You were timed out in **{interaction.guild.name}** for "
+            f"**{minutes}** minute(s).\nReason: {reason}",
+            interaction.guild.id,
+        )
         await self._send_mod_log(
             interaction.guild,
             "Member timed out",
@@ -527,6 +600,7 @@ class ModerationCog(commands.Cog):
             await _reply(interaction, problem)
             return
 
+        has_reason = bool(str(reason or "").strip())
         reason = _reason_text(reason)
         audit_reason = (
             f"{interaction.user.display_name} ({interaction.user.id}): {reason}"
@@ -553,6 +627,14 @@ class ModerationCog(commands.Cog):
             return
 
         await _reply(interaction, f"✅ Removed the timeout for {member.mention}.")
+        dm_text = (
+            f"🛡️ Your timeout was removed in **{interaction.guild.name}**."
+        )
+
+        if has_reason:
+            dm_text += f"\nReason: {reason}"
+
+        await _safe_dm(member, dm_text, interaction.guild.id)
         await self._send_mod_log(
             interaction.guild,
             "Member timeout removed",
@@ -641,12 +723,29 @@ class ModerationCog(commands.Cog):
     )
     @modules_runtime.require_module("community.moderation")
     @permission_required("manage_guild")
-    @app_commands.describe(channel="Text channel (default: this channel).")
+    @app_commands.describe(
+        channel="Text channel (default: this channel).",
+        clear="Clear the moderation log channel without selecting one.",
+    )
     async def logchannel(
         self,
         interaction,
         channel: discord.TextChannel = None,
+        clear: bool = False,
     ):
+        if clear:
+            settings = await asyncio.to_thread(
+                db.get_mod_settings, interaction.guild.id
+            )
+            settings.mod_log_channel_id = None
+            await asyncio.to_thread(db.save_mod_settings, settings)
+            await _reply(
+                interaction,
+                "✅ Moderation logging is cleared. No mod-log messages "
+                "will be sent.",
+            )
+            return
+
         channel = channel or interaction.channel
         channel_type = getattr(channel, "type", discord.ChannelType.text)
 
@@ -873,6 +972,13 @@ class ModerationCog(commands.Cog):
         if warning_count is not None:
             outcome = await self._maybe_auto_timeout(
                 guild, author, settings, warning_count
+            )
+            await self._notify_automod_warning(
+                message,
+                reason,
+                warning_count,
+                settings.auto_timeout_threshold,
+                outcome,
             )
 
         details = (

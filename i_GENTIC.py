@@ -12,6 +12,7 @@ import types as _std_types
 
 import config
 import db
+import leveling
 import module_registry
 import modules_runtime
 import onboarding_backfill
@@ -69,6 +70,13 @@ from config import (
     IMAGE_ONLY_CAPTION,
     MULTI_IMAGE_CAPTION,
     CHAT_SYSTEM_PROMPT,
+    LEVEL_XP_MIN,
+    LEVEL_XP_MAX,
+    LEVEL_XP_COOLDOWN_SECONDS,
+    LEVEL_REWARD_CAP_FREE,
+    LEVEL_LEADERBOARD_SIZE,
+    LEVEL_MAX_XP,
+    level_reward_cap,
 )
 
 from state import (
@@ -80,6 +88,7 @@ from state import (
     task_views,
     task_alert_users,
     task_alert_channels,
+    level_cooldowns,
 )
 
 from db import (
@@ -179,6 +188,34 @@ from db import (
     kb_get_cached_embedding,
     kb_put_cached_embedding,
     kb_log_query,
+    LevelSettings,
+    LevelProfile,
+    LevelChange,
+    get_level_profile,
+    record_level_activity,
+    set_level_xp,
+    reset_level_profile,
+    get_level_leaderboard,
+    get_level_rank,
+    get_level_settings,
+    save_level_settings,
+    set_level_announce_channel,
+    set_level_announce_enabled,
+    add_level_ignored_channel,
+    remove_level_ignored_channel,
+    list_level_rewards,
+    count_level_rewards,
+    add_level_reward,
+    remove_level_reward,
+)
+
+from leveling import (
+    LEVEL_BASE_XP,
+    LEVEL_STEP_XP,
+    xp_for_level,
+    level_from_xp,
+    level_progress,
+    progress_bar,
 )
 
 from usage_caps import (
@@ -209,6 +246,7 @@ if not bot.extensions:
         "cogs.son_memes",
         "cogs.ai_chat",
         "cogs.study",
+        "cogs.levels",
         "cogs.setup",
         "cogs.knowledge",
         "cogs.onboarding",
@@ -226,6 +264,7 @@ reminders = sys.modules["cogs.reminders"]
 son_memes = sys.modules["cogs.son_memes"]
 ai_chat = sys.modules["cogs.ai_chat"]
 study = sys.modules["cogs.study"]
+levels = sys.modules["cogs.levels"]
 setup = sys.modules["cogs.setup"]
 knowledge = sys.modules["cogs.knowledge"]
 onboarding = sys.modules["cogs.onboarding"]

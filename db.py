@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 import config as _config
 import state
+from leveling import level_from_xp
 
 # --- DATABASE SETUP & THREADED HELPERS ---
 def db_connect():
@@ -1191,6 +1192,50 @@ def _init_db_sync():
             PRIMARY KEY (guild_id, module_id)
         )
     """)
+
+    # --- COMMUNITY LEVELS ---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_level_users (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            xp INTEGER NOT NULL DEFAULT 0,
+            level INTEGER NOT NULL DEFAULT 0,
+            messages INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, user_id)
+        )
+    """)
+
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_guild_level_users_board "
+        "ON guild_level_users (guild_id, xp DESC, user_id ASC)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_level_settings (
+            guild_id INTEGER PRIMARY KEY,
+            announce_channel_id INTEGER,
+            announce_enabled INTEGER NOT NULL DEFAULT 1,
+            ignored_channel_ids TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_level_rewards (
+            guild_id INTEGER NOT NULL,
+            level INTEGER NOT NULL,
+            role_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, level, role_id)
+        )
+    """)
+
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_guild_level_rewards_level "
+        "ON guild_level_rewards (guild_id, level)"
+    )
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
@@ -2410,3 +2455,341 @@ def kb_log_query(guild_id, user_id, outcome, latency_ms, chunk_ids):
     )
     conn.commit()
     conn.close()
+
+
+# --- COMMUNITY LEVELS ---
+@dataclass
+class LevelSettings:
+    guild_id: int
+    announce_channel_id: int = None
+    announce_enabled: bool = True
+    ignored_channel_ids: list = field(default_factory=list)
+
+
+@dataclass
+class LevelProfile:
+    guild_id: int
+    user_id: int
+    xp: int
+    level: int
+    messages: int
+
+
+@dataclass
+class LevelChange:
+    before: "LevelProfile"
+    after: LevelProfile
+
+    @property
+    def previous_level(self):
+        return self.before.level if self.before is not None else 0
+
+    @property
+    def leveled_up(self):
+        return self.after.level > self.previous_level
+
+
+def _level_now():
+    return datetime.datetime.now(_config.IST).isoformat()
+
+
+def get_level_profile(guild_id, user_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT xp, level, messages FROM guild_level_users "
+        "WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id),
+    ).fetchone()
+    conn.close()
+
+    if row is None:
+        return None
+
+    return LevelProfile(
+        guild_id=guild_id,
+        user_id=user_id,
+        xp=int(row[0]),
+        level=int(row[1]),
+        messages=int(row[2]),
+    )
+
+
+def record_level_activity(guild_id, user_id, xp=0):
+    """Count one eligible message and optionally add XP, atomically."""
+    xp = max(0, int(xp))
+    now = _level_now()
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT xp, level, messages FROM guild_level_users "
+            "WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ).fetchone()
+
+        if row is None:
+            before = None
+            new_xp = xp
+            new_messages = 1
+        else:
+            before = LevelProfile(
+                guild_id=guild_id,
+                user_id=user_id,
+                xp=int(row[0]),
+                level=int(row[1]),
+                messages=int(row[2]),
+            )
+            new_xp = before.xp + xp
+            new_messages = before.messages + 1
+
+        new_level = level_from_xp(new_xp)
+        conn.execute(
+            "INSERT INTO guild_level_users "
+            "(guild_id, user_id, xp, level, messages, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET "
+            "xp = excluded.xp, level = excluded.level, "
+            "messages = excluded.messages, updated_at = excluded.updated_at",
+            (guild_id, user_id, new_xp, new_level, new_messages, now, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    after = LevelProfile(
+        guild_id=guild_id,
+        user_id=user_id,
+        xp=new_xp,
+        level=new_level,
+        messages=new_messages,
+    )
+    return LevelChange(before=before, after=after)
+
+
+def set_level_xp(guild_id, user_id, xp):
+    """Overwrite a member's XP; message count is preserved."""
+    xp = max(0, min(int(xp), _config.LEVEL_MAX_XP))
+    level = level_from_xp(xp)
+    now = _level_now()
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT xp, level, messages FROM guild_level_users "
+            "WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ).fetchone()
+
+        if row is None:
+            before = None
+            messages = 0
+        else:
+            before = LevelProfile(
+                guild_id=guild_id,
+                user_id=user_id,
+                xp=int(row[0]),
+                level=int(row[1]),
+                messages=int(row[2]),
+            )
+            messages = before.messages
+
+        conn.execute(
+            "INSERT INTO guild_level_users "
+            "(guild_id, user_id, xp, level, messages, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET "
+            "xp = excluded.xp, level = excluded.level, "
+            "updated_at = excluded.updated_at",
+            (guild_id, user_id, xp, level, messages, now, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    after = LevelProfile(
+        guild_id=guild_id,
+        user_id=user_id,
+        xp=xp,
+        level=level,
+        messages=messages,
+    )
+    return LevelChange(before=before, after=after)
+
+
+def reset_level_profile(guild_id, user_id):
+    return set_level_xp(guild_id, user_id, 0)
+
+
+def get_level_leaderboard(guild_id, limit=10):
+    limit = max(1, min(int(limit), 100))
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT user_id, xp, level, messages FROM guild_level_users "
+        "WHERE guild_id = ? AND xp > 0 "
+        "ORDER BY xp DESC, user_id ASC LIMIT ?",
+        (guild_id, limit),
+    ).fetchall()
+    conn.close()
+    return [
+        (int(row[0]), int(row[1]), int(row[2]), int(row[3]))
+        for row in rows
+    ]
+
+
+def get_level_rank(guild_id, user_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT xp FROM guild_level_users "
+        "WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id),
+    ).fetchone()
+
+    if row is None or int(row[0]) <= 0:
+        conn.close()
+        return None
+
+    xp = int(row[0])
+    ahead = conn.execute(
+        "SELECT COUNT(*) FROM guild_level_users "
+        "WHERE guild_id = ? AND xp > 0 "
+        "AND (xp > ? OR (xp = ? AND user_id < ?))",
+        (guild_id, xp, xp, user_id),
+    ).fetchone()[0]
+    conn.close()
+    return int(ahead) + 1
+
+
+def get_level_settings(guild_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT announce_channel_id, announce_enabled, ignored_channel_ids "
+        "FROM guild_level_settings WHERE guild_id = ?",
+        (guild_id,),
+    ).fetchone()
+    conn.close()
+
+    if row is None:
+        return LevelSettings(guild_id=guild_id)
+
+    return LevelSettings(
+        guild_id=guild_id,
+        announce_channel_id=row[0],
+        announce_enabled=bool(row[1]),
+        ignored_channel_ids=_json_id_list(row[2]),
+    )
+
+
+def save_level_settings(settings):
+    conn = db_connect()
+    conn.execute(
+        "INSERT INTO guild_level_settings "
+        "(guild_id, announce_channel_id, announce_enabled, "
+        "ignored_channel_ids, updated_at) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET "
+        "announce_channel_id = excluded.announce_channel_id, "
+        "announce_enabled = excluded.announce_enabled, "
+        "ignored_channel_ids = excluded.ignored_channel_ids, "
+        "updated_at = excluded.updated_at",
+        (
+            settings.guild_id,
+            settings.announce_channel_id,
+            1 if settings.announce_enabled else 0,
+            json.dumps(list(settings.ignored_channel_ids)),
+            _level_now(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def set_level_announce_channel(guild_id, channel_id):
+    settings = get_level_settings(guild_id)
+    settings.announce_channel_id = channel_id
+    save_level_settings(settings)
+
+
+def set_level_announce_enabled(guild_id, enabled):
+    settings = get_level_settings(guild_id)
+    settings.announce_enabled = bool(enabled)
+    save_level_settings(settings)
+
+
+def add_level_ignored_channel(guild_id, channel_id):
+    settings = get_level_settings(guild_id)
+
+    if channel_id in settings.ignored_channel_ids:
+        return False
+
+    settings.ignored_channel_ids.append(channel_id)
+    save_level_settings(settings)
+    return True
+
+
+def remove_level_ignored_channel(guild_id, channel_id):
+    settings = get_level_settings(guild_id)
+
+    if channel_id not in settings.ignored_channel_ids:
+        return False
+
+    settings.ignored_channel_ids.remove(channel_id)
+    save_level_settings(settings)
+    return True
+
+
+def list_level_rewards(guild_id):
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT level, role_id FROM guild_level_rewards "
+        "WHERE guild_id = ? ORDER BY level ASC, role_id ASC",
+        (guild_id,),
+    ).fetchall()
+    conn.close()
+    return [(int(row[0]), int(row[1])) for row in rows]
+
+
+def count_level_rewards(guild_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT COUNT(*) FROM guild_level_rewards WHERE guild_id = ?",
+        (guild_id,),
+    ).fetchone()
+    conn.close()
+    return int(row[0])
+
+
+def add_level_reward(guild_id, level, role_id):
+    conn = db_connect()
+    cursor = conn.execute(
+        "INSERT OR IGNORE INTO guild_level_rewards "
+        "(guild_id, level, role_id, created_at) VALUES (?, ?, ?, ?)",
+        (guild_id, int(level), int(role_id), _level_now()),
+    )
+    conn.commit()
+    added = cursor.rowcount == 1
+    conn.close()
+    return added
+
+
+def remove_level_reward(guild_id, level, role_id=None):
+    conn = db_connect()
+
+    if role_id is None:
+        cursor = conn.execute(
+            "DELETE FROM guild_level_rewards "
+            "WHERE guild_id = ? AND level = ?",
+            (guild_id, int(level)),
+        )
+    else:
+        cursor = conn.execute(
+            "DELETE FROM guild_level_rewards "
+            "WHERE guild_id = ? AND level = ? AND role_id = ?",
+            (guild_id, int(level), int(role_id)),
+        )
+
+    conn.commit()
+    removed = cursor.rowcount
+    conn.close()
+    return int(removed)

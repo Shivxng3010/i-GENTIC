@@ -188,7 +188,9 @@ class TestRegistry(ModuleTestCase):
     def test_community_preset_contents(self):
         self.assertEqual(
             registry.enabled_modules_for_preset("community"),
-            frozenset({"core", "shared.reminders"}),
+            frozenset(
+                {"core", "shared.reminders", "community.levels"}
+            ),
         )
 
     def test_unconfigured_is_core_only(self):
@@ -226,7 +228,6 @@ class TestRegistry(ModuleTestCase):
             "community.auto_roles",
             "community.mod_logs",
             "community.embeds",
-            "community.levels",
             "community.tickets",
             "community.verification",
         ):
@@ -349,10 +350,10 @@ class TestRuntimeState(ModuleTestCase):
         self.assertFalse(runtime.is_module_enabled(GUILD_A, "ai.chat"))
 
     def test_unimplemented_module_is_never_enabled(self):
-        app.set_guild_mode(GUILD_A, "study", {"core", "community.levels"})
+        app.set_guild_mode(GUILD_A, "study", {"core", "community.tickets"})
 
         self.assertFalse(
-            runtime.is_module_enabled(GUILD_A, "community.levels")
+            runtime.is_module_enabled(GUILD_A, "community.tickets")
         )
 
     def test_unknown_module_is_never_enabled(self):
@@ -390,7 +391,7 @@ class TestRuntimeState(ModuleTestCase):
             runtime.apply_mode(GUILD_A, "community")
         )
 
-        self.assertEqual(enabled, frozenset())
+        self.assertEqual(enabled, frozenset({"community.levels"}))
         self.assertIn("study.voice", disabled)
 
     def test_custom_mode_keeps_modules(self):
@@ -440,7 +441,7 @@ class TestRuntimeState(ModuleTestCase):
     def test_unimplemented_cannot_be_enabled(self):
         with self.assertRaises(ValueError):
             asyncio.run(
-                runtime.set_module_enabled(GUILD_A, "community.levels", True)
+                runtime.set_module_enabled(GUILD_A, "community.tickets", True)
             )
 
     def test_unknown_cannot_be_enabled(self):
@@ -585,7 +586,7 @@ class TestCommandTree(ModuleTestCase):
     def test_unimplemented_modules_are_not_registered(self):
         names = {command.name for command in app.bot.tree.get_commands()}
 
-        for reserved in ("mod", "levels", "giveaway", "poll", "ticket"):
+        for reserved in ("mod", "giveaway", "poll", "ticket"):
             self.assertNotIn(reserved, names)
 
 
@@ -613,16 +614,17 @@ class TestModulesCog(ModuleTestCase):
         values = "\n".join(field.value for field in embed.fields)
 
         self.assertIn("study.voice", values)
-        self.assertNotIn("community.levels", values)
+        self.assertIn("community.levels", values)
+        self.assertNotIn("community.tickets", values)
         self.assertIn("Unconfigured", embed.description)
 
     def test_modules_enable_rejects_unimplemented(self):
         interaction = FakeInteraction(FakeGuild(GUILD_A))
-        self.invoke("enable", interaction, "community.levels")
+        self.invoke("enable", interaction, "community.tickets")
 
         self.assertIn("not available yet", interaction.response.messages[0][0])
         self.assertFalse(
-            runtime.is_module_enabled(GUILD_A, "community.levels")
+            runtime.is_module_enabled(GUILD_A, "community.tickets")
         )
 
     def test_modules_enable_rejects_unknown(self):

@@ -248,9 +248,34 @@ MODULE_SPECS = {
     "community.levels": ModuleSpec(
         id="community.levels",
         name="Levels",
-        description="Activity XP and rank cards.",
+        description="Activity XP, rank cards, and level role rewards.",
         category="community",
-        implemented=False,
+        commands=(
+            "/levels rank",
+            "/levels leaderboard",
+            "/levels announce channel",
+            "/levels announce toggle",
+            "/levels rewards add",
+            "/levels rewards remove",
+            "/levels rewards list",
+            "/levels ignored add",
+            "/levels ignored remove",
+            "/levels ignored list",
+            "/levels xp set",
+            "/levels xp reset",
+        ),
+        admin_commands=(
+            "/levels announce channel",
+            "/levels announce toggle",
+            "/levels rewards add",
+            "/levels rewards remove",
+            "/levels rewards list",
+            "/levels ignored add",
+            "/levels ignored remove",
+            "/levels ignored list",
+            "/levels xp set",
+            "/levels xp reset",
+        ),
     ),
     "community.custom_commands": ModuleSpec(
         id="community.custom_commands",
@@ -375,6 +400,7 @@ COMMUNITY_PRESET = frozenset(
         "community.auto_roles",
         "community.mod_logs",
         "community.embeds",
+        "community.levels",
     }
 )
 

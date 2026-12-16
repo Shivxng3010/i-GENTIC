@@ -40,6 +40,7 @@ EXTENSIONS = (
     "cogs.son_memes",
     "cogs.ai_chat",
     "cogs.study",
+    "cogs.levels",
     "cogs.setup",
     "cogs.knowledge",
     "cogs.onboarding",

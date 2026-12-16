@@ -284,6 +284,32 @@ RAG_QUERY_LIMIT_PRO = _env_int(
     "IGENTIC_RAG_QUERY_LIMIT_PRO", 100, minimum=1
 )
 
+# --- COMMUNITY LEVELS ---
+LEVEL_XP_MIN = _env_int("IGENTIC_LEVEL_XP_MIN", 15, minimum=1)
+LEVEL_XP_MAX = _env_int(
+    "IGENTIC_LEVEL_XP_MAX", 25, minimum=LEVEL_XP_MIN
+)
+LEVEL_XP_COOLDOWN_SECONDS = _env_int(
+    "IGENTIC_LEVEL_XP_COOLDOWN_SECONDS", 60, minimum=0
+)
+LEVEL_REWARD_CAP_FREE = _env_int(
+    "IGENTIC_LEVEL_REWARD_CAP_FREE", 3, minimum=1
+)
+LEVEL_LEADERBOARD_SIZE = min(
+    25, _env_int("IGENTIC_LEVEL_LEADERBOARD_SIZE", 10, minimum=1)
+)
+LEVEL_MAX_XP = _env_int(
+    "IGENTIC_LEVEL_MAX_XP", 10_000_000, minimum=1000
+)
+
+
+def level_reward_cap(tier):
+    """Free guilds cap level role rewards; paid tiers are unlimited."""
+    if tier in ("pro", "white_label"):
+        return None
+
+    return LEVEL_REWARD_CAP_FREE
+
 # Version pins: bump when behavior changes so stale vectors are never reused.
 NORMALIZER_VERSION = "v1"
 PARSER_VERSION = "v1"

@@ -50,3 +50,6 @@ study_vc_members = {}
 
 # (guild_id, user_id) -> {alias: chunk_id} for the latest grounded answer.
 kb_aliases = {}
+
+# (guild_id, user_id) -> monotonic timestamp of the last XP award.
+level_cooldowns = {}

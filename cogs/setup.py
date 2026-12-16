@@ -13,9 +13,11 @@ import usage_caps
 import onboarding_backfill
 import onboarding_threads
 from db import (
+    count_level_rewards,
     get_entitlement,
     get_guild_config,
     get_guild_module_state,
+    get_level_settings,
     list_onboarding_threads,
     save_guild_config,
 )
@@ -384,6 +386,23 @@ async def setup_show(interaction: discord.Interaction):
         ),
         inline=False,
     )
+    if "community.levels" in enabled:
+        level_settings = get_level_settings(guild_id)
+        reward_count = count_level_rewards(guild_id)
+        reward_cap = bot_config.level_reward_cap(entitlement.tier)
+        embed.add_field(
+            name="Levels",
+            value=(
+                "Announcements: "
+                f"{'on' if level_settings.announce_enabled else 'off'} in "
+                f"{_channel_text(level_settings.announce_channel_id)}\n"
+                "Role rewards: "
+                f"{reward_count}"
+                + ("" if reward_cap is None else f" / {reward_cap}")
+            ),
+            inline=False,
+        )
+
     embed.add_field(
         name=f"AI usage ({summary['period']} UTC)",
         value=(

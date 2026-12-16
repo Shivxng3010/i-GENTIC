@@ -234,9 +234,30 @@ MODULE_SPECS = {
     "community.moderation": ModuleSpec(
         id="community.moderation",
         name="Moderation",
-        description="Kick, ban, timeout, and purge commands.",
+        description=(
+            "Warnings, timeouts, purge, automod, and moderation log embeds."
+        ),
         category="community",
-        implemented=False,
+        commands=(
+            "/mod warn",
+            "/mod warnings",
+            "/mod clearwarns",
+            "/mod timeout",
+            "/mod untimeout",
+            "/mod purge",
+            "/mod logchannel",
+            "/mod automod",
+        ),
+        admin_commands=(
+            "/mod warn",
+            "/mod warnings",
+            "/mod clearwarns",
+            "/mod timeout",
+            "/mod untimeout",
+            "/mod purge",
+            "/mod logchannel",
+            "/mod automod",
+        ),
     ),
     "community.reaction_roles": ModuleSpec(
         id="community.reaction_roles",
@@ -401,6 +422,7 @@ COMMUNITY_PRESET = frozenset(
         "community.mod_logs",
         "community.embeds",
         "community.levels",
+        "community.moderation",
     }
 )
 

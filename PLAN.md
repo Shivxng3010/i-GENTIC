@@ -589,6 +589,19 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 
 ---
 
+## 12.5 Phase 17 — community.moderation (implemented locally)
+
+- Registry: `community.moderation` is implemented, included in Community/Hybrid presets, excluded from Study/legacy seeds, and all eight `/mod` leaves are admin-only for role-aware `/help`. Preset version remains 1; existing guilds opt in with `/setup mode community` or `/modules enable community.moderation`.
+- Storage: idempotent `guild_mod_settings` and `guild_mod_warnings` tables plus a guild/user warning index. Warning add/count and clear operations use `BEGIN IMMEDIATE`; no SQLite `RETURNING` dependency.
+- Commands: `/mod warn`, `warnings`, `clearwarns`, `timeout`, `untimeout`, `purge`, `logchannel`, and `automod`, all depth 2 on a class-level cog group with verified command binding. Runtime permission and actor/bot role-hierarchy checks apply per leaf; only the guild owner bypasses actor-versus-target hierarchy.
+- Purge: optional member filter, 1–100 inspected messages, bot Manage Messages + Read Message History checks, and ephemeral deferral before bulk deletion.
+- Mod logs: bot-generated embeds only (no native Discord Audit Log ingestion). Log-channel configuration rejects non-text channels and missing Send Messages/Embed Links permissions; log failures do not roll back moderation actions.
+- Automod: Free deletes Discord invites. Pro/White-Label adds external-link and six-messages-in-ten-seconds spam guards plus a configurable 1–20 warning threshold (`0` disables) with a 10-minute automatic timeout. Manual and system warnings count together; `/mod clearwarns` resets the count. Free Pro-rule configuration returns the upgrade CTA without partial writes, and entitlement is rechecked at runtime.
+- State: guild/user spam timestamps live in `state.mod_spam_messages`, with stale-entry pruning after 5,000 tracked users and guild-scoped cleanup when the module is disabled.
+- Tests: `tests/test_phase17.py` (27 tests) covers registry/binding, DB scoping/transactions, hierarchy and Administrator-timeout failures, moderation flows, filtered purge, mod-log embeds/failures, Free/Pro automod, threshold behavior, bypasses, pruning, `/setup show`, and `/help`. Full suite: **537 tests passing**.
+
+---
+
 ## 13. Risks & Gotchas
 
 1. **Token leak:** rotate before anything public; never commit `.env`.

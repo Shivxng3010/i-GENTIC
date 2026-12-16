@@ -53,3 +53,6 @@ kb_aliases = {}
 
 # (guild_id, user_id) -> monotonic timestamp of the last XP award.
 level_cooldowns = {}
+
+# (guild_id, user_id) -> recent monotonic message timestamps for automod spam.
+mod_spam_messages = {}

@@ -18,6 +18,7 @@ from db import (
     get_guild_config,
     get_guild_module_state,
     get_level_settings,
+    get_mod_settings,
     list_onboarding_threads,
     save_guild_config,
 )
@@ -399,6 +400,33 @@ async def setup_show(interaction: discord.Interaction):
                 "Role rewards: "
                 f"{reward_count}"
                 + ("" if reward_cap is None else f" / {reward_cap}")
+            ),
+            inline=False,
+        )
+
+    if "community.moderation" in enabled:
+        mod_settings = get_mod_settings(guild_id)
+        guards = [
+            label
+            for label, enabled_guard in (
+                ("invites", mod_settings.invite_guard_enabled),
+                ("links", mod_settings.link_guard_enabled),
+                ("spam", mod_settings.spam_guard_enabled),
+            )
+            if enabled_guard
+        ]
+        threshold = mod_settings.auto_timeout_threshold
+        embed.add_field(
+            name="Moderation",
+            value=(
+                f"Mod log: {_channel_text(mod_settings.mod_log_channel_id)}\n"
+                f"Guards: {', '.join(guards) if guards else 'off'}\n"
+                "Auto-timeout: "
+                + (
+                    f"at {threshold} warning(s)"
+                    if threshold is not None
+                    else "off"
+                )
             ),
             inline=False,
         )

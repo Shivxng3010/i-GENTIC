@@ -41,6 +41,7 @@ EXTENSIONS = (
     "cogs.ai_chat",
     "cogs.study",
     "cogs.levels",
+    "cogs.moderation",
     "cogs.setup",
     "cogs.knowledge",
     "cogs.onboarding",

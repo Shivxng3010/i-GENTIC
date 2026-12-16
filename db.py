@@ -1237,6 +1237,35 @@ def _init_db_sync():
         "ON guild_level_rewards (guild_id, level)"
     )
 
+    # --- COMMUNITY MODERATION ---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_mod_settings (
+            guild_id INTEGER PRIMARY KEY,
+            mod_log_channel_id INTEGER,
+            invite_guard_enabled INTEGER NOT NULL DEFAULT 0,
+            link_guard_enabled INTEGER NOT NULL DEFAULT 0,
+            spam_guard_enabled INTEGER NOT NULL DEFAULT 0,
+            auto_timeout_threshold INTEGER,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_mod_warnings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            moderator_id INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_guild_mod_warnings_user "
+        "ON guild_mod_warnings (guild_id, user_id, id DESC)"
+    )
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
             guild_id INTEGER NOT NULL,
@@ -2793,3 +2822,181 @@ def remove_level_reward(guild_id, level, role_id=None):
     removed = cursor.rowcount
     conn.close()
     return int(removed)
+
+
+# --- COMMUNITY MODERATION ---
+@dataclass
+class ModSettings:
+    guild_id: int
+    mod_log_channel_id: int = None
+    invite_guard_enabled: bool = False
+    link_guard_enabled: bool = False
+    spam_guard_enabled: bool = False
+    auto_timeout_threshold: int = None
+
+
+@dataclass(frozen=True)
+class ModWarning:
+    id: int
+    guild_id: int
+    user_id: int
+    moderator_id: int
+    reason: str
+    created_at: str
+
+
+def _mod_now():
+    return datetime.datetime.now(_config.IST).isoformat()
+
+
+def get_mod_settings(guild_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT mod_log_channel_id, invite_guard_enabled, "
+        "link_guard_enabled, spam_guard_enabled, auto_timeout_threshold "
+        "FROM guild_mod_settings WHERE guild_id = ?",
+        (guild_id,),
+    ).fetchone()
+    conn.close()
+
+    if row is None:
+        return ModSettings(guild_id=guild_id)
+
+    return ModSettings(
+        guild_id=guild_id,
+        mod_log_channel_id=row[0],
+        invite_guard_enabled=bool(row[1]),
+        link_guard_enabled=bool(row[2]),
+        spam_guard_enabled=bool(row[3]),
+        auto_timeout_threshold=row[4],
+    )
+
+
+def save_mod_settings(settings):
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO guild_mod_settings "
+            "(guild_id, mod_log_channel_id, invite_guard_enabled, "
+            "link_guard_enabled, spam_guard_enabled, "
+            "auto_timeout_threshold, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET "
+            "mod_log_channel_id = excluded.mod_log_channel_id, "
+            "invite_guard_enabled = excluded.invite_guard_enabled, "
+            "link_guard_enabled = excluded.link_guard_enabled, "
+            "spam_guard_enabled = excluded.spam_guard_enabled, "
+            "auto_timeout_threshold = excluded.auto_timeout_threshold, "
+            "updated_at = excluded.updated_at",
+            (
+                settings.guild_id,
+                settings.mod_log_channel_id,
+                1 if settings.invite_guard_enabled else 0,
+                1 if settings.link_guard_enabled else 0,
+                1 if settings.spam_guard_enabled else 0,
+                settings.auto_timeout_threshold,
+                _mod_now(),
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def add_mod_warning(guild_id, user_id, moderator_id, reason):
+    """Insert one warning and return its guild/user count atomically."""
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO guild_mod_warnings "
+            "(guild_id, user_id, moderator_id, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                guild_id,
+                user_id,
+                moderator_id,
+                str(reason).strip(),
+                _mod_now(),
+            ),
+        )
+        count = conn.execute(
+            "SELECT COUNT(*) FROM guild_mod_warnings "
+            "WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ).fetchone()[0]
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return int(count)
+
+
+def list_mod_warnings(guild_id, user_id, limit=None):
+    limit = _config.MOD_WARNINGS_LIMIT if limit is None else limit
+    limit = max(1, min(int(limit), 100))
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT id, moderator_id, reason, created_at "
+        "FROM guild_mod_warnings WHERE guild_id = ? AND user_id = ? "
+        "ORDER BY id DESC LIMIT ?",
+        (guild_id, user_id, limit),
+    ).fetchall()
+    conn.close()
+    return [
+        ModWarning(
+            id=int(row[0]),
+            guild_id=guild_id,
+            user_id=user_id,
+            moderator_id=int(row[1]),
+            reason=row[2],
+            created_at=row[3],
+        )
+        for row in rows
+    ]
+
+
+def count_mod_warnings(guild_id, user_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT COUNT(*) FROM guild_mod_warnings "
+        "WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id),
+    ).fetchone()
+    conn.close()
+    return int(row[0])
+
+
+def clear_mod_warnings(guild_id, user_id):
+    """Delete a member's warnings and return the previous count."""
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        count = conn.execute(
+            "SELECT COUNT(*) FROM guild_mod_warnings "
+            "WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ).fetchone()[0]
+        conn.execute(
+            "DELETE FROM guild_mod_warnings "
+            "WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return int(count)

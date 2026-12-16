@@ -189,7 +189,12 @@ class TestRegistry(ModuleTestCase):
         self.assertEqual(
             registry.enabled_modules_for_preset("community"),
             frozenset(
-                {"core", "shared.reminders", "community.levels"}
+                {
+                    "core",
+                    "shared.reminders",
+                    "community.levels",
+                    "community.moderation",
+                }
             ),
         )
 
@@ -391,7 +396,10 @@ class TestRuntimeState(ModuleTestCase):
             runtime.apply_mode(GUILD_A, "community")
         )
 
-        self.assertEqual(enabled, frozenset({"community.levels"}))
+        self.assertEqual(
+            enabled,
+            frozenset({"community.levels", "community.moderation"}),
+        )
         self.assertIn("study.voice", disabled)
 
     def test_custom_mode_keeps_modules(self):
@@ -586,7 +594,7 @@ class TestCommandTree(ModuleTestCase):
     def test_unimplemented_modules_are_not_registered(self):
         names = {command.name for command in app.bot.tree.get_commands()}
 
-        for reserved in ("mod", "giveaway", "poll", "ticket"):
+        for reserved in ("giveaway", "poll", "ticket"):
             self.assertNotIn(reserved, names)
 
 

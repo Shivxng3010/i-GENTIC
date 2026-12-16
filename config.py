@@ -310,6 +310,25 @@ def level_reward_cap(tier):
 
     return LEVEL_REWARD_CAP_FREE
 
+
+# --- COMMUNITY MODERATION ---
+MOD_WARNINGS_LIMIT = min(
+    25, _env_int("IGENTIC_MOD_WARNINGS_LIMIT", 10, minimum=1)
+)
+MOD_WARN_REASON_MAX_CHARS = _env_int(
+    "IGENTIC_MOD_WARN_REASON_MAX_CHARS", 500, minimum=100
+)
+MOD_SPAM_MESSAGES = _env_int(
+    "IGENTIC_MOD_SPAM_MESSAGES", 6, minimum=2
+)
+MOD_SPAM_WINDOW_SECONDS = _env_int(
+    "IGENTIC_MOD_SPAM_WINDOW_SECONDS", 10, minimum=1
+)
+MOD_AUTO_TIMEOUT_MINUTES = min(
+    28 * 24 * 60,
+    _env_int("IGENTIC_MOD_AUTO_TIMEOUT_MINUTES", 10, minimum=1),
+)
+
 # Version pins: bump when behavior changes so stale vectors are never reused.
 NORMALIZER_VERSION = "v1"
 PARSER_VERSION = "v1"

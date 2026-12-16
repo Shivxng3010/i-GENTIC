@@ -362,14 +362,17 @@ async def is_ai_chat_allowed(message, config) -> bool:
     return False
 
 
-ai_group = app_commands.Group(
-    name="ai",
-    description="AI chat controls.",
-)
-
-
 class AIChatCog(commands.Cog):
     """Gemini chat handling for configured channels and DMs."""
+
+    # Class-level group so CogMeta binds ``reset_chat`` to the cog instance.
+    # A module-level group added with ``tree.add_command`` leaves
+    # ``binding = None``, so discord.py would call reset_chat(interaction)
+    # without self and report CommandSignatureMismatch.
+    ai_group = app_commands.Group(
+        name="ai",
+        description="AI chat controls.",
+    )
 
     def __init__(self, bot):
         self.bot = bot
@@ -665,6 +668,3 @@ async def _disable_ai_chat(guild_id):
 async def setup(bot):
     modules_runtime.register_disable_hook("ai.chat", _disable_ai_chat)
     await bot.add_cog(AIChatCog(bot))
-
-    if bot.tree.get_command("ai") is None:
-        bot.tree.add_command(ai_group)

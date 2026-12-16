@@ -20,37 +20,6 @@ from db import get_entitlement
 
 logger = logging.getLogger("i_GENTIC.levels")
 
-levels_group = app_commands.Group(
-    name="levels",
-    description="Activity XP, ranks, and level role rewards.",
-    guild_only=True,
-)
-
-announce_group = app_commands.Group(
-    name="announce",
-    description="Level-up announcement settings.",
-    parent=levels_group,
-)
-
-rewards_group = app_commands.Group(
-    name="rewards",
-    description="Roles granted at milestone levels.",
-    parent=levels_group,
-)
-
-ignored_group = app_commands.Group(
-    name="ignored",
-    description="Channels where messages earn no XP.",
-    parent=levels_group,
-)
-
-xp_group = app_commands.Group(
-    name="xp",
-    description="Adjust a member's XP.",
-    parent=levels_group,
-)
-
-
 def _is_admin(interaction):
     permissions = getattr(
         getattr(interaction, "user", None), "guild_permissions", None
@@ -121,6 +90,40 @@ def _can_assign_role(guild, role):
 
 class LevelsCog(commands.Cog):
     """Message XP, rank cards, and level role rewards."""
+
+    # Class-level groups so CogMeta binds every command to the cog instance.
+    # A module-level group added with tree.add_command leaves binding=None,
+    # so discord.py would call rank(interaction) without self and report a
+    # CommandSignatureMismatch on every invocation.
+    levels_group = app_commands.Group(
+        name="levels",
+        description="Activity XP, ranks, and level role rewards.",
+        guild_only=True,
+    )
+
+    announce_group = app_commands.Group(
+        name="announce",
+        description="Level-up announcement settings.",
+        parent=levels_group,
+    )
+
+    rewards_group = app_commands.Group(
+        name="rewards",
+        description="Roles granted at milestone levels.",
+        parent=levels_group,
+    )
+
+    ignored_group = app_commands.Group(
+        name="ignored",
+        description="Channels where messages earn no XP.",
+        parent=levels_group,
+    )
+
+    xp_group = app_commands.Group(
+        name="xp",
+        description="Adjust a member's XP.",
+        parent=levels_group,
+    )
 
     def __init__(self, bot):
         self.bot = bot
@@ -771,6 +774,3 @@ class LevelsCog(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(LevelsCog(bot))
-
-    if bot.tree.get_command("levels") is None:
-        bot.tree.add_command(levels_group)

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import discord
+from discord import app_commands
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -576,7 +577,68 @@ class TestMemberCommands(LevelTestCase):
         )
 
     def test_group_has_no_default_permissions(self):
-        self.assertIsNone(app.levels.levels_group.default_permissions)
+        group = app.bot.tree.get_command("levels")
+        self.assertIsNone(group.default_permissions)
+
+    def test_commands_are_bound_to_the_cog(self):
+        cog = app.bot.get_cog("LevelsCog")
+        group = app.bot.tree.get_command("levels")
+
+        checked = 0
+
+        for command in group.walk_commands():
+            if not hasattr(command, "binding"):
+                continue
+
+            checked += 1
+            self.assertIs(command.binding, cog, command.qualified_name)
+
+        self.assertGreaterEqual(checked, 12)
+
+
+class TestSharedCommandGroupBindings(unittest.TestCase):
+    def test_ai_commands_are_bound_to_the_cog(self):
+        cog = app.bot.get_cog("AIChatCog")
+        group = app.bot.tree.get_command("ai")
+        commands = [
+            command
+            for command in group.walk_commands()
+            if isinstance(command, app_commands.Command)
+        ]
+
+        self.assertTrue(commands)
+
+        for command in commands:
+            self.assertIsNotNone(command.binding, command.qualified_name)
+            self.assertIs(command.binding, cog, command.qualified_name)
+
+    def test_study_commands_are_bound_to_their_owning_cogs(self):
+        owners = {
+            "study stats": "StudyCog",
+            "study leaderboard": "StudyCog",
+            "study plan": "PlannerCog",
+            "study friend add": "VoiceCog",
+            "study friend remove": "VoiceCog",
+            "study friend list": "VoiceCog",
+            "study friend message": "VoiceCog",
+        }
+        group = app.bot.tree.get_command("study")
+        commands = {
+            command.qualified_name: command
+            for command in group.walk_commands()
+            if isinstance(command, app_commands.Command)
+        }
+
+        self.assertEqual(set(commands), set(owners))
+
+        for qualified_name, cog_name in owners.items():
+            command = commands[qualified_name]
+            self.assertIsNotNone(command.binding, qualified_name)
+            self.assertIs(
+                command.binding,
+                app.bot.get_cog(cog_name),
+                qualified_name,
+            )
 
 
 class TestAdminCommands(LevelTestCase):

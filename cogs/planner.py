@@ -11,7 +11,7 @@ from discord.ext import commands, tasks
 from discord.ui import Button, View
 
 import state
-from command_groups import study_group
+from command_groups import bind_group_commands, study_group
 from config import IST
 from db import (
     complete_task,
@@ -338,6 +338,10 @@ async def register_task_views():
 
 class PlannerCog(commands.Cog):
     """Plan creation and checklist commands for every guild."""
+
+    def __init__(self, bot):
+        self.bot = bot
+        bind_group_commands(study_group, self)
 
     @study_group.command(
         name="plan",

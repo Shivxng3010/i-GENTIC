@@ -20,6 +20,33 @@ study_friend_group = app_commands.Group(
 )
 
 
+def bind_group_commands(group, cog):
+    """Bind the leaves of a shared group that are defined on ``cog``.
+
+    Groups created inside a cog class are bound by ``CogMeta``, but a
+    module-level group added with ``tree.add_command`` never passes through
+    that machinery, so its callbacks keep ``binding = None`` and discord.py
+    invokes them without ``self``. Several cogs share ``study_group``, so each
+    cog binds only the leaves whose callback lives on its own class.
+    """
+
+    prefix = f"{type(cog).__qualname__}."
+    bound = []
+
+    for command in group.walk_commands():
+        if not isinstance(command, app_commands.Command):
+            continue
+
+        callback = command.callback
+        qualname = getattr(callback, "__qualname__", "")
+
+        if qualname.startswith(prefix) and command.binding is not cog:
+            command.binding = cog
+            bound.append(command)
+
+    return bound
+
+
 class InteractionContext:
     """Adapts an Interaction to the ctx-style helpers the cogs already use."""
 

@@ -39,7 +39,12 @@ from db import (
 )
 from onboarding_threads import send_member_thread_message
 import modules_runtime
-from command_groups import interaction_context, study_friend_group
+from command_groups import (
+    bind_group_commands,
+    interaction_context,
+    study_friend_group,
+    study_group,
+)
 import state as app_state
 
 logger = logging.getLogger("i_GENTIC")
@@ -133,6 +138,7 @@ class VoiceCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        bind_group_commands(study_group, self)
 
     # --- PER-GUILD FRIEND PINGS ---
     async def friend_add(self, ctx, user: discord.Member):

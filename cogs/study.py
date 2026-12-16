@@ -7,7 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import modules_runtime
-from command_groups import study_group
+from command_groups import bind_group_commands, study_group
 from db import db_connect, get_user_stats
 
 
@@ -22,6 +22,7 @@ class StudyCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        bind_group_commands(study_group, self)
 
     @study_group.command(
         name="stats",

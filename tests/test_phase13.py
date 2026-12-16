@@ -694,6 +694,21 @@ class TestModulesCog(ModuleTestCase):
         ):
             self.assertIn(f"`{command}`", text)
 
+    def test_single_page_help_uses_response_only(self):
+        interaction = FakeInteraction(FakeGuild(GUILD_A))
+        asyncio.run(
+            self.modules.help_command.callback(self.cog, interaction)
+        )
+
+        self.assertEqual(len(interaction.response.messages), 1)
+        _, kwargs = interaction.response.messages[0]
+        self.assertIn("embed", kwargs)
+        self.assertNotIn("embeds", kwargs)
+        self.assertTrue(kwargs["ephemeral"])
+        self.assertEqual(interaction.followup.messages, [])
+        self.assertLessEqual(len(kwargs["embed"]), 3800)
+        self.assertLess(len(kwargs["embed"]), 6000)
+
     def test_help_shows_enabled_modules(self):
         asyncio.run(runtime.apply_mode(GUILD_A, "study"))
         interaction = FakeInteraction(FakeGuild(GUILD_A))

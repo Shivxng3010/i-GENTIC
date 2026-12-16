@@ -15,7 +15,7 @@ import usage_caps
 logger = logging.getLogger("i_GENTIC.modules")
 
 HELP_FIELD_VALUE_LIMIT = 1024
-HELP_DESCRIPTION_BUDGET = 3800
+HELP_EMBED_TOTAL_BUDGET = 3600
 
 
 def _mode_label(guild_id):
@@ -162,9 +162,22 @@ def _build_help_embeds(guild, enabled, is_admin, command_ids=None):
     if not blocks:
         blocks = ["No commands are available right now."]
 
+    title = f"❓ {brand} — {guild.name}"[:256]
+    continuation_title = f"{title} (cont.)"[:256]
+    footer = (
+        "🔒 = admin-only. Change modules with /modules enable|disable."
+        if is_admin
+        else "Ask a server admin to enable more modules."
+    )
+
+    # Budget the *whole* embed, not just its description: Discord also counts
+    # the title and footer toward the 6,000-character per-message embed cap.
+    overhead = max(len(title), len(continuation_title)) + len(footer) + 16
+    description_budget = HELP_EMBED_TOTAL_BUDGET - overhead
+
     # A single pathological block may still be line-chunked; normal category
     # blocks are never split across pages.
-    block_limit = HELP_DESCRIPTION_BUDGET - len(header) - 2
+    block_limit = description_budget - len(header) - 2
     expanded = []
 
     for block in blocks:
@@ -181,7 +194,7 @@ def _build_help_embeds(guild, enabled, is_admin, command_ids=None):
 
         if current and len(
             _help_page_text(len(pages), candidate, header)
-        ) > HELP_DESCRIPTION_BUDGET:
+        ) > description_budget:
             pages.append(current)
             current = []
 
@@ -190,23 +203,17 @@ def _build_help_embeds(guild, enabled, is_admin, command_ids=None):
     if current:
         pages.append(current)
 
-    title = f"❓ {brand} — {guild.name}"[:256]
     embeds = []
 
     for index, page in enumerate(pages):
         embeds.append(
             discord.Embed(
-                title=title if index == 0 else f"{title} (cont.)"[:256],
+                title=title if index == 0 else continuation_title,
                 description=_help_page_text(index, page, header),
                 color=discord.Color.blurple(),
             )
         )
 
-    footer = (
-        "🔒 = admin-only. Change modules with /modules enable|disable."
-        if is_admin
-        else "Ask a server admin to enable more modules."
-    )
     embeds[-1].set_footer(text=footer[:2048])
     return embeds
 
@@ -599,14 +606,14 @@ class ModulesCog(commands.Cog):
             interaction.guild, enabled, is_admin, command_ids
         )
 
-        if len(embeds) == 1:
-            await interaction.response.send_message(
-                embed=embeds[0], ephemeral=True
-            )
-        else:
-            await interaction.response.send_message(
-                embeds=embeds, ephemeral=True
-            )
+        # One embed per Discord message: a single embeds=[...] payload would
+        # be rejected once its combined size exceeds 6,000 characters.
+        await interaction.response.send_message(
+            embed=embeds[0], ephemeral=True
+        )
+
+        for embed in embeds[1:]:
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 async def setup(bot):

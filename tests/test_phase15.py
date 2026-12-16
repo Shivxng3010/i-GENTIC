@@ -238,17 +238,28 @@ class TestRoleAwareHelp(ModuleTestCase):
         self.assertIsNotNone(self.cog)
         self.modules = app.modules_cog.ModulesCog
 
-    def help_embeds(self, user):
+    def help_interaction(self, user):
         interaction = FakeInteraction(FakeGuild(GUILD_A), user)
         asyncio.run(
             self.modules.help_command.callback(self.cog, interaction)
         )
-        kwargs = interaction.response.messages[0][1]
+        return interaction
 
-        if "embeds" in kwargs:
-            return list(kwargs["embeds"])
+    def help_embeds(self, user):
+        interaction = self.help_interaction(user)
+        embeds = []
 
-        return [kwargs["embed"]]
+        for _, kwargs in interaction.response.messages:
+            if "embed" in kwargs:
+                embeds.append(kwargs["embed"])
+            embeds.extend(kwargs.get("embeds", ()))
+
+        for _, kwargs in interaction.followup.messages:
+            if "embed" in kwargs:
+                embeds.append(kwargs["embed"])
+            embeds.extend(kwargs.get("embeds", ()))
+
+        return embeds
 
     def help_embed(self, user):
         return self.help_embeds(user)[0]
@@ -364,12 +375,26 @@ class TestRoleAwareHelp(ModuleTestCase):
             ),
             mock.patch.object(runtime, "enabled_modules", return_value=enabled),
         ):
-            embeds = self.help_embeds(FakeUser(manage_guild=True))
+            interaction = self.help_interaction(FakeUser(manage_guild=True))
+
+        response_kwargs = interaction.response.messages[0][1]
+        self.assertIn("embed", response_kwargs)
+        self.assertNotIn("embeds", response_kwargs)
+        self.assertTrue(response_kwargs["ephemeral"])
+
+        followup_embeds = [
+            kwargs["embed"]
+            for _, kwargs in interaction.followup.messages
+        ]
+        embeds = [response_kwargs["embed"], *followup_embeds]
 
         self.assertGreater(len(embeds), 1)
+        self.assertEqual(len(followup_embeds), len(embeds) - 1)
 
         for embed in embeds:
             self.assertLessEqual(len(embed.description), 4096)
+            self.assertLessEqual(len(embed), 3800)
+            self.assertLess(len(embed), 6000)
 
         for spec in specs:
             matching = [
@@ -402,6 +427,8 @@ class TestRoleAwareHelp(ModuleTestCase):
         for embed in embeds:
             self.assertLessEqual(len(embed.description or ""), 4096)
             self.assertLessEqual(len(embed.title), 256)
+            self.assertLessEqual(len(embed), 3800)
+            self.assertLess(len(embed), 6000)
 
 
 class TestSetupBranding(ModuleTestCase):

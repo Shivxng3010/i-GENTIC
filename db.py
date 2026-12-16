@@ -1242,6 +1242,7 @@ def _init_db_sync():
         CREATE TABLE IF NOT EXISTS guild_mod_settings (
             guild_id INTEGER PRIMARY KEY,
             mod_log_channel_id INTEGER,
+            honeypot_channel_id INTEGER,
             invite_guard_enabled INTEGER NOT NULL DEFAULT 0,
             link_guard_enabled INTEGER NOT NULL DEFAULT 0,
             spam_guard_enabled INTEGER NOT NULL DEFAULT 0,
@@ -1249,6 +1250,16 @@ def _init_db_sync():
             updated_at TEXT NOT NULL
         )
     """)
+
+    # Honeypot migration: existing guilds start with no trap channel.
+    cursor.execute("PRAGMA table_info(guild_mod_settings)")
+    mod_columns = {row[1] for row in cursor.fetchall()}
+
+    if "honeypot_channel_id" not in mod_columns:
+        cursor.execute(
+            "ALTER TABLE guild_mod_settings ADD COLUMN "
+            "honeypot_channel_id INTEGER"
+        )
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_mod_warnings (
@@ -2829,6 +2840,7 @@ def remove_level_reward(guild_id, level, role_id=None):
 class ModSettings:
     guild_id: int
     mod_log_channel_id: int = None
+    honeypot_channel_id: int = None
     invite_guard_enabled: bool = False
     link_guard_enabled: bool = False
     spam_guard_enabled: bool = False
@@ -2852,9 +2864,9 @@ def _mod_now():
 def get_mod_settings(guild_id):
     conn = db_connect()
     row = conn.execute(
-        "SELECT mod_log_channel_id, invite_guard_enabled, "
-        "link_guard_enabled, spam_guard_enabled, auto_timeout_threshold "
-        "FROM guild_mod_settings WHERE guild_id = ?",
+        "SELECT mod_log_channel_id, honeypot_channel_id, "
+        "invite_guard_enabled, link_guard_enabled, spam_guard_enabled, "
+        "auto_timeout_threshold FROM guild_mod_settings WHERE guild_id = ?",
         (guild_id,),
     ).fetchone()
     conn.close()
@@ -2865,10 +2877,11 @@ def get_mod_settings(guild_id):
     return ModSettings(
         guild_id=guild_id,
         mod_log_channel_id=row[0],
-        invite_guard_enabled=bool(row[1]),
-        link_guard_enabled=bool(row[2]),
-        spam_guard_enabled=bool(row[3]),
-        auto_timeout_threshold=row[4],
+        honeypot_channel_id=row[1],
+        invite_guard_enabled=bool(row[2]),
+        link_guard_enabled=bool(row[3]),
+        spam_guard_enabled=bool(row[4]),
+        auto_timeout_threshold=row[5],
     )
 
 
@@ -2879,12 +2892,13 @@ def save_mod_settings(settings):
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "INSERT INTO guild_mod_settings "
-            "(guild_id, mod_log_channel_id, invite_guard_enabled, "
-            "link_guard_enabled, spam_guard_enabled, "
+            "(guild_id, mod_log_channel_id, honeypot_channel_id, "
+            "invite_guard_enabled, link_guard_enabled, spam_guard_enabled, "
             "auto_timeout_threshold, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(guild_id) DO UPDATE SET "
             "mod_log_channel_id = excluded.mod_log_channel_id, "
+            "honeypot_channel_id = excluded.honeypot_channel_id, "
             "invite_guard_enabled = excluded.invite_guard_enabled, "
             "link_guard_enabled = excluded.link_guard_enabled, "
             "spam_guard_enabled = excluded.spam_guard_enabled, "
@@ -2893,6 +2907,7 @@ def save_mod_settings(settings):
             (
                 settings.guild_id,
                 settings.mod_log_channel_id,
+                settings.honeypot_channel_id,
                 1 if settings.invite_guard_enabled else 0,
                 1 if settings.link_guard_enabled else 0,
                 1 if settings.spam_guard_enabled else 0,

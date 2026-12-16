@@ -246,6 +246,7 @@ MODULE_SPECS = {
             "/mod untimeout",
             "/mod purge",
             "/mod logchannel",
+            "/mod honeypot",
             "/mod automod",
         ),
         admin_commands=(
@@ -256,6 +257,7 @@ MODULE_SPECS = {
             "/mod untimeout",
             "/mod purge",
             "/mod logchannel",
+            "/mod honeypot",
             "/mod automod",
         ),
     ),

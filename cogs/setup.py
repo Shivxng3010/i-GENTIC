@@ -420,6 +420,8 @@ async def setup_show(interaction: discord.Interaction):
             name="Moderation",
             value=(
                 f"Mod log: {_channel_text(mod_settings.mod_log_channel_id)}\n"
+                "Honeypot: "
+                f"{_channel_text(mod_settings.honeypot_channel_id)}\n"
                 f"Guards: {', '.join(guards) if guards else 'off'}\n"
                 "Auto-timeout: "
                 + (

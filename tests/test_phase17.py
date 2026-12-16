@@ -44,6 +44,7 @@ class FakePermissions:
             "manage_guild",
             "moderate_members",
             "manage_messages",
+            "kick_members",
             "read_message_history",
             "send_messages",
             "embed_links",
@@ -75,6 +76,14 @@ class FakeMember:
         self.timeout_duration = None
         self.dm_sent = []
         self.dm_error = None
+        self.kick_calls = []
+        self.kick_error = None
+
+    async def kick(self, reason=None):
+        self.kick_calls.append(reason)
+
+        if self.kick_error is not None:
+            raise self.kick_error
 
     def is_timed_out(self):
         return self.timed_out
@@ -105,9 +114,11 @@ class FakeChannel:
     ):
         self.id = channel_id
         self.type = channel_type
+        self.name = f"channel-{channel_id}"
         self.mention = f"<#{channel_id}>"
         self.permissions = permissions or FakePermissions(
             manage_messages=True,
+            kick_members=True,
             read_message_history=True,
             send_messages=True,
             embed_links=True,
@@ -158,6 +169,7 @@ class FakeGuild:
                 manage_guild=True,
                 moderate_members=True,
                 manage_messages=True,
+                kick_members=True,
             ),
         )
 
@@ -333,6 +345,7 @@ class TestRegistryAndBindings(ModerationTestCase):
             "/mod untimeout",
             "/mod purge",
             "/mod logchannel",
+            "/mod honeypot",
             "/mod automod",
         }
 
@@ -377,6 +390,7 @@ class TestRegistryAndBindings(ModerationTestCase):
                 "untimeout",
                 "purge",
                 "logchannel",
+                "honeypot",
                 "automod",
             },
         )
@@ -407,11 +421,13 @@ class TestModerationDatabase(ModerationTestCase):
     def test_settings_defaults_round_trip_and_idempotent_init(self):
         settings = self.settings()
         self.assertIsNone(settings.mod_log_channel_id)
+        self.assertIsNone(settings.honeypot_channel_id)
         self.assertFalse(settings.invite_guard_enabled)
         self.assertIsNone(settings.auto_timeout_threshold)
 
         self.save_settings(
             mod_log_channel_id=LOG_CHANNEL,
+            honeypot_channel_id=CHANNEL_A,
             invite_guard_enabled=True,
             link_guard_enabled=True,
             spam_guard_enabled=True,
@@ -419,6 +435,7 @@ class TestModerationDatabase(ModerationTestCase):
         )
         loaded = self.settings()
         self.assertEqual(loaded.mod_log_channel_id, LOG_CHANNEL)
+        self.assertEqual(loaded.honeypot_channel_id, CHANNEL_A)
         self.assertTrue(loaded.invite_guard_enabled)
         self.assertTrue(loaded.link_guard_enabled)
         self.assertTrue(loaded.spam_guard_enabled)
@@ -427,6 +444,7 @@ class TestModerationDatabase(ModerationTestCase):
 
         app.db._init_db_sync()
         self.assertEqual(self.settings().auto_timeout_threshold, 5)
+        self.assertEqual(self.settings().honeypot_channel_id, CHANNEL_A)
 
     def test_warning_transactions_are_guild_scoped_and_clear(self):
         self.assertEqual(
@@ -708,6 +726,209 @@ class TestModerationFlows(ModerationTestCase):
 
         self.assertIn("Warned", self.texts(interaction))
         self.assertEqual(app.db.count_mod_warnings(GUILD_A, TARGET), 1)
+
+
+class TestHoneypot(ModerationTestCase):
+    def run_message(self, message):
+        asyncio.run(self.cog.on_message(message))
+
+    def test_set_saves_channel_and_logs(self):
+        self.save_settings(mod_log_channel_id=LOG_CHANNEL)
+        interaction = self.invoke(
+            "honeypot", self.interaction(), self.channel
+        )
+
+        self.assertEqual(self.settings().honeypot_channel_id, CHANNEL_A)
+        text = self.texts(interaction)
+        self.assertIn(self.channel.mention, text)
+        self.assertIn("read-only", text)
+        embed = self.log_channel.sent[-1][1]["embed"]
+        self.assertEqual(embed.title, "🛡️ Honeypot channel configured")
+
+    def test_set_rejects_channel_and_remove_together(self):
+        interaction = self.invoke(
+            "honeypot", self.interaction(), self.channel, True
+        )
+
+        self.assertIn("only one", self.texts(interaction))
+        self.assertIsNone(self.settings().honeypot_channel_id)
+
+    def test_set_requires_kick_members(self):
+        no_kick = FakeChannel(
+            17110,
+            permissions=FakePermissions(
+                view_channel=True,
+                manage_messages=True,
+                kick_members=False,
+            ),
+        )
+        interaction = self.invoke("honeypot", self.interaction(), no_kick)
+
+        self.assertIn("Kick Members", self.texts(interaction))
+        self.assertIsNone(self.settings().honeypot_channel_id)
+
+    def test_remove_clears_channel_and_logs(self):
+        self.save_settings(
+            honeypot_channel_id=CHANNEL_A,
+            mod_log_channel_id=LOG_CHANNEL,
+        )
+        interaction = self.invoke(
+            "honeypot", self.interaction(), None, True
+        )
+
+        self.assertIsNone(self.settings().honeypot_channel_id)
+        self.assertIn("removed", self.texts(interaction))
+        embed = self.log_channel.sent[-1][1]["embed"]
+        self.assertEqual(embed.title, "🛡️ Honeypot channel removed")
+
+    def test_status_reports_current_channel(self):
+        empty = self.invoke("honeypot", self.interaction())
+        self.assertIn("No honeypot channel", self.texts(empty))
+
+        self.save_settings(honeypot_channel_id=CHANNEL_A)
+        configured = self.invoke("honeypot", self.interaction())
+        text = self.texts(configured)
+        self.assertIn(self.channel.mention, text)
+        self.assertIn(str(CHANNEL_A), text)
+
+    def test_setup_show_includes_honeypot(self):
+        self.save_settings(honeypot_channel_id=CHANNEL_A)
+        interaction = self.interaction()
+        asyncio.run(app.setup.setup_show.callback(interaction))
+        embed = interaction.response.messages[0][1]["embed"]
+        fields = {field.name: field.value for field in embed.fields}
+
+        self.assertIn("Honeypot", fields["Moderation"])
+        self.assertIn(self.channel.mention, fields["Moderation"])
+
+    def test_trigger_deletes_dms_kicks_then_logs(self):
+        self.save_settings(
+            honeypot_channel_id=CHANNEL_A,
+            mod_log_channel_id=LOG_CHANNEL,
+        )
+        message = FakeMessage(
+            self.guild, self.channel, self.target, "spam trap body"
+        )
+        events = []
+
+        original_delete = message.delete
+
+        async def delete():
+            events.append("delete")
+            await original_delete()
+
+        message.delete = delete
+
+        original_kick = self.target.kick
+
+        async def kick(reason=None):
+            events.append("kick")
+            await original_kick(reason)
+
+        self.target.kick = kick
+
+        original_notify = app.moderation._notify_user
+
+        async def notify(member, content, guild_id):
+            events.append("dm")
+            await original_notify(member, content, guild_id)
+
+        original_log = self.cog._send_mod_log
+
+        async def log(*args, **kwargs):
+            events.append("log")
+            return await original_log(*args, **kwargs)
+
+        self.cog._send_mod_log = log
+
+        with mock.patch.object(app.moderation, "_notify_user", new=notify):
+            self.run_message(message)
+
+        self.assertEqual(events, ["delete", "dm", "kick", "log"])
+        self.assertTrue(message.deleted)
+        self.assertEqual(
+            self.target.kick_calls,
+            [f"Triggered honeypot channel #{self.channel.name}"],
+        )
+        self.assertIn("kicked", self.target.dm_sent[0][0])
+        self.assertIn(self.guild.name, self.target.dm_sent[0][0])
+        embed = self.log_channel.sent[-1][1]["embed"]
+        self.assertEqual(embed.title, "🛡️ Honeypot triggered")
+        values = "\n".join(field.value for field in embed.fields)
+        self.assertIn(str(TARGET), values)
+        self.assertIn(self.channel.mention, values)
+        self.assertIn("spam trap body", values)
+
+    def test_bypasses_staff_owner_bots_and_webhooks(self):
+        self.save_settings(
+            honeypot_channel_id=CHANNEL_A,
+            mod_log_channel_id=LOG_CHANNEL,
+        )
+        staff = self.guild.add_member(
+            FakeMember(
+                OTHER,
+                permissions=FakePermissions(manage_messages=True),
+            )
+        )
+        kicker = self.guild.add_member(
+            FakeMember(
+                17111,
+                permissions=FakePermissions(kick_members=True),
+            )
+        )
+        owner = self.guild.add_member(FakeMember(OWNER))
+        cases = [
+            FakeMessage(self.guild, self.channel, staff, "staff"),
+            FakeMessage(self.guild, self.channel, kicker, "kicker"),
+            FakeMessage(self.guild, self.channel, owner, "owner"),
+            FakeMessage(self.guild, self.channel, self.guild.me, "bot"),
+            FakeMessage(
+                self.guild,
+                self.channel,
+                self.target,
+                "webhook",
+                webhook_id=1,
+            ),
+        ]
+
+        for message in cases:
+            self.run_message(message)
+            self.assertFalse(message.deleted)
+
+        self.assertEqual(self.target.kick_calls, [])
+        self.assertEqual(self.log_channel.sent, [])
+
+    def test_kick_respects_role_hierarchy(self):
+        self.save_settings(
+            honeypot_channel_id=CHANNEL_A,
+            mod_log_channel_id=LOG_CHANNEL,
+        )
+        high = self.guild.add_member(FakeMember(OTHER, position=200))
+        message = FakeMessage(self.guild, self.channel, high, "too high")
+
+        self.run_message(message)
+
+        self.assertTrue(message.deleted)
+        self.assertEqual(high.kick_calls, [])
+        self.assertEqual(len(high.dm_sent), 1)
+        embed = self.log_channel.sent[-1][1]["embed"]
+        values = "\n".join(field.value for field in embed.fields)
+        self.assertIn("not applied", values)
+
+    def test_delete_http_error_still_notifies_and_kicks(self):
+        self.save_settings(honeypot_channel_id=CHANNEL_A)
+        message = FakeMessage(
+            self.guild, self.channel, self.target, "delete failure"
+        )
+        message.delete_error = discord.HTTPException(
+            SimpleNamespace(status=400, reason="Bad Request"),
+            "delete failed",
+        )
+
+        self.run_message(message)
+
+        self.assertEqual(len(self.target.dm_sent), 1)
+        self.assertEqual(len(self.target.kick_calls), 1)
 
 
 class TestAutomodConfiguration(ModerationTestCase):

@@ -32,6 +32,7 @@ _PERMISSION_LABELS = {
     "moderate_members": "Moderate Members",
     "manage_messages": "Manage Messages",
     "manage_guild": "Manage Server",
+    "kick_members": "Kick Members",
 }
 _STAFF_PERMISSIONS = (
     "administrator",
@@ -74,6 +75,11 @@ async def _safe_dm(member, content, guild_id):
             guild_id,
             type(error).__name__,
         )
+
+
+async def _notify_user(member, content, guild_id):
+    """Named honeypot notification hook; DMs are always best-effort."""
+    await _safe_dm(member, content, guild_id)
 
 
 def permission_required(permission):
@@ -789,6 +795,100 @@ class ModerationCog(commands.Cog):
         )
 
     @mod_group.command(
+        name="honeypot",
+        description="Set or clear the anti-spam honeypot trap channel.",
+    )
+    @modules_runtime.require_module("community.moderation")
+    @permission_required("manage_guild")
+    @app_commands.describe(
+        channel="Trap channel: non-staff messages there trigger a kick.",
+        remove="Clear the configured honeypot channel.",
+    )
+    async def honeypot(
+        self,
+        interaction,
+        channel: discord.TextChannel = None,
+        remove: bool = False,
+    ):
+        if channel is not None and remove:
+            await _reply(
+                interaction,
+                "❌ Provide only one of `channel` or `remove`, not both.",
+            )
+            return
+
+        if remove:
+            settings = await asyncio.to_thread(
+                db.get_mod_settings, interaction.guild.id
+            )
+            settings.honeypot_channel_id = None
+            await asyncio.to_thread(db.save_mod_settings, settings)
+            await _reply(
+                interaction,
+                "✅ Honeypot channel removed. The trap is now disabled.",
+            )
+            await self._send_mod_log(
+                interaction.guild,
+                "Honeypot channel removed",
+                moderator=interaction.user,
+            )
+            return
+
+        settings = await asyncio.to_thread(
+            db.get_mod_settings, interaction.guild.id
+        )
+
+        if channel is None:
+            current = settings.honeypot_channel_id
+
+            if current is None:
+                await _reply(
+                    interaction,
+                    "ℹ️ No honeypot channel is configured. Set one with "
+                    "`/mod honeypot channel:<channel>`.",
+                )
+            else:
+                await _reply(
+                    interaction,
+                    f"🍯 Honeypot channel: <#{current}> (`{current}`).\n"
+                    "Non-staff messages there are deleted and the author "
+                    "is kicked.",
+                )
+            return
+
+        problem = _channel_permission_problem(
+            channel,
+            interaction.guild.me,
+            "view_channel",
+            "manage_messages",
+            "kick_members",
+        )
+
+        if problem is not None:
+            label = problem.replace("_", " ").title()
+            await _reply(
+                interaction,
+                f"❌ I need **{label}** in {channel.mention} to use it "
+                "as the honeypot.",
+            )
+            return
+
+        settings.honeypot_channel_id = channel.id
+        await asyncio.to_thread(db.save_mod_settings, settings)
+        await _reply(
+            interaction,
+            f"🍯 Honeypot set to {channel.mention}. Keep the channel "
+            "read-only or clearly labeled as a trap; non-staff messages "
+            "there are deleted and the author is kicked.",
+        )
+        await self._send_mod_log(
+            interaction.guild,
+            "Honeypot channel configured",
+            moderator=interaction.user,
+            details=f"Channel: {channel.mention}",
+        )
+
+    @mod_group.command(
         name="automod", description="View or update message guard settings."
     )
     @modules_runtime.require_module("community.moderation")
@@ -891,6 +991,72 @@ class ModerationCog(commands.Cog):
             details=status_text(),
         )
 
+    async def _handle_honeypot(self, message):
+        """Delete, notify, kick, and audit one honeypot trigger."""
+        guild = message.guild
+        member = message.author
+        channel = message.channel
+
+        # Owner and moderation staff can inspect the trap without tripping it.
+        if (
+            member.id == getattr(guild, "owner_id", None)
+            or _has_permission(member, "manage_messages")
+            or _has_permission(member, "kick_members")
+            or _has_permission(member, "administrator")
+        ):
+            return
+
+        try:
+            await message.delete()
+        except discord.HTTPException as error:
+            logger.warning(
+                "Honeypot could not delete a message in guild %s: %s",
+                guild.id,
+                type(error).__name__,
+            )
+
+        reason = f"Triggered honeypot channel #{channel.name}"
+        await _notify_user(
+            member,
+            f"🍯 You were kicked from **{guild.name}** for messaging in "
+            f"the anti-spam honeypot channel {channel.mention}.",
+            guild.id,
+        )
+
+        problem = _bot_action_problem(guild, member, "kick_members")
+        kicked = False
+
+        if problem is None:
+            try:
+                await member.kick(reason=reason)
+                kicked = True
+            except (discord.Forbidden, discord.HTTPException) as error:
+                problem = f"Discord error: {type(error).__name__}"
+                logger.warning(
+                    "Honeypot kick failed in guild %s: %s",
+                    guild.id,
+                    type(error).__name__,
+                )
+        else:
+            logger.warning(
+                "Honeypot kick skipped in guild %s: %s", guild.id, problem
+            )
+
+        snippet = str(getattr(message, "content", "") or "")[:200]
+        kick_text = "applied" if kicked else f"not applied ({problem})"
+        await self._send_mod_log(
+            guild,
+            "Honeypot triggered",
+            target=member,
+            moderator=guild.me,
+            reason=reason,
+            details=(
+                f"Channel: {channel.mention}\n"
+                f"Message: {snippet or '(no text)'}\n"
+                f"Kick: {kick_text}"
+            ),
+        )
+
     @commands.Cog.listener()
     async def on_message(self, message):
         guild = getattr(message, "guild", None)
@@ -904,18 +1070,29 @@ class ModerationCog(commands.Cog):
             or not modules_runtime.is_module_enabled(
                 guild.id, "community.moderation"
             )
-            or _is_staff(author)
         ):
             return
 
         channel = getattr(message, "channel", None)
 
-        if channel is None or _channel_permission_problem(
-            channel, guild.me, "manage_messages"
-        ):
+        if channel is None:
             return
 
         settings = await asyncio.to_thread(db.get_mod_settings, guild.id)
+
+        if (
+            settings.honeypot_channel_id is not None
+            and channel.id == settings.honeypot_channel_id
+        ):
+            await self._handle_honeypot(message)
+            return
+
+        if _is_staff(author):
+            return
+
+        if _channel_permission_problem(channel, guild.me, "manage_messages"):
+            return
+
         entitlement = await asyncio.to_thread(db.get_entitlement, guild.id)
         content = str(getattr(message, "content", "") or "")
         rules = []

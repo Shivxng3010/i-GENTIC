@@ -194,6 +194,18 @@ class ModuleTestCase(unittest.TestCase):
 
 
 class TestRegistryMetadata(ModuleTestCase):
+    def test_every_command_has_description_and_category_metadata(self):
+        for spec in registry.implemented_modules():
+            self.assertTrue(spec.emoji.strip(), spec.id)
+            self.assertTrue(spec.tagline.strip(), spec.id)
+
+            for command in spec.commands:
+                description = spec.description_for(command)
+                self.assertTrue(description, f"{spec.id}: {command}")
+                self.assertTrue(
+                    description.isascii(), f"{spec.id}: {command}"
+                )
+
     def test_admin_commands_are_subsets(self):
         for spec in registry.MODULE_SPECS.values():
             self.assertLessEqual(
@@ -226,48 +238,50 @@ class TestRoleAwareHelp(ModuleTestCase):
         self.assertIsNotNone(self.cog)
         self.modules = app.modules_cog.ModulesCog
 
-    def help_embed(self, user):
+    def help_embeds(self, user):
         interaction = FakeInteraction(FakeGuild(GUILD_A), user)
         asyncio.run(
             self.modules.help_command.callback(self.cog, interaction)
         )
-        return interaction.response.messages[0][1]["embed"]
+        kwargs = interaction.response.messages[0][1]
 
-    def fields(self, embed):
-        return {field.name: field.value for field in embed.fields}
+        if "embeds" in kwargs:
+            return list(kwargs["embeds"])
+
+        return [kwargs["embed"]]
+
+    def help_embed(self, user):
+        return self.help_embeds(user)[0]
 
     def test_member_hides_admin_commands_and_all_admin_sections(self):
         asyncio.run(runtime.apply_mode(GUILD_A, "study"))
         asyncio.run(runtime.set_module_enabled(GUILD_A, "ai.memes", True))
-        embed = self.help_embed(FakeUser(manage_guild=False))
-        fields = self.fields(embed)
-        values = "\n".join(fields.values())
+        values = self.help_embed(FakeUser(manage_guild=False)).description
 
-        self.assertIn("`/help`", fields["Core"])
+        self.assertIn("`/help`", values)
         self.assertNotIn("/setup mode", values)
         self.assertNotIn("/modules enable", values)
         self.assertIn("`/study stats`", values)
         self.assertIn("`/kb ask`", values)
         self.assertNotIn("/kb list", values)
-        self.assertNotIn(registry.MODULE_SPECS["ai.memes"].name, fields)
+        self.assertNotIn(registry.MODULE_SPECS["ai.memes"].name, values)
         self.assertNotIn("🔒", values)
-        self.assertIn("Showing commands available to you", embed.description)
+        self.assertIn("Showing member commands.", values)
 
     def test_admin_sees_everything_with_padlock_outside_code_span(self):
         asyncio.run(runtime.apply_mode(GUILD_A, "study"))
         asyncio.run(runtime.set_module_enabled(GUILD_A, "ai.memes", True))
         embed = self.help_embed(FakeUser(manage_guild=True))
-        fields = self.fields(embed)
-        values = "\n".join(fields.values())
+        values = embed.description
         memes = registry.MODULE_SPECS["ai.memes"]
 
-        self.assertIn("🔒 `/setup mode`", fields["Core"])
-        self.assertIn("`/help`", fields["Core"])
-        self.assertNotIn("🔒 `/help`", fields["Core"])
-        self.assertIn("`/kb list`", fields["Knowledge Base"])
-        self.assertIn(memes.name, fields)
-        self.assertIn("🔒 `/memes add`", fields[memes.name])
-        self.assertIn("Showing all commands", embed.description)
+        self.assertIn("🔒 `/setup mode`", values)
+        self.assertIn("`/help`", values)
+        self.assertNotIn("🔒 `/help`", values)
+        self.assertIn("`/kb list`", values)
+        self.assertIn(memes.name, values)
+        self.assertIn("🔒 `/memes add`", values)
+        self.assertIn("Showing all commands", values)
         self.assertIn("🔒", embed.footer.text)
 
     def test_administrator_permission_gets_admin_view(self):
@@ -276,7 +290,7 @@ class TestRoleAwareHelp(ModuleTestCase):
             FakeUser(manage_guild=False, administrator=True)
         )
 
-        self.assertIn("🔒 `/setup mode`", self.fields(embed)["Core"])
+        self.assertIn("🔒 `/setup mode`", embed.description)
 
     def test_title_and_copy_use_configured_brand(self):
         runtime.seed_guild(GUILD_A, legacy=True)
@@ -285,6 +299,89 @@ class TestRoleAwareHelp(ModuleTestCase):
             embed = self.help_embed(FakeUser(manage_guild=False))
 
         self.assertIn("Acme Study Bot", embed.title)
+
+    def test_category_blocks_include_emoji_taglines_and_descriptions(self):
+        asyncio.run(runtime.apply_mode(GUILD_A, "study"))
+        values = self.help_embed(FakeUser(manage_guild=True)).description
+
+        self.assertIn("🧭 **Core**", values)
+        self.assertIn(
+            "*Help, modules, and the essential server controls.*", values
+        )
+        self.assertIn(
+            "`/help`: Show the commands available to you on this server.",
+            values,
+        )
+
+    def test_clickable_mentions_use_available_command_ids(self):
+        asyncio.run(runtime.apply_mode(GUILD_A, "study"))
+        ids = {"help": 101, "setup": 202}
+
+        with mock.patch.object(
+            self.cog,
+            "_help_command_ids",
+            new=mock.AsyncMock(return_value=ids),
+        ):
+            values = self.help_embed(
+                FakeUser(manage_guild=True)
+            ).description
+
+        self.assertIn("</help:101>", values)
+        self.assertIn("</setup mode:202>", values)
+        self.assertNotIn("🔒 `/setup mode`", values)
+
+    def test_long_help_splits_whole_category_blocks(self):
+        specs = []
+
+        for index in range(6):
+            commands = tuple(
+                f"/long{index} action{number}" for number in range(8)
+            )
+            specs.append(
+                registry.ModuleSpec(
+                    id=f"test.long{index}",
+                    name=f"Long Category {index}",
+                    description="Long test category.",
+                    category="test",
+                    emoji="🧪",
+                    tagline=f"Tagline for long category {index}.",
+                    commands=commands,
+                    command_descriptions={
+                        command: (
+                            "A detailed description padded to make the "
+                            "help output long enough for pagination"
+                        )
+                        for command in commands
+                    },
+                )
+            )
+
+        enabled = frozenset(spec.id for spec in specs)
+
+        with (
+            mock.patch.object(
+                registry, "implemented_modules", return_value=specs
+            ),
+            mock.patch.object(runtime, "enabled_modules", return_value=enabled),
+        ):
+            embeds = self.help_embeds(FakeUser(manage_guild=True))
+
+        self.assertGreater(len(embeds), 1)
+
+        for embed in embeds:
+            self.assertLessEqual(len(embed.description), 4096)
+
+        for spec in specs:
+            matching = [
+                embed
+                for embed in embeds
+                if f"**{spec.name}**" in embed.description
+            ]
+            self.assertEqual(len(matching), 1, spec.name)
+            text = matching[0].description
+
+            for command in spec.commands:
+                self.assertIn(command, text)
 
     def test_help_stays_inside_discord_limits(self):
         module_ids = [
@@ -298,15 +395,13 @@ class TestRoleAwareHelp(ModuleTestCase):
                 runtime.set_module_enabled(GUILD_A, module_id, True)
             )
 
-        embed = self.help_embed(FakeUser(manage_guild=True))
+        embeds = self.help_embeds(FakeUser(manage_guild=True))
 
-        self.assertLessEqual(len(embed.fields), 25)
-        self.assertLessEqual(len(embed), 6000)
-        self.assertLessEqual(len(embed.title), 256)
+        self.assertGreaterEqual(len(embeds), 1)
 
-        for field in embed.fields:
-            self.assertLessEqual(len(field.name), 256)
-            self.assertLessEqual(len(field.value), 1024)
+        for embed in embeds:
+            self.assertLessEqual(len(embed.description or ""), 4096)
+            self.assertLessEqual(len(embed.title), 256)
 
 
 class TestSetupBranding(ModuleTestCase):

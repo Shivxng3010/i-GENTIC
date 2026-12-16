@@ -371,10 +371,14 @@ class TestRegistryAndBindings(ModerationTestCase):
             registry.enabled_modules_for_legacy_seed(),
         )
         self.assertEqual(app.modules_cog._help_lines(spec, False), [])
-        self.assertEqual(
-            set(app.modules_cog._help_lines(spec, True)),
-            {f"🔒 `{command}`" for command in expected},
-        )
+        admin_lines = app.modules_cog._help_lines(spec, True)
+        self.assertEqual(len(admin_lines), len(expected))
+
+        for command in expected:
+            line = next(line for line in admin_lines if command in line)
+            self.assertTrue(line.startswith("🔒 "), command)
+            self.assertIn(": ", line)
+            self.assertTrue(line.endswith("."), command)
 
     def test_every_leaf_is_bound_and_depth_two(self):
         cog = app.bot.get_cog("ModerationCog")

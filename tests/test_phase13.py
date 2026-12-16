@@ -670,12 +670,11 @@ class TestModulesCog(ModuleTestCase):
             self.modules.help_command.callback(self.cog, interaction)
         )
 
-        embed = self.help_embed(interaction)
-        names = {field.name for field in embed.fields}
+        text = self.help_embed(interaction).description
 
-        self.assertIn("Core", names)
-        self.assertNotIn("Study Voice", names)
-        self.assertNotIn("AI Chat", names)
+        self.assertIn("**Core**", text)
+        self.assertNotIn("**Study Voice**", text)
+        self.assertNotIn("**AI Chat**", text)
 
     def test_help_lists_core_leaf_commands(self):
         interaction = FakeInteraction(FakeGuild(GUILD_A))
@@ -683,8 +682,7 @@ class TestModulesCog(ModuleTestCase):
             self.modules.help_command.callback(self.cog, interaction)
         )
 
-        embed = self.help_embed(interaction)
-        core = next(field for field in embed.fields if field.name == "Core")
+        text = self.help_embed(interaction).description
 
         for command in (
             "/help",
@@ -694,7 +692,7 @@ class TestModulesCog(ModuleTestCase):
             "/setup mode",
             "/setup show",
         ):
-            self.assertIn(f"`{command}`", core.value)
+            self.assertIn(f"`{command}`", text)
 
     def test_help_shows_enabled_modules(self):
         asyncio.run(runtime.apply_mode(GUILD_A, "study"))
@@ -703,12 +701,11 @@ class TestModulesCog(ModuleTestCase):
             self.modules.help_command.callback(self.cog, interaction)
         )
 
-        embed = self.help_embed(interaction)
-        names = {field.name for field in embed.fields}
+        text = self.help_embed(interaction).description
 
-        self.assertIn("Study Voice", names)
-        self.assertIn("AI Chat", names)
-        self.assertNotIn("Welcome", names)
+        self.assertIn("**Study Voice**", text)
+        self.assertIn("**AI Chat**", text)
+        self.assertNotIn("**Welcome**", text)
 
     def test_help_command_values_use_canonical_paths(self):
         asyncio.run(runtime.apply_mode(GUILD_A, "study"))
@@ -717,8 +714,7 @@ class TestModulesCog(ModuleTestCase):
             self.modules.help_command.callback(self.cog, interaction)
         )
 
-        embed = self.help_embed(interaction)
-        values = "\n".join(field.value for field in embed.fields)
+        values = self.help_embed(interaction).description
 
         self.assertIn("/study stats", values)
         self.assertIn("/study friend add", values)

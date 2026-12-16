@@ -4,7 +4,7 @@ Pure data: no discord, db, or state imports, so tests and the DB layer can
 use it without pulling in the bot.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 PRESET_VERSION = 1
 
@@ -44,6 +44,9 @@ class ModuleSpec:
     admin_commands: tuple = ()
     pro_only: bool = False
     dependencies: tuple = ()
+    emoji: str = "🧩"
+    tagline: str = ""
+    command_descriptions: dict = field(default_factory=dict)
 
     @property
     def member_commands(self):
@@ -60,6 +63,10 @@ class ModuleSpec:
         return tuple(
             command for command in self.commands if command in admin
         )
+
+    def description_for(self, command):
+        """English help text for one registered command."""
+        return self.command_descriptions.get(command, "").strip()
 
 
 MODULE_SPECS = {
@@ -83,6 +90,16 @@ MODULE_SPECS = {
             "/setup mode",
             "/setup show",
         ),
+        emoji="🧭",
+        tagline="Help, modules, and the essential server controls.",
+        command_descriptions={
+            "/help": "Show the commands available to you on this server",
+            "/modules list": "List feature modules and whether they are enabled",
+            "/modules enable": "Enable a feature module for this server",
+            "/modules disable": "Disable a feature module while keeping its data",
+            "/setup mode": "Choose the server's Study, Community, Hybrid, or Custom mode",
+            "/setup show": "Review the current setup, plan, and AI usage",
+        },
     ),
     "shared.reminders": ModuleSpec(
         id="shared.reminders",
@@ -90,6 +107,14 @@ MODULE_SPECS = {
         description="Personal study timers and task reminder DMs.",
         category="shared",
         commands=("/remind add", "/remind at", "/remind list", "/remind cancel"),
+        emoji="⏰",
+        tagline="Personal reminders that keep study and tasks on track.",
+        command_descriptions={
+            "/remind add": "Create a personal reminder for later",
+            "/remind at": "Schedule a reminder for a specific date and time",
+            "/remind list": "List your pending reminders",
+            "/remind cancel": "Cancel one of your pending reminders",
+        },
     ),
     "shared.onboarding": ModuleSpec(
         id="shared.onboarding",
@@ -116,6 +141,18 @@ MODULE_SPECS = {
             "/setup onboarding remove-members",
             "/setup onboarding remove-all",
         ),
+        emoji="👋",
+        tagline="Private onboarding chats and announcements for new members.",
+        command_descriptions={
+            "/setup onboarding chat-channel": "Set the parent channel for private member chats",
+            "/setup onboarding announce-channel": "Set the parent channel for member announcements",
+            "/setup onboarding enable": "Enable private onboarding threads for new members",
+            "/setup onboarding disable": "Disable onboarding threads without deleting history",
+            "/setup onboarding status": "Check onboarding configuration and thread health",
+            "/setup onboarding backfill": "Create onboarding threads for existing members",
+            "/setup onboarding remove-members": "Remove selected members' onboarding threads",
+            "/setup onboarding remove-all": "Remove every onboarding thread for this server",
+        },
     ),
     "study.voice": ModuleSpec(
         id="study.voice",
@@ -140,6 +177,19 @@ MODULE_SPECS = {
             "/setup study presence-vc",
             "/setup study reminder-mode",
         ),
+        emoji="🎧",
+        tagline="Voice accountability, temporary study rooms, and friend pings.",
+        command_descriptions={
+            "/setup study notification": "Set the channel for study session notifications",
+            "/setup study temp-hub": "Set the voice hub that creates temporary study VCs",
+            "/setup study ignored-vc": "Exclude a voice channel from study tracking",
+            "/setup study presence-vc": "Track camera presence in a voice channel",
+            "/setup study reminder-mode": "Choose how study reminders are delivered",
+            "/study friend add": "Add a study friend for session ping messages",
+            "/study friend remove": "Remove a study friend from your ping list",
+            "/study friend list": "List your current study friends",
+            "/study friend message": "Set the message used for study friend pings",
+        },
     ),
     "study.stats": ModuleSpec(
         id="study.stats",
@@ -147,6 +197,12 @@ MODULE_SPECS = {
         description="Verified study statistics and the server leaderboard.",
         category="study",
         commands=("/study stats", "/study leaderboard"),
+        emoji="📊",
+        tagline="Verified study statistics and server leaderboards.",
+        command_descriptions={
+            "/study stats": "View your verified study time and session stats",
+            "/study leaderboard": "See this server's study time leaderboard",
+        },
     ),
     "study.planner": ModuleSpec(
         id="study.planner",
@@ -154,6 +210,11 @@ MODULE_SPECS = {
         description="Daily study plans, checklists, and task alerts.",
         category="study",
         commands=("/study plan",),
+        emoji="✅",
+        tagline="Daily study plans, checklists, and task alerts.",
+        command_descriptions={
+            "/study plan": "Plan today's tasks and manage your study checklist",
+        },
     ),
     "ai.chat": ModuleSpec(
         id="ai.chat",
@@ -162,6 +223,12 @@ MODULE_SPECS = {
         category="ai",
         commands=("/ai reset", "/setup ai chat-channel"),
         admin_commands=("/setup ai chat-channel",),
+        emoji="💬",
+        tagline="Gemini-powered conversations in configured channels and DMs.",
+        command_descriptions={
+            "/ai reset": "Clear your AI chat history in this channel",
+            "/setup ai chat-channel": "Choose which channels should answer with AI chat",
+        },
     ),
     "ai.knowledge": ModuleSpec(
         id="ai.knowledge",
@@ -175,6 +242,15 @@ MODULE_SPECS = {
             "/kb delete",
             "/kb clear",
         ),
+        emoji="📚",
+        tagline="Server documents with grounded, cited answers.",
+        command_descriptions={
+            "/kb add": "Add a document to this server's knowledge base",
+            "/kb list": "List the documents stored in the knowledge base",
+            "/kb delete": "Delete one document from the knowledge base",
+            "/kb clear": "Clear every document from the knowledge base",
+            "/kb ask": "Ask a question answered from the server knowledge base",
+        },
     ),
     "ai.memes": ModuleSpec(
         id="ai.memes",
@@ -202,6 +278,18 @@ MODULE_SPECS = {
             "/memes test",
         ),
         dependencies=("ai.chat",),
+        emoji="🖼️",
+        tagline="Server meme pools attached to AI replies.",
+        command_descriptions={
+            "/memes init": "Create this server's normal and error meme pools",
+            "/memes add": "Upload an image to one of the meme pools",
+            "/memes status": "Check how many memes are in each pool",
+            "/memes list": "List the files stored in a meme pool",
+            "/memes show": "Show one meme from a pool by filename",
+            "/memes remove": "Delete one meme from a pool",
+            "/memes clear": "Delete every meme from a pool",
+            "/memes test": "Send a test AI error reply with a meme",
+        },
     ),
     "community.welcome": ModuleSpec(
         id="community.welcome",
@@ -260,6 +348,19 @@ MODULE_SPECS = {
             "/mod honeypot",
             "/mod automod",
         ),
+        emoji="🛡️",
+        tagline="Warnings, timeouts, purge, automod, and honeypot traps.",
+        command_descriptions={
+            "/mod warn": "Warn a member and record the reason",
+            "/mod warnings": "Show a member's recent warnings",
+            "/mod clearwarns": "Clear every warning for a member",
+            "/mod timeout": "Temporarily time out a server member",
+            "/mod untimeout": "Remove a member's timeout",
+            "/mod purge": "Bulk delete recent messages in a channel",
+            "/mod logchannel": "Set or clear the moderation log channel",
+            "/mod honeypot": "Set or clear the anti-spam honeypot trap channel",
+            "/mod automod": "View or update invite, link, spam, and timeout guards",
+        },
     ),
     "community.reaction_roles": ModuleSpec(
         id="community.reaction_roles",
@@ -299,6 +400,22 @@ MODULE_SPECS = {
             "/levels xp set",
             "/levels xp reset",
         ),
+        emoji="🏆",
+        tagline="Activity XP, rank cards, and level role rewards.",
+        command_descriptions={
+            "/levels rank": "View your level, XP, and leaderboard rank",
+            "/levels leaderboard": "See this server's XP leaderboard",
+            "/levels announce channel": "Set the channel for level-up announcements",
+            "/levels announce toggle": "Turn level-up announcements on or off",
+            "/levels rewards add": "Add a role reward for reaching a level",
+            "/levels rewards remove": "Remove a level role reward",
+            "/levels rewards list": "List configured level role rewards",
+            "/levels ignored add": "Stop awarding XP in a channel",
+            "/levels ignored remove": "Resume awarding XP in a channel",
+            "/levels ignored list": "List channels that earn no XP",
+            "/levels xp set": "Set a member's total XP",
+            "/levels xp reset": "Reset a member's XP and level to zero",
+        },
     ),
     "community.custom_commands": ModuleSpec(
         id="community.custom_commands",
@@ -568,6 +685,18 @@ def validate_registry():
                 if not MODULE_SPECS[dependency].implemented:
                     raise ValueError(
                         f"{module_id} depends on unimplemented {dependency}"
+                    )
+
+            if not spec.emoji.strip():
+                raise ValueError(f"{module_id} is missing a help emoji")
+
+            if not spec.tagline.strip():
+                raise ValueError(f"{module_id} is missing a help tagline")
+
+            for command in spec.commands:
+                if not spec.description_for(command):
+                    raise ValueError(
+                        f"{module_id} command {command} has no description"
                     )
 
     for mode in MODES:

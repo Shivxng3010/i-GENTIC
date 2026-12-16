@@ -14,9 +14,8 @@ import usage_caps
 
 logger = logging.getLogger("i_GENTIC.modules")
 
-HELP_MAX_FIELDS = 25
 HELP_FIELD_VALUE_LIMIT = 1024
-HELP_EMBED_CHAR_BUDGET = 5900
+HELP_DESCRIPTION_BUDGET = 3800
 
 
 def _mode_label(guild_id):
@@ -34,7 +33,37 @@ def _is_help_admin(interaction):
     )
 
 
-def _help_lines(spec, is_admin):
+def _command_mention(command, command_ids=None):
+    """Clickable slash mention when the top-level ID is known."""
+    command_ids = command_ids or {}
+    parts = command.lstrip("/").split()
+    command_id = command_ids.get(parts[0]) if parts else None
+
+    if command_id:
+        return f"</{' '.join(parts)}:{command_id}>"
+
+    return f"`{command}`"
+
+
+def _tree_command_ids(tree):
+    """Top-level command IDs already known to the local command tree."""
+    ids = {}
+    getter = getattr(tree, "get_commands", None)
+
+    if not callable(getter):
+        return ids
+
+    for command in getter():
+        command_id = getattr(command, "id", None)
+        name = getattr(command, "name", None)
+
+        if name and command_id:
+            ids[name] = command_id
+
+    return ids
+
+
+def _help_lines(spec, is_admin, command_ids=None):
     admin_commands = frozenset(spec.admin_commands)
     lines = []
 
@@ -44,11 +73,27 @@ def _help_lines(spec, is_admin):
         if admin_only and not is_admin:
             continue
 
-        lines.append(
-            f"🔒 `{command}`" if admin_only else f"`{command}`"
-        )
+        description = spec.description_for(command)
+        mention = _command_mention(command, command_ids)
+        prefix = "🔒 " if admin_only else ""
+        suffix = f": {description}." if description else ""
+        lines.append(f"{prefix}{mention}{suffix}")
 
     return lines
+
+
+def _help_block(spec, is_admin, command_ids=None):
+    """One atomic category block, or None when nothing is visible."""
+    lines = _help_lines(spec, is_admin, command_ids)
+
+    if not lines:
+        return None
+
+    tagline = spec.tagline or spec.description
+    return (
+        f"{spec.emoji} **{spec.name}**\n*{tagline}*\n"
+        + "\n".join(lines)
+    )
 
 
 def _chunk_lines(lines, limit=HELP_FIELD_VALUE_LIMIT):
@@ -86,26 +131,84 @@ def _chunk_lines(lines, limit=HELP_FIELD_VALUE_LIMIT):
     return chunks
 
 
-def _add_help_module(embed, spec, is_admin):
-    """Add one module's visible commands; True when budget cut it short."""
-    lines = _help_lines(spec, is_admin)
+def _help_page_text(page_index, blocks, header):
+    parts = [header] if page_index == 0 else []
+    parts.extend(blocks)
+    return "\n\n".join(parts)
 
-    if not lines:
-        return False
 
-    for index, value in enumerate(_chunk_lines(lines)):
-        if len(embed.fields) >= HELP_MAX_FIELDS:
-            return True
+def _build_help_embeds(guild, enabled, is_admin, command_ids=None):
+    """Render help as whole category blocks packed into safe embeds."""
+    brand = config.BOT_NAME
+    header = (
+        f"**Mode:** {_mode_label(guild.id)}\n"
+        + (
+            "Showing all commands. 🔒 marks admin-only commands."
+            if is_admin
+            else "Showing member commands."
+        )
+    )
+    blocks = []
 
-        name = spec.name if index == 0 else f"{spec.name} (cont.)"
-        name = name[:256]
+    for spec in registry.implemented_modules():
+        if spec.id not in enabled:
+            continue
 
-        if len(embed) + len(name) + len(value) > HELP_EMBED_CHAR_BUDGET:
-            return True
+        block = _help_block(spec, is_admin, command_ids)
 
-        embed.add_field(name=name, value=value, inline=False)
+        if block:
+            blocks.append(block)
 
-    return False
+    if not blocks:
+        blocks = ["No commands are available right now."]
+
+    # A single pathological block may still be line-chunked; normal category
+    # blocks are never split across pages.
+    block_limit = HELP_DESCRIPTION_BUDGET - len(header) - 2
+    expanded = []
+
+    for block in blocks:
+        if len(block) <= block_limit:
+            expanded.append(block)
+        else:
+            expanded.extend(_chunk_lines(block.splitlines(), block_limit))
+
+    pages = []
+    current = []
+
+    for block in expanded:
+        candidate = current + [block]
+
+        if current and len(
+            _help_page_text(len(pages), candidate, header)
+        ) > HELP_DESCRIPTION_BUDGET:
+            pages.append(current)
+            current = []
+
+        current.append(block)
+
+    if current:
+        pages.append(current)
+
+    title = f"❓ {brand} — {guild.name}"[:256]
+    embeds = []
+
+    for index, page in enumerate(pages):
+        embeds.append(
+            discord.Embed(
+                title=title if index == 0 else f"{title} (cont.)"[:256],
+                description=_help_page_text(index, page, header),
+                color=discord.Color.blurple(),
+            )
+        )
+
+    footer = (
+        "🔒 = admin-only. Change modules with /modules enable|disable."
+        if is_admin
+        else "Ask a server admin to enable more modules."
+    )
+    embeds[-1].set_footer(text=footer[:2048])
+    return embeds
 
 
 def _can_send_embed(channel, me):
@@ -255,6 +358,39 @@ class ModulesCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self._fetched_command_ids = None
+
+    async def _help_command_ids(self):
+        """Local tree IDs, with one optional remote-cache fallback."""
+        ids = _tree_command_ids(getattr(self.bot, "tree", None))
+
+        if ids:
+            return ids
+
+        if self._fetched_command_ids is None:
+            self._fetched_command_ids = {}
+
+            # Offline tests have no connected user and must never fetch.
+            if getattr(self.bot, "user", None) is not None:
+                fetch = getattr(self.bot.tree, "fetch_commands", None)
+
+                if callable(fetch):
+                    try:
+                        commands = await fetch()
+                    except (discord.Forbidden, discord.HTTPException) as error:
+                        logger.debug(
+                            "Could not fetch app command IDs: %s",
+                            type(error).__name__,
+                        )
+                    else:
+                        for command in commands:
+                            command_id = getattr(command, "id", None)
+                            name = getattr(command, "name", None)
+
+                            if name and command_id:
+                                self._fetched_command_ids[name] = command_id
+
+        return self._fetched_command_ids
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild):
@@ -458,48 +594,19 @@ class ModulesCog(commands.Cog):
         guild_id = interaction.guild.id
         enabled = modules_runtime.enabled_modules(guild_id) or frozenset()
         is_admin = _is_help_admin(interaction)
-        brand = config.BOT_NAME
-
-        embed = discord.Embed(
-            title=f"❓ {brand} — {interaction.guild.name}"[:256],
-            description=(
-                f"**Mode:** {_mode_label(guild_id)}\n"
-                + (
-                    "Showing all commands. 🔒 marks admin-only commands."
-                    if is_admin
-                    else "Showing commands available to you."
-                )
-            )[:4096],
-            color=discord.Color.blurple(),
+        command_ids = await self._help_command_ids()
+        embeds = _build_help_embeds(
+            interaction.guild, enabled, is_admin, command_ids
         )
 
-        truncated = False
-
-        for spec in registry.implemented_modules():
-            if spec.id not in enabled:
-                continue
-
-            if _add_help_module(embed, spec, is_admin):
-                truncated = True
-
-        if not embed.fields:
-            embed.add_field(
-                name="Commands",
-                value="No commands are available right now.",
-                inline=False,
+        if len(embeds) == 1:
+            await interaction.response.send_message(
+                embed=embeds[0], ephemeral=True
             )
-
-        footer = (
-            "🔒 = admin-only. Change modules with /modules enable|disable."
-            if is_admin
-            else "Ask a server admin to enable more modules."
-        )
-
-        if truncated:
-            footer += " Some commands were omitted to fit Discord's limits."
-
-        embed.set_footer(text=footer[:2048])
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                embeds=embeds, ephemeral=True
+            )
 
 
 async def setup(bot):

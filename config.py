@@ -41,6 +41,10 @@ COMMAND_PREFIX = (os.getenv("IGENTIC_COMMAND_PREFIX") or "!").strip() or "!"
 
 BOT_NAME = (os.getenv("IGENTIC_BOT_NAME") or "i-GENTIC").strip() or "i-GENTIC"
 
+# Optional commercial links. Empty strings keep bot copy unchanged.
+UPGRADE_URL = (os.getenv("IGENTIC_UPGRADE_URL") or "").strip()
+SUPPORT_URL = (os.getenv("IGENTIC_SUPPORT_URL") or "").strip()
+
 DEFAULT_TIER = (
     os.getenv("IGENTIC_DEFAULT_TIER")
     or ("pro" if INSTANCE_MODE == "white_label" else "free")

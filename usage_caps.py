@@ -7,6 +7,7 @@ per-feature rows are kept for reporting only.
 import datetime
 from dataclasses import dataclass
 
+import config
 import db
 
 
@@ -118,15 +119,53 @@ def _cap_text(value):
     return f"{value:,}" if value is not None else "uncapped"
 
 
+def cta_line():
+    """Optional upgrade/support line; empty when both URLs are unset."""
+    parts = []
+
+    if config.UPGRADE_URL:
+        parts.append(f"Upgrade: {config.UPGRADE_URL}")
+
+    if config.SUPPORT_URL:
+        parts.append(f"Support: {config.SUPPORT_URL}")
+
+    if not parts:
+        return ""
+
+    lead = (
+        "Need a higher limit?"
+        if config.UPGRADE_URL
+        else "Need help?"
+    )
+    return f"{lead} " + " • ".join(parts)
+
+
+def append_cta(text):
+    """Append the configured CTA while leaving text byte-for-byte unchanged."""
+    line = cta_line()
+
+    if not line:
+        return text
+
+    return f"{text}\n\n{line}"
+
+
+def pro_required_message(feature):
+    label = str(feature or "This feature").strip() or "This feature"
+    return append_cta(
+        f"❌ **{label}** requires the Pro plan on this server."
+    )
+
+
 def cap_block_message(status):
     if status.blocked == "tokens":
-        return (
+        return append_cta(
             "❌ This server has reached its monthly AI token limit "
             f"({status.tokens:,} / {_cap_text(status.token_cap)} tokens) "
             f"for {status.period} (UTC). It resets on {status.reset_text}."
         )
 
-    return (
+    return append_cta(
         "❌ This server has reached its monthly AI request limit "
         f"({status.requests:,} / {_cap_text(status.request_cap)}) "
         f"for {status.period} (UTC). It resets on {status.reset_text}."

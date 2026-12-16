@@ -1,16 +1,224 @@
-"""Module management and dynamic help."""
+"""Module management, dynamic help, and new-guild quick start."""
+
+import logging
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+import config
+import db
 import module_registry as registry
 import modules_runtime
+import usage_caps
+
+logger = logging.getLogger("i_GENTIC.modules")
+
+HELP_MAX_FIELDS = 25
+HELP_FIELD_VALUE_LIMIT = 1024
+HELP_EMBED_CHAR_BUDGET = 5900
 
 
 def _mode_label(guild_id):
     mode = modules_runtime.get_guild_mode(guild_id)
     return registry.MODE_LABELS.get(mode, mode)
+
+
+def _is_help_admin(interaction):
+    permissions = getattr(
+        getattr(interaction, "user", None), "guild_permissions", None
+    )
+    return bool(
+        getattr(permissions, "manage_guild", False)
+        or getattr(permissions, "administrator", False)
+    )
+
+
+def _help_lines(spec, is_admin):
+    admin_commands = frozenset(spec.admin_commands)
+    lines = []
+
+    for command in spec.commands:
+        admin_only = command in admin_commands
+
+        if admin_only and not is_admin:
+            continue
+
+        lines.append(
+            f"🔒 `{command}`" if admin_only else f"`{command}`"
+        )
+
+    return lines
+
+
+def _chunk_lines(lines, limit=HELP_FIELD_VALUE_LIMIT):
+    chunks = []
+    current = []
+    current_length = 0
+
+    for line in lines:
+        line = str(line)
+        extra = len(line) + (1 if current else 0)
+
+        if current and current_length + extra > limit:
+            chunks.append("\n".join(current))
+            current = []
+            current_length = 0
+
+        while len(line) > limit:
+            if current:
+                chunks.append("\n".join(current))
+                current = []
+                current_length = 0
+
+            chunks.append(line[:limit])
+            line = line[limit:]
+
+        if not line:
+            continue
+
+        current.append(line)
+        current_length += len(line) + (1 if current_length else 0)
+
+    if current:
+        chunks.append("\n".join(current))
+
+    return chunks
+
+
+def _add_help_module(embed, spec, is_admin):
+    """Add one module's visible commands; True when budget cut it short."""
+    lines = _help_lines(spec, is_admin)
+
+    if not lines:
+        return False
+
+    for index, value in enumerate(_chunk_lines(lines)):
+        if len(embed.fields) >= HELP_MAX_FIELDS:
+            return True
+
+        name = spec.name if index == 0 else f"{spec.name} (cont.)"
+        name = name[:256]
+
+        if len(embed) + len(name) + len(value) > HELP_EMBED_CHAR_BUDGET:
+            return True
+
+        embed.add_field(name=name, value=value, inline=False)
+
+    return False
+
+
+def _can_send_embed(channel, me):
+    try:
+        permissions = channel.permissions_for(me)
+    except Exception:
+        return False
+
+    return bool(
+        getattr(permissions, "view_channel", False)
+        and getattr(permissions, "send_messages", False)
+        and getattr(permissions, "embed_links", False)
+    )
+
+
+def _select_quick_start_channel(guild):
+    me = getattr(guild, "me", None)
+
+    if me is None:
+        return None
+
+    candidates = []
+    system_channel = getattr(guild, "system_channel", None)
+
+    if system_channel is not None:
+        candidates.append(system_channel)
+
+    candidates.extend(getattr(guild, "text_channels", ()) or ())
+    seen = set()
+
+    for channel in candidates:
+        channel_id = getattr(channel, "id", None)
+
+        if channel is None or channel_id in seen:
+            continue
+
+        seen.add(channel_id)
+
+        if _can_send_embed(channel, me):
+            return channel
+
+    return None
+
+
+def _quick_start_embed(guild):
+    brand = config.BOT_NAME
+    guild_name = discord.utils.escape_markdown(guild.name)
+    embed = discord.Embed(
+        title=f"👋 {brand} is ready",
+        description=(
+            f"Thanks for adding **{brand}** to **{guild_name}**.\n"
+            f"Current mode: **{_mode_label(guild.id)}**."
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="1. Choose a mode",
+        value=(
+            "Run `/setup mode` and choose Study, Community, or Hybrid. "
+            "Each preset enables only the modules that mode needs."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="2. Review the setup",
+        value=(
+            "Run `/setup show` to see the active mode, enabled modules, "
+            "plan, and AI usage."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="3. Explore commands",
+        value=(
+            "Run `/help` for the commands available to you. Admins also "
+            "see setup and module controls."
+        ),
+        inline=False,
+    )
+
+    if config.SUPPORT_URL:
+        embed.add_field(
+            name="Need help?",
+            value=config.SUPPORT_URL[:HELP_FIELD_VALUE_LIMIT],
+            inline=False,
+        )
+
+    embed.set_footer(
+        text=f"{brand} • Switching modes keeps your data and history."
+    )
+    return embed
+
+
+async def _send_quick_start(guild):
+    channel = _select_quick_start_channel(guild)
+
+    if channel is None:
+        return False
+
+    try:
+        await channel.send(embed=_quick_start_embed(guild))
+    except (discord.Forbidden, discord.HTTPException):
+        logger.debug(
+            "Quick-start message could not be sent in guild %s", guild.id
+        )
+        return False
+    except Exception:
+        logger.exception(
+            "Unexpected quick-start failure in guild %s", guild.id
+        )
+        return False
+
+    return True
 
 
 async def _module_autocomplete(interaction, current):
@@ -47,6 +255,26 @@ class ModulesCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+
+    @commands.Cog.listener()
+    async def on_guild_join(self, guild):
+        try:
+            modules_runtime.seed_guild(
+                guild.id, legacy=guild.id in config.PRO_GUILD_IDS
+            )
+        except Exception:
+            logger.exception(
+                "Could not seed module state for guild %s", guild.id
+            )
+
+        try:
+            db.ensure_guild_entitlement(guild.id)
+        except Exception:
+            logger.exception(
+                "Could not ensure entitlement for guild %s", guild.id
+            )
+
+        await _send_quick_start(guild)
 
     async def _require_manager(self, interaction) -> bool:
         if interaction.guild is None:
@@ -141,6 +369,15 @@ class ModulesCog(commands.Cog):
             )
             return
 
+        if spec.pro_only and not db.get_entitlement(
+            interaction.guild.id
+        ).is_pro:
+            await interaction.response.send_message(
+                usage_caps.pro_required_message(spec.name),
+                ephemeral=True,
+            )
+            return
+
         if modules_runtime.is_module_enabled(interaction.guild.id, module_id):
             await interaction.response.send_message(
                 f"ℹ️ **{spec.name}** is already enabled.",
@@ -220,28 +457,48 @@ class ModulesCog(commands.Cog):
     async def help_command(self, interaction: discord.Interaction):
         guild_id = interaction.guild.id
         enabled = modules_runtime.enabled_modules(guild_id) or frozenset()
-        bot_name = self.bot.user.name if self.bot.user else "i-GENTIC"
+        is_admin = _is_help_admin(interaction)
+        brand = config.BOT_NAME
 
         embed = discord.Embed(
-            title=f"❓ {bot_name} — {interaction.guild.name}",
-            description=f"**Mode:** {_mode_label(guild_id)}",
+            title=f"❓ {brand} — {interaction.guild.name}"[:256],
+            description=(
+                f"**Mode:** {_mode_label(guild_id)}\n"
+                + (
+                    "Showing all commands. 🔒 marks admin-only commands."
+                    if is_admin
+                    else "Showing commands available to you."
+                )
+            )[:4096],
             color=discord.Color.blurple(),
         )
+
+        truncated = False
 
         for spec in registry.implemented_modules():
             if spec.id not in enabled:
                 continue
 
-            value = (
-                "\n".join(f"`{command}`" for command in spec.commands)
-                if spec.commands
-                else "—"
-            )
-            embed.add_field(name=spec.name, value=value, inline=False)
+            if _add_help_module(embed, spec, is_admin):
+                truncated = True
 
-        embed.set_footer(
-            text="Admins can change this list with /modules enable|disable."
+        if not embed.fields:
+            embed.add_field(
+                name="Commands",
+                value="No commands are available right now.",
+                inline=False,
+            )
+
+        footer = (
+            "🔒 = admin-only. Change modules with /modules enable|disable."
+            if is_admin
+            else "Ask a server admin to enable more modules."
         )
+
+        if truncated:
+            footer += " Some commands were omitted to fit Discord's limits."
+
+        embed.set_footer(text=footer[:2048])
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 

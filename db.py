@@ -848,6 +848,62 @@ def get_guild_usage_monthly(guild_id, period=None):
     }
 
 
+def list_guild_entitlements(plan=None):
+    """Stored entitlement rows, optionally filtered by stored plan."""
+    sql = (
+        "SELECT guild_id, plan, ai_monthly_requests_cap, "
+        "ai_monthly_tokens_cap, updated_at "
+        "FROM guild_entitlements"
+    )
+    params = []
+
+    if plan:
+        sql += " WHERE plan = ?"
+        params.append(plan)
+
+    sql += (
+        " ORDER BY CASE plan "
+        "WHEN 'white_label' THEN 0 WHEN 'pro' THEN 1 ELSE 2 END, guild_id"
+    )
+    conn = db_connect()
+    rows = conn.execute(sql, tuple(params)).fetchall()
+    conn.close()
+    return [
+        {
+            "guild_id": row[0],
+            "plan": row[1],
+            "ai_monthly_requests_cap": row[2],
+            "ai_monthly_tokens_cap": row[3],
+            "updated_at": row[4],
+        }
+        for row in rows
+    ]
+
+
+def top_guild_usage(period=None, limit=20):
+    """Top guilds by requests and total tokens for one UTC month."""
+    period = period or usage_period()
+    limit = max(1, int(limit or 20))
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT guild_id, SUM(requests) AS requests, "
+        "SUM(input_tokens + output_tokens) AS tokens "
+        "FROM guild_usage_monthly WHERE period = ? "
+        "GROUP BY guild_id "
+        "ORDER BY requests DESC, tokens DESC, guild_id ASC LIMIT ?",
+        (period, limit),
+    ).fetchall()
+    conn.close()
+    return [
+        {
+            "guild_id": guild_id,
+            "requests": requests or 0,
+            "tokens": tokens or 0,
+        }
+        for guild_id, requests, tokens in rows
+    ]
+
+
 def increment_guild_usage(
     guild_id,
     feature,

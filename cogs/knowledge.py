@@ -582,14 +582,20 @@ class KnowledgeCog(commands.Cog):
 
         if not replacing and docs >= max_docs:
             await interaction.followup.send(
-                f"❌ This server has reached its {max_docs}-document limit.",
+                usage_caps.append_cta(
+                    f"❌ This server has reached its "
+                    f"{max_docs}-document limit."
+                ),
                 ephemeral=True,
             )
             return
 
         if len(proposed_chunks) > max_chunks:
             await interaction.followup.send(
-                f"❌ This document exceeds the {max_chunks}-chunk limit.",
+                usage_caps.append_cta(
+                    f"❌ This document exceeds the "
+                    f"{max_chunks}-chunk limit."
+                ),
                 ephemeral=True,
             )
             return
@@ -736,8 +742,10 @@ class KnowledgeCog(commands.Cog):
 
         if not quota.allowed:
             await ctx.send(
-                f"❌ The daily limit of {quota.limit} knowledge questions "
-                f"has been reached. It resets in {quota.reset_text}."
+                usage_caps.append_cta(
+                    f"❌ The daily limit of {quota.limit} knowledge questions "
+                    f"has been reached. It resets in {quota.reset_text}."
+                )
             )
             return
 

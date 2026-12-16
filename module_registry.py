@@ -41,7 +41,25 @@ class ModuleSpec:
     category: str
     implemented: bool = True
     commands: tuple = ()
+    admin_commands: tuple = ()
+    pro_only: bool = False
     dependencies: tuple = ()
+
+    @property
+    def member_commands(self):
+        """Commands a regular member may see and use."""
+        admin = frozenset(self.admin_commands)
+        return tuple(
+            command for command in self.commands if command not in admin
+        )
+
+    @property
+    def admin_only_commands(self):
+        """Commands gated behind Manage Server or Administrator."""
+        admin = frozenset(self.admin_commands)
+        return tuple(
+            command for command in self.commands if command in admin
+        )
 
 
 MODULE_SPECS = {
@@ -52,6 +70,13 @@ MODULE_SPECS = {
         category="core",
         commands=(
             "/help",
+            "/modules list",
+            "/modules enable",
+            "/modules disable",
+            "/setup mode",
+            "/setup show",
+        ),
+        admin_commands=(
             "/modules list",
             "/modules enable",
             "/modules disable",
@@ -81,6 +106,16 @@ MODULE_SPECS = {
             "/setup onboarding remove-members",
             "/setup onboarding remove-all",
         ),
+        admin_commands=(
+            "/setup onboarding chat-channel",
+            "/setup onboarding announce-channel",
+            "/setup onboarding enable",
+            "/setup onboarding disable",
+            "/setup onboarding status",
+            "/setup onboarding backfill",
+            "/setup onboarding remove-members",
+            "/setup onboarding remove-all",
+        ),
     ),
     "study.voice": ModuleSpec(
         id="study.voice",
@@ -97,6 +132,13 @@ MODULE_SPECS = {
             "/study friend remove",
             "/study friend list",
             "/study friend message",
+        ),
+        admin_commands=(
+            "/setup study notification",
+            "/setup study temp-hub",
+            "/setup study ignored-vc",
+            "/setup study presence-vc",
+            "/setup study reminder-mode",
         ),
     ),
     "study.stats": ModuleSpec(
@@ -119,6 +161,7 @@ MODULE_SPECS = {
         description="Gemini replies in configured channels and DMs.",
         category="ai",
         commands=("/ai reset", "/setup ai chat-channel"),
+        admin_commands=("/setup ai chat-channel",),
     ),
     "ai.knowledge": ModuleSpec(
         id="ai.knowledge",
@@ -126,6 +169,12 @@ MODULE_SPECS = {
         description="Per-server documents and grounded question answering.",
         category="ai",
         commands=("/kb add", "/kb list", "/kb delete", "/kb clear", "/kb ask"),
+        admin_commands=(
+            "/kb add",
+            "/kb list",
+            "/kb delete",
+            "/kb clear",
+        ),
     ),
     "ai.memes": ModuleSpec(
         id="ai.memes",
@@ -133,6 +182,16 @@ MODULE_SPECS = {
         description="Server meme pools attached to AI replies.",
         category="ai",
         commands=(
+            "/memes init",
+            "/memes add",
+            "/memes status",
+            "/memes list",
+            "/memes show",
+            "/memes remove",
+            "/memes clear",
+            "/memes test",
+        ),
+        admin_commands=(
             "/memes init",
             "/memes add",
             "/memes status",
@@ -428,6 +487,22 @@ def validate_registry():
 
         if not module_id or module_id != module_id.strip():
             raise ValueError(f"invalid module id: {module_id!r}")
+
+        if len(set(spec.commands)) != len(spec.commands):
+            raise ValueError(f"{module_id} has duplicate commands")
+
+        if len(set(spec.admin_commands)) != len(spec.admin_commands):
+            raise ValueError(f"{module_id} has duplicate admin commands")
+
+        unknown_admin = set(spec.admin_commands) - set(spec.commands)
+        if unknown_admin:
+            raise ValueError(
+                f"{module_id} marks unknown admin commands: "
+                f"{sorted(unknown_admin)}"
+            )
+
+        if module_id == CORE_MODULE_ID and spec.pro_only:
+            raise ValueError("core module cannot be Pro-only")
 
         for dependency in spec.dependencies:
             if dependency not in MODULE_SPECS:

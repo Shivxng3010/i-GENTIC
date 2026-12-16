@@ -5,7 +5,7 @@ This checklist is for running one i-GENTIC bot instance per client. It does **no
 ## 1. Per-client env file and isolated database
 
 1. Copy `.env.white_label.example` to a client-specific file, e.g. `.env.client-acme`. Never edit or commit the real `.env`.
-2. Fill in the client's **own** Discord bot token, Gemini key, instance ID, bot name, and command prefix. Use placeholder-free, unique values per client.
+2. Fill in the client's **own** Discord bot token, Gemini key, instance ID, bot name, and command prefix. Use placeholder-free, unique values per client. `IGENTIC_BOT_NAME` is the branding source for `/help`, `/setup show`, and the new-guild quick-start message. Optionally set `IGENTIC_UPGRADE_URL` and `IGENTIC_SUPPORT_URL`; both are omitted from bot messages when blank.
 3. Set `IGENTIC_DB_PATH` to an **absolute, client-specific** path, e.g. `D:\bots\clients\acme\bot_database.db`. Two instances must never point at the same DB file (WAL creates `-wal`/`-shm` files alongside it).
 4. Keep `IGENTIC_INSTANCE_MODE=white_label` and `IGENTIC_SKIP_LEGACY_SEED=1`. This prevents the client from inheriting the operator's hardcoded VC/channel IDs.
 5. Start the process with the client env file selected:

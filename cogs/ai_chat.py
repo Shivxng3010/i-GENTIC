@@ -474,8 +474,10 @@ class AIChatCog(commands.Cog):
 
             if not quota.allowed:
                 await send_reply(
-                    f"❌ The daily limit of {quota.limit} AI messages has "
-                    f"been reached. It resets in {quota.reset_text}.",
+                    usage_caps.append_cta(
+                        f"❌ The daily limit of {quota.limit} AI messages has "
+                        f"been reached. It resets in {quota.reset_text}."
+                    ),
                     error=True,
                 )
                 return

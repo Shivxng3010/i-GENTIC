@@ -5,6 +5,7 @@ from typing import Literal
 import discord
 from discord import app_commands
 
+import config as bot_config
 import module_registry as registry
 import modules_runtime
 import state
@@ -350,7 +351,9 @@ async def setup_show(interaction: discord.Interaction):
     summary = usage_caps.usage_summary(guild_id)
 
     embed = discord.Embed(
-        title=f"⚙️ i-GENTIC setup — {interaction.guild.name}",
+        title=(
+            f"⚙️ {bot_config.BOT_NAME} setup — {interaction.guild.name}"
+        )[:256],
         color=discord.Color.blurple(),
     )
     embed.add_field(name="Mode", value=f"`{mode}`", inline=True)
@@ -375,6 +378,7 @@ async def setup_show(interaction: discord.Interaction):
                 registry.MODULE_SPECS[value].name
                 for value in sorted(enabled)
                 if value != registry.CORE_MODULE_ID
+                and registry.MODULE_SPECS[value].implemented
             )
             or "Core only"
         ),

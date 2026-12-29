@@ -441,9 +441,22 @@ MODULE_SPECS = {
     "community.tickets": ModuleSpec(
         id="community.tickets",
         name="Tickets",
-        description="Private support ticket channels.",
+        description="Private support ticket channels and panel buttons.",
         category="community",
-        implemented=False,
+        commands=(
+            "/ticket setup",
+            "/ticket panel",
+        ),
+        admin_commands=(
+            "/ticket setup",
+            "/ticket panel",
+        ),
+        emoji="🎫",
+        tagline="Private support tickets with persistent panel buttons.",
+        command_descriptions={
+            "/ticket setup": "Configure the ticket category, support role, and log channel",
+            "/ticket panel": "Post a persistent button panel that opens support tickets",
+        },
     ),
     "community.starboard": ModuleSpec(
         id="community.starboard",
@@ -542,6 +555,7 @@ COMMUNITY_PRESET = frozenset(
         "community.embeds",
         "community.levels",
         "community.moderation",
+        "community.tickets",
     }
 )
 

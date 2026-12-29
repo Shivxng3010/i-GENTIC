@@ -42,6 +42,7 @@ EXTENSIONS = (
     "cogs.study",
     "cogs.levels",
     "cogs.moderation",
+    "cogs.tickets",
     "cogs.setup",
     "cogs.knowledge",
     "cogs.onboarding",
@@ -154,6 +155,15 @@ async def on_ready():
         logger.info(f"Registered {registered} persistent task views")
     except Exception as e:
         logger.warning(f"Could not register persistent task views: {e}")
+
+    # Restart ke baad ticket panel/control buttons dobara register karo.
+    from cogs.tickets import register_ticket_views
+
+    try:
+        registered = await register_ticket_views(bot)
+        logger.info(f"Registered {registered} persistent ticket views")
+    except Exception as e:
+        logger.warning(f"Could not register persistent ticket views: {e}")
 
     # 30 din se purane AI usage rows hatana (per-user daily limit table).
     try:

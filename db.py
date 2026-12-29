@@ -1277,6 +1277,56 @@ def _init_db_sync():
         "ON guild_mod_warnings (guild_id, user_id, id DESC)"
     )
 
+    # --- COMMUNITY TICKETS ---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS ticket_settings (
+            guild_id INTEGER PRIMARY KEY,
+            category_id INTEGER,
+            support_role_id INTEGER,
+            log_channel_id INTEGER,
+            ticket_counter INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS ticket_panels (
+            panel_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            message_id INTEGER,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            button_label TEXT NOT NULL,
+            created_by INTEGER,
+            created_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ticket_panels_guild "
+        "ON ticket_panels(guild_id)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS tickets (
+            ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            ticket_number INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL UNIQUE,
+            panel_id INTEGER,
+            opener_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open'
+                CHECK (status IN ('open', 'closed')),
+            created_at TEXT NOT NULL,
+            closed_at TEXT,
+            closed_by INTEGER
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tickets_guild_status "
+        "ON tickets(guild_id, status)"
+    )
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
             guild_id INTEGER NOT NULL,
@@ -3015,3 +3065,360 @@ def clear_mod_warnings(guild_id, user_id):
         conn.close()
 
     return int(count)
+
+
+# --- COMMUNITY TICKETS ---
+@dataclass
+class TicketSettings:
+    guild_id: int
+    category_id: int = None
+    support_role_id: int = None
+    log_channel_id: int = None
+    ticket_counter: int = 0
+    updated_at: str = None
+
+
+@dataclass(frozen=True)
+class TicketPanel:
+    panel_id: int
+    guild_id: int
+    channel_id: int
+    message_id: int
+    title: str
+    description: str
+    button_label: str
+    created_by: int = None
+    created_at: str = None
+
+
+@dataclass(frozen=True)
+class Ticket:
+    ticket_id: int
+    guild_id: int
+    ticket_number: int
+    channel_id: int
+    panel_id: int
+    opener_id: int
+    status: str
+    created_at: str
+    closed_at: str = None
+    closed_by: int = None
+
+
+def _ticket_now():
+    return datetime.datetime.now(_config.IST).isoformat()
+
+
+def get_ticket_settings(guild_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT category_id, support_role_id, log_channel_id, ticket_counter, "
+        "updated_at FROM ticket_settings WHERE guild_id = ?",
+        (guild_id,),
+    ).fetchone()
+    conn.close()
+
+    if row is None:
+        return None
+
+    return TicketSettings(
+        guild_id=guild_id,
+        category_id=row[0],
+        support_role_id=row[1],
+        log_channel_id=row[2],
+        ticket_counter=int(row[3] or 0),
+        updated_at=row[4],
+    )
+
+
+def save_ticket_settings(settings):
+    """Store ticket setup without changing the existing ticket counter."""
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO ticket_settings "
+            "(guild_id, category_id, support_role_id, log_channel_id, "
+            "ticket_counter, updated_at) VALUES (?, ?, ?, ?, 0, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET "
+            "category_id = excluded.category_id, "
+            "support_role_id = excluded.support_role_id, "
+            "log_channel_id = excluded.log_channel_id, "
+            "updated_at = excluded.updated_at",
+            (
+                settings.guild_id,
+                settings.category_id,
+                settings.support_role_id,
+                settings.log_channel_id,
+                _ticket_now(),
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def increment_ticket_counter(guild_id):
+    """Atomically reserve and return the next per-guild ticket number."""
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT ticket_counter FROM ticket_settings WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchone()
+
+        if row is None:
+            raise ValueError("ticket settings are not configured")
+
+        number = int(row[0] or 0) + 1
+        conn.execute(
+            "UPDATE ticket_settings SET ticket_counter = ? WHERE guild_id = ?",
+            (number, guild_id),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return number
+
+
+def create_ticket_panel(
+    guild_id,
+    channel_id,
+    message_id,
+    title,
+    description,
+    button_label,
+    created_by=None,
+):
+    conn = db_connect()
+    cursor = conn.execute(
+        "INSERT INTO ticket_panels "
+        "(guild_id, channel_id, message_id, title, description, "
+        "button_label, created_by, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            guild_id,
+            channel_id,
+            message_id,
+            title,
+            description,
+            button_label,
+            created_by,
+            _ticket_now(),
+        ),
+    )
+    panel_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return int(panel_id)
+
+
+def set_ticket_panel_message(panel_id, message_id):
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE ticket_panels SET message_id = ? WHERE panel_id = ?",
+        (message_id, panel_id),
+    )
+    conn.commit()
+    updated = cursor.rowcount == 1
+    conn.close()
+    return updated
+
+
+def _ticket_panel_from_row(row):
+    return TicketPanel(
+        panel_id=int(row[0]),
+        guild_id=row[1],
+        channel_id=row[2],
+        message_id=row[3],
+        title=row[4],
+        description=row[5],
+        button_label=row[6],
+        created_by=row[7],
+        created_at=row[8],
+    )
+
+
+def get_ticket_panel(panel_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT panel_id, guild_id, channel_id, message_id, title, "
+        "description, button_label, created_by, created_at "
+        "FROM ticket_panels WHERE panel_id = ?",
+        (panel_id,),
+    ).fetchone()
+    conn.close()
+    return _ticket_panel_from_row(row) if row is not None else None
+
+
+def list_ticket_panels(guild_id=None):
+    conn = db_connect()
+
+    if guild_id is None:
+        rows = conn.execute(
+            "SELECT panel_id, guild_id, channel_id, message_id, title, "
+            "description, button_label, created_by, created_at "
+            "FROM ticket_panels ORDER BY panel_id ASC"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT panel_id, guild_id, channel_id, message_id, title, "
+            "description, button_label, created_by, created_at "
+            "FROM ticket_panels WHERE guild_id = ? ORDER BY panel_id ASC",
+            (guild_id,),
+        ).fetchall()
+
+    conn.close()
+    return [_ticket_panel_from_row(row) for row in rows]
+
+
+def delete_ticket_panel(panel_id):
+    conn = db_connect()
+    cursor = conn.execute(
+        "DELETE FROM ticket_panels WHERE panel_id = ?", (panel_id,)
+    )
+    conn.commit()
+    deleted = cursor.rowcount == 1
+    conn.close()
+    return deleted
+
+
+def create_ticket(
+    guild_id,
+    ticket_number,
+    channel_id,
+    panel_id,
+    opener_id,
+    status="open",
+):
+    if status not in ("open", "closed"):
+        raise ValueError(f"invalid ticket status: {status}")
+
+    conn = db_connect()
+    cursor = conn.execute(
+        "INSERT INTO tickets "
+        "(guild_id, ticket_number, channel_id, panel_id, opener_id, "
+        "status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            guild_id,
+            int(ticket_number),
+            channel_id,
+            panel_id,
+            opener_id,
+            status,
+            _ticket_now(),
+        ),
+    )
+    ticket_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return int(ticket_id)
+
+
+def _ticket_from_row(row):
+    return Ticket(
+        ticket_id=int(row[0]),
+        guild_id=row[1],
+        ticket_number=int(row[2]),
+        channel_id=row[3],
+        panel_id=row[4],
+        opener_id=row[5],
+        status=row[6],
+        created_at=row[7],
+        closed_at=row[8],
+        closed_by=row[9],
+    )
+
+
+_TICKET_SELECT = (
+    "SELECT ticket_id, guild_id, ticket_number, channel_id, panel_id, "
+    "opener_id, status, created_at, closed_at, closed_by FROM tickets"
+)
+
+
+def get_ticket(ticket_id):
+    conn = db_connect()
+    row = conn.execute(
+        f"{_TICKET_SELECT} WHERE ticket_id = ?", (ticket_id,)
+    ).fetchone()
+    conn.close()
+    return _ticket_from_row(row) if row is not None else None
+
+
+def get_ticket_by_channel(channel_id):
+    conn = db_connect()
+    row = conn.execute(
+        f"{_TICKET_SELECT} WHERE channel_id = ?", (channel_id,)
+    ).fetchone()
+    conn.close()
+    return _ticket_from_row(row) if row is not None else None
+
+
+def list_tickets(guild_id=None, status=None):
+    query = _TICKET_SELECT
+    clauses = []
+    params = []
+
+    if guild_id is not None:
+        clauses.append("guild_id = ?")
+        params.append(guild_id)
+
+    if status is not None:
+        if status not in ("open", "closed"):
+            raise ValueError(f"invalid ticket status: {status}")
+
+        clauses.append("status = ?")
+        params.append(status)
+
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+
+    query += " ORDER BY ticket_id ASC"
+    conn = db_connect()
+    rows = conn.execute(query, tuple(params)).fetchall()
+    conn.close()
+    return [_ticket_from_row(row) for row in rows]
+
+
+def close_ticket(ticket_id, closed_by=None):
+    """Mark an open ticket closed once; return False if missing/already closed."""
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT status FROM tickets WHERE ticket_id = ?", (ticket_id,)
+        ).fetchone()
+
+        if row is None or row[0] == "closed":
+            conn.rollback()
+            return False
+
+        cursor = conn.execute(
+            "UPDATE tickets SET status = 'closed', closed_at = ?, "
+            "closed_by = ? WHERE ticket_id = ? AND status = 'open'",
+            (_ticket_now(), closed_by, ticket_id),
+        )
+        conn.commit()
+        closed = cursor.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return closed
+
+
+def mark_ticket_closed(ticket_id, closed_by=None):
+    return close_ticket(ticket_id, closed_by)

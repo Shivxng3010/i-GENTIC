@@ -248,6 +248,7 @@ if not bot.extensions:
         "cogs.study",
         "cogs.levels",
         "cogs.moderation",
+        "cogs.tickets",
         "cogs.setup",
         "cogs.knowledge",
         "cogs.onboarding",
@@ -267,6 +268,7 @@ ai_chat = sys.modules["cogs.ai_chat"]
 study = sys.modules["cogs.study"]
 levels = sys.modules["cogs.levels"]
 moderation = sys.modules["cogs.moderation"]
+tickets = sys.modules["cogs.tickets"]
 setup = sys.modules["cogs.setup"]
 knowledge = sys.modules["cogs.knowledge"]
 onboarding = sys.modules["cogs.onboarding"]

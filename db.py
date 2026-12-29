@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import json
+import re
 import sqlite3
 from dataclasses import dataclass, field
 
@@ -1309,12 +1310,45 @@ def _init_db_sync():
             description TEXT NOT NULL,
             button_label TEXT NOT NULL,
             created_by INTEGER,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            panel_style TEXT DEFAULT 'button'
         )
     """)
+    cursor.execute("PRAGMA table_info(ticket_panels)")
+    ticket_panel_columns = {row[1] for row in cursor.fetchall()}
+
+    if "panel_style" not in ticket_panel_columns:
+        cursor.execute(
+            "ALTER TABLE ticket_panels ADD COLUMN "
+            "panel_style TEXT DEFAULT 'button'"
+        )
+
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_ticket_panels_guild "
         "ON ticket_panels(guild_id)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS ticket_panel_categories (
+            category_entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            panel_id INTEGER NOT NULL,
+            guild_id INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            description TEXT,
+            emoji TEXT,
+            target_category_id INTEGER,
+            support_role_id INTEGER,
+            channel_prefix TEXT DEFAULT 'ticket',
+            enable_modal INTEGER DEFAULT 1,
+            subject_label TEXT DEFAULT 'Subject',
+            details_label TEXT DEFAULT 'Details',
+            sort_order INTEGER DEFAULT 0,
+            created_at TEXT
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ticket_panel_categories_panel "
+        "ON ticket_panel_categories(panel_id, sort_order, category_entry_id)"
     )
 
     cursor.execute("""
@@ -1331,7 +1365,11 @@ def _init_db_sync():
             closed_at TEXT,
             closed_by INTEGER,
             claimed_by INTEGER,
-            claimed_at TEXT
+            claimed_at TEXT,
+            category_label TEXT,
+            subject TEXT,
+            details TEXT,
+            support_role_id INTEGER
         )
     """)
 
@@ -1346,6 +1384,26 @@ def _init_db_sync():
     if "claimed_at" not in ticket_columns:
         cursor.execute(
             "ALTER TABLE tickets ADD COLUMN claimed_at TEXT"
+        )
+
+    if "category_label" not in ticket_columns:
+        cursor.execute(
+            "ALTER TABLE tickets ADD COLUMN category_label TEXT"
+        )
+
+    if "subject" not in ticket_columns:
+        cursor.execute(
+            "ALTER TABLE tickets ADD COLUMN subject TEXT"
+        )
+
+    if "details" not in ticket_columns:
+        cursor.execute(
+            "ALTER TABLE tickets ADD COLUMN details TEXT"
+        )
+
+    if "support_role_id" not in ticket_columns:
+        cursor.execute(
+            "ALTER TABLE tickets ADD COLUMN support_role_id INTEGER"
         )
 
     cursor.execute(
@@ -3127,6 +3185,25 @@ class TicketPanel:
     button_label: str
     created_by: int = None
     created_at: str = None
+    panel_style: str = "button"
+
+
+@dataclass(frozen=True)
+class TicketPanelCategory:
+    category_entry_id: int
+    panel_id: int
+    guild_id: int
+    label: str
+    description: str = None
+    emoji: str = None
+    target_category_id: int = None
+    support_role_id: int = None
+    channel_prefix: str = "ticket"
+    enable_modal: bool = True
+    subject_label: str = "Subject"
+    details_label: str = "Details"
+    sort_order: int = 0
+    created_at: str = None
 
 
 @dataclass(frozen=True)
@@ -3143,6 +3220,10 @@ class Ticket:
     closed_by: int = None
     claimed_by: int = None
     claimed_at: str = None
+    category_label: str = None
+    subject: str = None
+    details: str = None
+    support_role_id: int = None
 
 
 @dataclass(frozen=True)
@@ -3253,13 +3334,17 @@ def create_ticket_panel(
     description,
     button_label,
     created_by=None,
+    panel_style="button",
 ):
+    if panel_style not in ("button", "dropdown"):
+        raise ValueError(f"invalid panel style: {panel_style}")
+
     conn = db_connect()
     cursor = conn.execute(
         "INSERT INTO ticket_panels "
         "(guild_id, channel_id, message_id, title, description, "
-        "button_label, created_by, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "button_label, created_by, created_at, panel_style) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             guild_id,
             channel_id,
@@ -3269,6 +3354,7 @@ def create_ticket_panel(
             button_label,
             created_by,
             _ticket_now(),
+            panel_style,
         ),
     )
     panel_id = cursor.lastrowid
@@ -3289,7 +3375,15 @@ def set_ticket_panel_message(panel_id, message_id):
     return updated
 
 
+_TICKET_PANEL_SELECT = (
+    "SELECT panel_id, guild_id, channel_id, message_id, title, "
+    "description, button_label, created_by, created_at, panel_style "
+    "FROM ticket_panels"
+)
+
+
 def _ticket_panel_from_row(row):
+    style = row[9] if len(row) > 9 and row[9] else "button"
     return TicketPanel(
         panel_id=int(row[0]),
         guild_id=row[1],
@@ -3300,16 +3394,14 @@ def _ticket_panel_from_row(row):
         button_label=row[6],
         created_by=row[7],
         created_at=row[8],
+        panel_style=style if style in ("button", "dropdown") else "button",
     )
 
 
 def get_ticket_panel(panel_id):
     conn = db_connect()
     row = conn.execute(
-        "SELECT panel_id, guild_id, channel_id, message_id, title, "
-        "description, button_label, created_by, created_at "
-        "FROM ticket_panels WHERE panel_id = ?",
-        (panel_id,),
+        f"{_TICKET_PANEL_SELECT} WHERE panel_id = ?", (panel_id,)
     ).fetchone()
     conn.close()
     return _ticket_panel_from_row(row) if row is not None else None
@@ -3320,15 +3412,11 @@ def list_ticket_panels(guild_id=None):
 
     if guild_id is None:
         rows = conn.execute(
-            "SELECT panel_id, guild_id, channel_id, message_id, title, "
-            "description, button_label, created_by, created_at "
-            "FROM ticket_panels ORDER BY panel_id ASC"
+            f"{_TICKET_PANEL_SELECT} ORDER BY panel_id ASC"
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT panel_id, guild_id, channel_id, message_id, title, "
-            "description, button_label, created_by, created_at "
-            "FROM ticket_panels WHERE guild_id = ? ORDER BY panel_id ASC",
+            f"{_TICKET_PANEL_SELECT} WHERE guild_id = ? ORDER BY panel_id ASC",
             (guild_id,),
         ).fetchall()
 
@@ -3336,10 +3424,180 @@ def list_ticket_panels(guild_id=None):
     return [_ticket_panel_from_row(row) for row in rows]
 
 
-def delete_ticket_panel(panel_id):
+def update_ticket_panel_style(panel_id, panel_style):
+    if panel_style not in ("button", "dropdown"):
+        raise ValueError(f"invalid panel style: {panel_style}")
+
     conn = db_connect()
     cursor = conn.execute(
-        "DELETE FROM ticket_panels WHERE panel_id = ?", (panel_id,)
+        "UPDATE ticket_panels SET panel_style = ? WHERE panel_id = ?",
+        (panel_style, panel_id),
+    )
+    conn.commit()
+    updated = cursor.rowcount == 1
+    conn.close()
+    return updated
+
+
+def delete_ticket_panel(panel_id):
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "DELETE FROM ticket_panel_categories WHERE panel_id = ?",
+            (panel_id,),
+        )
+        cursor = conn.execute(
+            "DELETE FROM ticket_panels WHERE panel_id = ?", (panel_id,)
+        )
+        conn.commit()
+        deleted = cursor.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return deleted
+
+
+def _ticket_prefix_slug(value):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+    return slug[:100].strip("-") or "ticket"
+
+
+def create_ticket_panel_category(
+    panel_id,
+    guild_id,
+    label,
+    *,
+    description=None,
+    emoji=None,
+    target_category_id=None,
+    support_role_id=None,
+    channel_prefix="ticket",
+    enable_modal=True,
+    subject_label="Subject",
+    details_label="Details",
+    sort_order=None,
+):
+    label = str(label or "").strip()
+
+    if not label:
+        raise ValueError("category label is required")
+
+    if len(label) > 80:
+        raise ValueError("category label must be 80 characters or fewer")
+
+    description = str(description).strip() if description is not None else None
+    description = description or None
+
+    if description is not None and len(description) > 100:
+        raise ValueError("category description must be 100 characters or fewer")
+
+    emoji = str(emoji).strip() if emoji is not None else None
+    emoji = emoji or None
+    prefix = _ticket_prefix_slug(channel_prefix)
+    subject_label = str(subject_label or "").strip() or "Subject"
+    details_label = str(details_label or "").strip() or "Details"
+    conn = db_connect()
+
+    try:
+        if sort_order is None:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 "
+                "FROM ticket_panel_categories WHERE panel_id = ?",
+                (panel_id,),
+            ).fetchone()
+            sort_order = int(row[0] or 0) if row is not None else 0
+
+        cursor = conn.execute(
+            "INSERT INTO ticket_panel_categories "
+            "(panel_id, guild_id, label, description, emoji, "
+            "target_category_id, support_role_id, channel_prefix, "
+            "enable_modal, subject_label, details_label, sort_order, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                panel_id,
+                guild_id,
+                label,
+                description,
+                emoji,
+                target_category_id,
+                support_role_id,
+                prefix,
+                1 if enable_modal else 0,
+                subject_label,
+                details_label,
+                int(sort_order or 0),
+                _ticket_now(),
+            ),
+        )
+        entry_id = cursor.lastrowid
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return int(entry_id)
+
+
+def _ticket_panel_category_from_row(row):
+    return TicketPanelCategory(
+        category_entry_id=int(row[0]),
+        panel_id=row[1],
+        guild_id=row[2],
+        label=row[3],
+        description=row[4],
+        emoji=row[5],
+        target_category_id=row[6],
+        support_role_id=row[7],
+        channel_prefix=row[8] or "ticket",
+        enable_modal=bool(row[9]) if row[9] is not None else True,
+        subject_label=row[10] or "Subject",
+        details_label=row[11] or "Details",
+        sort_order=int(row[12] or 0),
+        created_at=row[13],
+    )
+
+
+_TICKET_PANEL_CATEGORY_SELECT = (
+    "SELECT category_entry_id, panel_id, guild_id, label, description, "
+    "emoji, target_category_id, support_role_id, channel_prefix, "
+    "enable_modal, subject_label, details_label, sort_order, created_at "
+    "FROM ticket_panel_categories"
+)
+
+
+def get_ticket_panel_category(category_entry_id):
+    conn = db_connect()
+    row = conn.execute(
+        f"{_TICKET_PANEL_CATEGORY_SELECT} WHERE category_entry_id = ?",
+        (category_entry_id,),
+    ).fetchone()
+    conn.close()
+    return _ticket_panel_category_from_row(row) if row is not None else None
+
+
+def list_ticket_panel_categories(panel_id):
+    conn = db_connect()
+    rows = conn.execute(
+        f"{_TICKET_PANEL_CATEGORY_SELECT} WHERE panel_id = ? "
+        "ORDER BY sort_order ASC, category_entry_id ASC",
+        (panel_id,),
+    ).fetchall()
+    conn.close()
+    return [_ticket_panel_category_from_row(row) for row in rows]
+
+
+def delete_ticket_panel_category(category_entry_id):
+    conn = db_connect()
+    cursor = conn.execute(
+        "DELETE FROM ticket_panel_categories WHERE category_entry_id = ?",
+        (category_entry_id,),
     )
     conn.commit()
     deleted = cursor.rowcount == 1
@@ -3354,6 +3612,10 @@ def create_ticket(
     panel_id,
     opener_id,
     status="open",
+    category_label=None,
+    subject=None,
+    details=None,
+    support_role_id=None,
 ):
     if status not in ("open", "closed"):
         raise ValueError(f"invalid ticket status: {status}")
@@ -3362,7 +3624,8 @@ def create_ticket(
     cursor = conn.execute(
         "INSERT INTO tickets "
         "(guild_id, ticket_number, channel_id, panel_id, opener_id, "
-        "status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "status, created_at, category_label, subject, details, "
+        "support_role_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             guild_id,
             int(ticket_number),
@@ -3371,6 +3634,10 @@ def create_ticket(
             opener_id,
             status,
             _ticket_now(),
+            category_label,
+            subject,
+            details,
+            support_role_id,
         ),
     )
     ticket_id = cursor.lastrowid
@@ -3393,13 +3660,18 @@ def _ticket_from_row(row):
         closed_by=row[9],
         claimed_by=row[10],
         claimed_at=row[11],
+        category_label=row[12] if len(row) > 12 else None,
+        subject=row[13] if len(row) > 13 else None,
+        details=row[14] if len(row) > 14 else None,
+        support_role_id=row[15] if len(row) > 15 else None,
     )
 
 
 _TICKET_SELECT = (
     "SELECT ticket_id, guild_id, ticket_number, channel_id, panel_id, "
     "opener_id, status, created_at, closed_at, closed_by, claimed_by, "
-    "claimed_at FROM tickets"
+    "claimed_at, category_label, subject, details, support_role_id "
+    "FROM tickets"
 )
 
 

@@ -30,7 +30,10 @@ GUILD_B = 180000000000000002
 CATEGORY_ID = 180000000000005001
 PANEL_CHANNEL_ID = 180000000000005002
 LOG_CHANNEL_ID = 180000000000005003
+CUSTOM_CATEGORY_ID = 180000000000005004
 SUPPORT_ROLE_ID = 18101
+CUSTOM_SUPPORT_ROLE_ID = 18102
+CUSTOM_SUPPORT_ID = 18206
 ACTOR_ID = 18201
 OPENER_ID = 18202
 SUPPORT_ID = 18203
@@ -98,6 +101,7 @@ class FakeMessage:
         self.embeds = [embed] if embed is not None else []
         self.edits = []
         self.edit_error = None
+        self.view = None
 
     async def edit(self, **kwargs):
         if self.edit_error is not None:
@@ -108,6 +112,9 @@ class FakeMessage:
         if "embed" in kwargs:
             embed = kwargs["embed"]
             self.embeds = [embed] if embed is not None else []
+
+        if "view" in kwargs:
+            self.view = kwargs.get("view")
 
         return self
 
@@ -138,6 +145,8 @@ class FakeChannel:
             attach_files=True,
         )
         self.sent = []
+        self.messages = {}
+        self.fetch_error = None
         self.send_error = None
         self.set_permissions_calls = []
         self.set_permissions_error = None
@@ -160,9 +169,25 @@ class FakeChannel:
             f"https://discord.com/channels/{self.guild.id}/{self.id}/{message_id}",
             embed=kwargs.get("embed"),
         )
+        message.view = kwargs.get("view")
+        self.messages[message_id] = message
         self.sent.append(
             {"content": content, "kwargs": kwargs, "message": message}
         )
+        return message
+
+    async def fetch_message(self, message_id):
+        if self.fetch_error is not None:
+            raise self.fetch_error
+
+        message = self.messages.get(message_id)
+
+        if message is None:
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"),
+                "Unknown Message",
+            )
+
         return message
 
     async def edit(self, *, name=None, reason=None, **kwargs):
@@ -296,12 +321,17 @@ class FakeResponse:
         self.done = False
         self.messages = []
         self.edits = []
+        self.modals = []
+        self.deferred = False
         self.events = events if events is not None else []
 
     def is_done(self):
         return self.done
 
     async def send_message(self, content=None, **kwargs):
+        if self.done:
+            raise AssertionError("response already done")
+
         self.done = True
         self.messages.append((content, kwargs))
         self.events.append(("response.send_message", content))
@@ -310,6 +340,22 @@ class FakeResponse:
         self.done = True
         self.edits.append((content, kwargs))
         self.events.append(("response.edit_message", content))
+
+    async def send_modal(self, modal):
+        if self.done:
+            raise AssertionError("response already done")
+
+        self.done = True
+        self.modals.append(modal)
+        self.events.append(("response.send_modal", getattr(modal, "title", None)))
+
+    async def defer(self, *, ephemeral=False, thinking=False):
+        if self.done:
+            raise AssertionError("response already done")
+
+        self.done = True
+        self.deferred = bool(ephemeral)
+        self.events.append(("response.defer", bool(ephemeral)))
 
 
 class FakeFollowup:
@@ -321,12 +367,15 @@ class FakeFollowup:
 
 
 class FakeInteraction:
-    def __init__(self, guild, user, channel, client=None, message=None):
+    def __init__(
+        self, guild, user, channel, client=None, message=None, data=None
+    ):
         self.guild = guild
         self.user = user
         self.channel = channel
         self.client = client
         self.message = message
+        self.data = data
         self.response = FakeResponse(guild.events)
         self.followup = FakeFollowup()
 
@@ -350,6 +399,7 @@ def reset_all():
     for table in (
         "ticket_blacklist",
         "tickets",
+        "ticket_panel_categories",
         "ticket_panels",
         "ticket_settings",
         "guild_module_state",
@@ -451,13 +501,14 @@ class TicketsTestCase(unittest.TestCase):
     def tearDown(self):
         reset_all()
 
-    def interaction(self, user=None, channel=None, message=None):
+    def interaction(self, user=None, channel=None, message=None, data=None):
         return FakeInteraction(
             self.guild,
             user or self.actor,
             channel or self.panel_channel,
             client=self.bot,
             message=message,
+            data=data,
         )
 
     def invoke(self, name, interaction, *args):
@@ -472,6 +523,16 @@ class TicketsTestCase(unittest.TestCase):
         command = subgroup.get_command(name)
         self.assertIsNotNone(command, name)
         asyncio.run(command.callback(self.cog, interaction, *args))
+        return interaction
+
+    def invoke_category(self, name, interaction, *args, **kwargs):
+        subgroup = self.group.get_command("category")
+        self.assertIsNotNone(subgroup, "category")
+        command = subgroup.get_command(name)
+        self.assertIsNotNone(command, name)
+        asyncio.run(
+            command.callback(self.cog, interaction, *args, **kwargs)
+        )
         return interaction
 
     def configure(self, *, log_channel=True, max_open_per_user=None):
@@ -489,21 +550,92 @@ class TicketsTestCase(unittest.TestCase):
         return interaction
 
     def post_panel(
-        self, *, button_label="Open Ticket", max_open_per_user=None
+        self,
+        *,
+        button_label="Open Ticket",
+        max_open_per_user=None,
+        style=None,
     ):
         self.configure(max_open_per_user=max_open_per_user)
         interaction = self.interaction(self.actor, self.panel_channel)
-        self.invoke(
-            "panel",
-            interaction,
+        args = [
             self.panel_channel,
             "Support Tickets",
             "Click below and our team will help you.",
             button_label,
-        )
+        ]
+
+        if style is not None:
+            args.append(style)
+
+        self.invoke("panel", interaction, *args)
         panel = app.db.list_ticket_panels(GUILD_A)[-1]
         view = self.panel_channel.sent[-1]["kwargs"]["view"]
         return panel, view, interaction
+
+    def add_category(self, panel_id, label, **overrides):
+        params = {
+            "description": None,
+            "emoji": None,
+            "discord_category": None,
+            "support_role": None,
+            "prefix": None,
+            "ask_form": True,
+            "subject_label": None,
+            "details_label": None,
+        }
+        params.update(overrides)
+        before = len(app.db.list_ticket_panel_categories(panel_id))
+        interaction = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category(
+            "add", interaction, panel_id, label, **params
+        )
+        entries = app.db.list_ticket_panel_categories(panel_id)
+        added = entries[-1] if len(entries) > before else None
+        return added, interaction
+
+    def live_panel_view(self, panel):
+        message = self.panel_channel.messages[panel.message_id]
+        return message.view, message
+
+    def open_from_category(self, panel, entry, user=None):
+        view, _ = self.live_panel_view(panel)
+        interaction = self.interaction(user or self.opener, self.panel_channel)
+
+        if view.category_select is not None:
+            interaction.data = {"values": [str(entry.category_entry_id)]}
+            asyncio.run(view.category_select.callback(interaction))
+        else:
+            button = button_for(
+                view, f"ticket_cat_btn:{entry.category_entry_id}"
+            )
+            asyncio.run(button.callback(interaction))
+
+        return interaction
+
+    def open_modal(self, panel, entry, user=None):
+        interaction = self.open_from_category(panel, entry, user=user)
+
+        if not interaction.response.modals:
+            raise AssertionError(
+                "modal was not opened: " + self.texts(interaction)
+            )
+
+        return interaction.response.modals[0]
+
+    def submit_modal(self, modal, user=None, values=None):
+        interaction = self.interaction(user or self.opener, self.panel_channel)
+        subject, details = values or ("Test subject", "Test details")
+
+        if subject is not None:
+            modal.subject._value = subject
+
+        if details is not None:
+            modal.details._value = details
+
+        start = len(self.guild.events)
+        asyncio.run(modal.on_submit(interaction))
+        return interaction, self.guild.events[start:]
 
     def request_close(self, control_view, user, channel):
         message = channel.sent[0]["message"]
@@ -549,6 +681,10 @@ class TestRegistryAndBindings(TicketsTestCase):
             "/ticket add",
             "/ticket remove",
             "/ticket rename",
+            "/ticket category add",
+            "/ticket category list",
+            "/ticket category remove",
+            "/ticket category style",
             "/ticket blacklist add",
             "/ticket blacklist remove",
             "/ticket blacklist list",
@@ -599,13 +735,27 @@ class TestRegistryAndBindings(TicketsTestCase):
         self.assertIsNone(self.group.default_permissions)
         self.assertEqual(
             {command.name for command in self.group.commands},
-            {"setup", "panel", "add", "remove", "rename", "blacklist"},
+            {
+                "setup",
+                "panel",
+                "add",
+                "remove",
+                "rename",
+                "category",
+                "blacklist",
+            },
         )
         blacklist = self.group.get_command("blacklist")
         self.assertIsNotNone(blacklist)
         self.assertEqual(
             {command.name for command in blacklist.commands},
             {"add", "remove", "list"},
+        )
+        category = self.group.get_command("category")
+        self.assertIsNotNone(category)
+        self.assertEqual(
+            {command.name for command in category.commands},
+            {"add", "list", "remove", "style"},
         )
 
         expected = {
@@ -614,6 +764,10 @@ class TestRegistryAndBindings(TicketsTestCase):
             "ticket add",
             "ticket remove",
             "ticket rename",
+            "ticket category add",
+            "ticket category list",
+            "ticket category remove",
+            "ticket category style",
             "ticket blacklist add",
             "ticket blacklist remove",
             "ticket blacklist list",
@@ -651,6 +805,10 @@ class TestRegistryAndBindings(TicketsTestCase):
             "/ticket add",
             "/ticket remove",
             "/ticket rename",
+            "/ticket category add",
+            "/ticket category list",
+            "/ticket category remove",
+            "/ticket category style",
             "/ticket blacklist add",
             "/ticket blacklist remove",
             "/ticket blacklist list",
@@ -680,6 +838,23 @@ class TestTicketDatabase(TicketsTestCase):
                 "button_label",
                 "created_by",
                 "created_at",
+                "panel_style",
+            },
+            "ticket_panel_categories": {
+                "category_entry_id",
+                "panel_id",
+                "guild_id",
+                "label",
+                "description",
+                "emoji",
+                "target_category_id",
+                "support_role_id",
+                "channel_prefix",
+                "enable_modal",
+                "subject_label",
+                "details_label",
+                "sort_order",
+                "created_at",
             },
             "tickets": {
                 "ticket_id",
@@ -694,6 +869,10 @@ class TestTicketDatabase(TicketsTestCase):
                 "closed_by",
                 "claimed_by",
                 "claimed_at",
+                "category_label",
+                "subject",
+                "details",
+                "support_role_id",
             },
             "ticket_blacklist": {
                 "guild_id",
@@ -831,6 +1010,241 @@ class TestTicketDatabase(TicketsTestCase):
         self.assertEqual(settings_row, (7, 1))
         self.assertEqual(ticket_row, (7, None, None))
         self.assertEqual(panel_row, ("Open",))
+
+    def test_step2_to_step3_migration_is_idempotent(self):
+        legacy_path = os.path.join(TMP_DIR, "legacy_step2.db")
+
+        if os.path.exists(legacy_path):
+            os.remove(legacy_path)
+
+        conn = sqlite3.connect(legacy_path)
+
+        try:
+            conn.execute(
+                "CREATE TABLE ticket_settings ("
+                "guild_id INTEGER PRIMARY KEY, category_id INTEGER, "
+                "support_role_id INTEGER, log_channel_id INTEGER, "
+                "ticket_counter INTEGER NOT NULL DEFAULT 0, "
+                "max_open_per_user INTEGER DEFAULT 1, "
+                "updated_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE ticket_panels ("
+                "panel_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, "
+                "message_id INTEGER, title TEXT NOT NULL, "
+                "description TEXT NOT NULL, button_label TEXT NOT NULL, "
+                "created_by INTEGER, created_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE tickets ("
+                "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "guild_id INTEGER NOT NULL, ticket_number INTEGER NOT NULL, "
+                "channel_id INTEGER NOT NULL UNIQUE, panel_id INTEGER, "
+                "opener_id INTEGER NOT NULL, "
+                "status TEXT NOT NULL DEFAULT 'open' "
+                "CHECK (status IN ('open', 'closed')), "
+                "created_at TEXT NOT NULL, closed_at TEXT, closed_by INTEGER, "
+                "claimed_by INTEGER, claimed_at TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE ticket_blacklist ("
+                "guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, "
+                "reason TEXT, added_by INTEGER, added_at TEXT NOT NULL, "
+                "PRIMARY KEY (guild_id, user_id))"
+            )
+            conn.execute(
+                "INSERT INTO ticket_settings VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    GUILD_A,
+                    CATEGORY_ID,
+                    SUPPORT_ROLE_ID,
+                    LOG_CHANNEL_ID,
+                    4,
+                    3,
+                    "old",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO ticket_panels (guild_id, channel_id, message_id, "
+                "title, description, button_label, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (GUILD_A, PANEL_CHANNEL_ID, 11, "Old", "Old panel", "Open", 1, "old"),
+            )
+            conn.execute(
+                "INSERT INTO tickets (guild_id, ticket_number, channel_id, "
+                "panel_id, opener_id, status, created_at, claimed_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (GUILD_A, 4, 50004, 1, OPENER_ID, "open", "old", SUPPORT_ID),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        old_path = app.db._config.DB_PATH
+        app.db._config.DB_PATH = legacy_path
+
+        try:
+            app.db._init_db_sync()
+            app.db._init_db_sync()
+            conn = sqlite3.connect(legacy_path)
+
+            try:
+                panel_columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(ticket_panels)"
+                    ).fetchall()
+                }
+                ticket_columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(tickets)"
+                    ).fetchall()
+                }
+                category_columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(ticket_panel_categories)"
+                    ).fetchall()
+                }
+                panel_row = conn.execute(
+                    "SELECT button_label, panel_style "
+                    "FROM ticket_panels WHERE panel_id = 1"
+                ).fetchone()
+                ticket_row = conn.execute(
+                    "SELECT ticket_number, claimed_by, category_label, "
+                    "subject, details, support_role_id "
+                    "FROM tickets WHERE ticket_number = 4"
+                ).fetchone()
+                category_count = conn.execute(
+                    "SELECT COUNT(*) FROM ticket_panel_categories"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+
+            panel = app.db.get_ticket_panel(1)
+            ticket = app.db.get_ticket_by_channel(50004)
+        finally:
+            app.db._config.DB_PATH = old_path
+
+        self.assertIn("panel_style", panel_columns)
+        self.assertTrue(
+            {
+                "category_label",
+                "subject",
+                "details",
+                "support_role_id",
+            }.issubset(ticket_columns)
+        )
+        self.assertEqual(
+            category_columns,
+            {
+                "category_entry_id",
+                "panel_id",
+                "guild_id",
+                "label",
+                "description",
+                "emoji",
+                "target_category_id",
+                "support_role_id",
+                "channel_prefix",
+                "enable_modal",
+                "subject_label",
+                "details_label",
+                "sort_order",
+                "created_at",
+            },
+        )
+        self.assertEqual(panel_row, ("Open", "button"))
+        self.assertEqual(ticket_row, (4, SUPPORT_ID, None, None, None, None))
+        self.assertEqual(category_count, 0)
+        self.assertEqual(panel.panel_style, "button")
+        self.assertEqual(ticket.claimed_by, SUPPORT_ID)
+        self.assertIsNone(ticket.category_label)
+        self.assertIsNone(ticket.support_role_id)
+
+    def test_panel_category_crud_ordering_and_cleanup(self):
+        panel_id = app.db.create_ticket_panel(
+            GUILD_A,
+            PANEL_CHANNEL_ID,
+            9001,
+            "Support",
+            "Need help?",
+            "Open Ticket",
+            ACTOR_ID,
+            "dropdown",
+        )
+        panel = app.db.get_ticket_panel(panel_id)
+        self.assertEqual(panel.panel_style, "dropdown")
+
+        first_id = app.db.create_ticket_panel_category(
+            panel_id,
+            GUILD_A,
+            "General",
+            description="General help",
+            emoji="🎫",
+            target_category_id=CATEGORY_ID,
+            support_role_id=SUPPORT_ROLE_ID,
+            channel_prefix="General Help!!",
+            enable_modal=False,
+            subject_label="Topic",
+            details_label="Explain",
+        )
+        second_id = app.db.create_ticket_panel_category(
+            panel_id,
+            GUILD_A,
+            "Billing",
+        )
+        entries = app.db.list_ticket_panel_categories(panel_id)
+
+        self.assertEqual(
+            [entry.category_entry_id for entry in entries],
+            [first_id, second_id],
+        )
+        first = app.db.get_ticket_panel_category(first_id)
+        self.assertEqual(first.label, "General")
+        self.assertEqual(first.description, "General help")
+        self.assertEqual(first.emoji, "🎫")
+        self.assertEqual(first.target_category_id, CATEGORY_ID)
+        self.assertEqual(first.support_role_id, SUPPORT_ROLE_ID)
+        self.assertEqual(first.channel_prefix, "general-help")
+        self.assertFalse(first.enable_modal)
+        self.assertEqual(first.subject_label, "Topic")
+        self.assertEqual(first.details_label, "Explain")
+        self.assertEqual(first.sort_order, 0)
+        self.assertEqual(
+            app.db.get_ticket_panel_category(second_id).sort_order, 1
+        )
+        self.assertTrue(app.db.update_ticket_panel_style(panel_id, "button"))
+        self.assertEqual(app.db.get_ticket_panel(panel_id).panel_style, "button")
+        self.assertFalse(app.db.update_ticket_panel_style(9999, "button"))
+
+        with self.assertRaises(ValueError):
+            app.db.update_ticket_panel_style(panel_id, "invalid")
+
+        with self.assertRaises(ValueError):
+            app.db.create_ticket_panel_category(panel_id, GUILD_A, "")
+        with self.assertRaises(ValueError):
+            app.db.create_ticket_panel_category(
+                panel_id, GUILD_A, "x" * 81
+            )
+        with self.assertRaises(ValueError):
+            app.db.create_ticket_panel_category(
+                panel_id, GUILD_A, "Too long", description="d" * 101
+            )
+
+        self.assertTrue(app.db.delete_ticket_panel_category(first_id))
+        self.assertFalse(app.db.delete_ticket_panel_category(first_id))
+        self.assertEqual(
+            [
+                entry.category_entry_id
+                for entry in app.db.list_ticket_panel_categories(panel_id)
+            ],
+            [second_id],
+        )
+        self.assertTrue(app.db.delete_ticket_panel(panel_id))
+        self.assertEqual(app.db.list_ticket_panel_categories(panel_id), [])
 
     def test_settings_round_trip_and_atomic_counter_increment(self):
         self.assertIsNone(app.db.get_ticket_settings(GUILD_A))
@@ -2090,6 +2504,1044 @@ class TestTicketStartupPersistence(TicketsTestCase):
         )
         self.assertEqual(registered_again, 4)
         self.assertEqual(len(bot.added_views), added_before)
+
+
+class TestTicketCategoryAdminCommands(TicketsTestCase):
+    def test_category_commands_are_admin_only_and_ephemeral(self):
+        panel, _, _ = self.post_panel()
+        add = self.interaction(self.support, self.panel_channel)
+        self.invoke_category("add", add, panel.panel_id, "General")
+        self.assertIn("Manage Server", self.texts(add))
+        self.assertEqual(app.db.list_ticket_panel_categories(panel.panel_id), [])
+        self.assertTrue(add.response.messages[0][1]["ephemeral"])
+
+        for name, args in (
+            ("list", ()),
+            ("remove", (123,)),
+            ("style", (panel.panel_id, "dropdown")),
+        ):
+            blocked = self.interaction(self.support, self.panel_channel)
+            self.invoke_category(name, blocked, *args)
+            self.assertIn("Manage Server", self.texts(blocked))
+            self.assertTrue(blocked.response.messages[0][1]["ephemeral"])
+
+        self.assertEqual(
+            app.db.get_ticket_panel(panel.panel_id).panel_style, "button"
+        )
+
+    def test_add_validates_inputs_and_sanitizes_prefix(self):
+        panel, _, _ = self.post_panel(style="button")
+
+        for bad_emoji in ("not-an-emoji", "<:bad:123>", "abc"):
+            entry, interaction = self.add_category(
+                panel.panel_id, "Bad", emoji=bad_emoji
+            )
+            self.assertIsNone(entry)
+            self.assertIn("emoji", self.texts(interaction).lower())
+            self.assertTrue(
+                interaction.response.messages[0][1]["ephemeral"]
+            )
+
+        too_long_label, interaction = self.add_category(
+            panel.panel_id, "x" * 81
+        )
+        self.assertIsNone(too_long_label)
+        self.assertIn("80", self.texts(interaction))
+
+        too_long_description, interaction = self.add_category(
+            panel.panel_id, "Long desc", description="d" * 101
+        )
+        self.assertIsNone(too_long_description)
+        self.assertIn("100", self.texts(interaction))
+
+        missing_panel, interaction = self.add_category(999999, "Ghost")
+        self.assertIsNone(missing_panel)
+        self.assertIn("not found", self.texts(interaction).lower())
+
+        other_guild_category = FakeCategory(
+            FakeGuild(GUILD_B), CUSTOM_CATEGORY_ID
+        )
+        cross_guild, interaction = self.add_category(
+            panel.panel_id,
+            "Cross",
+            discord_category=other_guild_category,
+        )
+        self.assertIsNone(cross_guild)
+        self.assertIn("another server", self.texts(interaction))
+
+        entry, interaction = self.add_category(
+            panel.panel_id,
+            "  Billing  ",
+            description="  Pay bills  ",
+            emoji="💳",
+            prefix="  Billing Team!!  ",
+        )
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry.label, "Billing")
+        self.assertEqual(entry.description, "Pay bills")
+        self.assertEqual(entry.emoji, "💳")
+        self.assertEqual(entry.channel_prefix, "billing-team")
+        self.assertTrue(entry.enable_modal)
+        self.assertIsNone(entry.target_category_id)
+        self.assertIsNone(entry.support_role_id)
+        self.assertEqual(entry.subject_label, "Subject")
+        self.assertEqual(entry.details_label, "Details")
+        self.assertTrue(interaction.response.messages[0][1]["ephemeral"])
+        self.assertIn(f"`{entry.category_entry_id}`", self.texts(interaction))
+
+        fallback_prefix, _ = self.add_category(
+            panel.panel_id, "Fallback", prefix="!!!"
+        )
+        self.assertEqual(fallback_prefix.channel_prefix, "ticket")
+
+    def test_limits_and_style_switch_refresh_live_panel(self):
+        panel, _, _ = self.post_panel(style="button")
+
+        for index in range(5):
+            entry, interaction = self.add_category(
+                panel.panel_id, f"Cat {index}"
+            )
+            self.assertIsNotNone(entry)
+            self.assertTrue(
+                interaction.response.messages[0][1]["ephemeral"]
+            )
+            view, _ = self.live_panel_view(panel)
+            self.assertEqual(len(view.category_buttons), index + 1)
+
+        blocked, interaction = self.add_category(panel.panel_id, "Cat 5")
+        self.assertIsNone(blocked)
+        self.assertIn("at most 5", self.texts(interaction))
+        self.assertIn("dropdown", self.texts(interaction).lower())
+        self.assertEqual(
+            len(app.db.list_ticket_panel_categories(panel.panel_id)), 5
+        )
+
+        switch = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category("style", switch, panel.panel_id, "dropdown")
+        self.assertIn("dropdown", self.texts(switch))
+        self.assertEqual(
+            app.db.get_ticket_panel(panel.panel_id).panel_style, "dropdown"
+        )
+        view, message = self.live_panel_view(panel)
+        self.assertIsNotNone(view.category_select)
+        self.assertEqual(
+            view.category_select.custom_id,
+            f"ticket_cat_select:{panel.panel_id}",
+        )
+        self.assertEqual(len(view.category_select.options), 5)
+        self.assertGreaterEqual(len(message.edits), 6)
+
+        added, interaction = self.add_category(panel.panel_id, "Cat 5")
+        self.assertIsNotNone(added)
+
+        for index in range(6, 25):
+            app.db.create_ticket_panel_category(
+                panel.panel_id, GUILD_A, f"Cat {index}"
+            )
+
+        refreshed = app.tickets._build_ticket_panel_view(
+            app.db.get_ticket_panel(panel.panel_id)
+        )
+        self.assertEqual(len(refreshed.category_select.options), 25)
+
+        overflow, interaction = self.add_category(
+            panel.panel_id, "Cat 25"
+        )
+        self.assertIsNone(overflow)
+        self.assertIn("at most 25", self.texts(interaction))
+        self.assertEqual(
+            len(app.db.list_ticket_panel_categories(panel.panel_id)), 25
+        )
+
+        reject_button = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category(
+            "style", reject_button, panel.panel_id, "button"
+        )
+        self.assertIn("at most 5", self.texts(reject_button))
+        self.assertEqual(
+            app.db.get_ticket_panel(panel.panel_id).panel_style, "dropdown"
+        )
+
+        missing = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category("style", missing, 999999, "button")
+        self.assertIn("not found", self.texts(missing).lower())
+
+    def test_remove_refreshes_live_panel_and_restores_legacy_button(self):
+        panel, _, _ = self.post_panel(style="button")
+        entry, _ = self.add_category(panel.panel_id, "General")
+        view, _ = self.live_panel_view(panel)
+        self.assertEqual(len(view.category_buttons), 1)
+
+        removed = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category(
+            "remove", removed, entry.category_entry_id
+        )
+        text = self.texts(removed)
+        self.assertIn("Removed ticket category", text)
+        self.assertIn("legacy single-button", text)
+        self.assertTrue(removed.response.messages[0][1]["ephemeral"])
+        self.assertEqual(
+            app.db.list_ticket_panel_categories(panel.panel_id), []
+        )
+        view, _ = self.live_panel_view(panel)
+        self.assertEqual(view.category_buttons, [])
+        self.assertIsNotNone(view.open_button)
+        self.assertEqual(
+            view.open_button.custom_id, f"ticket_open:{panel.panel_id}"
+        )
+
+        missing = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category(
+            "remove", missing, entry.category_entry_id
+        )
+        self.assertIn("not found", self.texts(missing).lower())
+
+        dropdown_panel, _, _ = self.post_panel(style="dropdown")
+        self.assertEqual(
+            self.live_panel_view(dropdown_panel)[0].open_button.custom_id,
+            f"ticket_open:{dropdown_panel.panel_id}",
+        )
+
+    def test_live_panel_refresh_handles_fetch_and_edit_errors(self):
+        panel, _, _ = self.post_panel(style="button")
+        self.panel_channel.fetch_error = discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"),
+            "Unknown Message",
+        )
+
+        entry, interaction = self.add_category(panel.panel_id, "First")
+        self.assertIsNotNone(entry)
+        self.assertIn("could not be refreshed", self.texts(interaction))
+
+        self.panel_channel.fetch_error = None
+        message = self.panel_channel.messages[panel.message_id]
+        message.edit_error = discord.HTTPException(
+            SimpleNamespace(status=500, reason="Server Error"),
+            "HTTP error",
+        )
+        second, interaction = self.add_category(panel.panel_id, "Second")
+        self.assertIsNotNone(second)
+        self.assertIn("could not be refreshed", self.texts(interaction))
+
+    def test_category_list_defaults_filter_and_pagination(self):
+        panel, _, _ = self.post_panel(style="dropdown")
+        custom_category = self.guild.add_channel(
+            FakeCategory(self.guild, CUSTOM_CATEGORY_ID)
+        )
+        custom_role = self.guild.add_role(
+            FakeRole(CUSTOM_SUPPORT_ROLE_ID, "Billing")
+        )
+        first, _ = self.add_category(panel.panel_id, "General")
+        second, _ = self.add_category(
+            panel.panel_id,
+            "Billing",
+            discord_category=custom_category,
+            support_role=custom_role,
+            prefix="billing",
+            ask_form=False,
+        )
+
+        listed = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category("list", listed)
+        message = listed.response.messages[0]
+        self.assertTrue(message[1]["ephemeral"])
+        text = embed_text(message[1]["embed"])
+        self.assertIn(str(first.category_entry_id), text)
+        self.assertIn(str(second.category_entry_id), text)
+        self.assertIn(f"<#{CATEGORY_ID}>", text)
+        self.assertIn(self.support_role.mention, text)
+        self.assertIn(f"<#{CUSTOM_CATEGORY_ID}>", text)
+        self.assertIn(custom_role.mention, text)
+        self.assertIn("`billing`", text)
+        self.assertIn("Modal: On", text)
+        self.assertIn("Modal: Off", text)
+        self.assertIn(f"Panel **{panel.panel_id}**", text)
+
+        other_panel_id = app.db.create_ticket_panel(
+            GUILD_A,
+            PANEL_CHANNEL_ID,
+            0,
+            "Other",
+            "Other panel",
+            "Open",
+            ACTOR_ID,
+            "dropdown",
+        )
+        other_entry_id = app.db.create_ticket_panel_category(
+            other_panel_id, GUILD_A, "Other Panel Category"
+        )
+        filtered = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category("list", filtered, panel.panel_id)
+        filtered_text = embed_text(
+            filtered.response.messages[0][1]["embed"]
+        )
+        self.assertIn(str(first.category_entry_id), filtered_text)
+        self.assertNotIn(str(other_entry_id), filtered_text)
+
+        missing = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category("list", missing, 999999)
+        self.assertIn("not found", self.texts(missing).lower())
+
+        last_entry_id = None
+
+        for index in range(30):
+            label = (
+                f"Long Category {index} " + ("x" * 55)
+            )[:80]
+            last_entry_id = app.db.create_ticket_panel_category(
+                other_panel_id,
+                GUILD_A,
+                label,
+                description="Description " + ("y" * 80),
+                channel_prefix=f"long-{index}",
+            )
+
+        paginated = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category("list", paginated)
+        first_page = paginated.response.messages[0]
+        self.assertTrue(first_page[1]["ephemeral"])
+        embeds = [first_page[1]["embed"]]
+        self.assertTrue(paginated.followup.messages)
+
+        for _, kwargs in paginated.followup.messages:
+            self.assertTrue(kwargs.get("ephemeral"))
+            embeds.append(kwargs["embed"])
+
+        self.assertGreaterEqual(len(embeds), 2)
+        combined = "\n".join(embed_text(embed) for embed in embeds)
+
+        for embed in embeds:
+            self.assertLessEqual(embed_total_chars(embed), 3600)
+            self.assertLessEqual(len(embed), 3600)
+            self.assertLessEqual(len(embed.description or ""), 4096)
+
+        self.assertIn(str(first.category_entry_id), combined)
+        self.assertIn(str(last_entry_id), combined)
+
+        empty_panel_id = app.db.create_ticket_panel(
+            GUILD_A,
+            PANEL_CHANNEL_ID,
+            0,
+            "Empty",
+            "Empty panel",
+            "Open",
+            ACTOR_ID,
+            "button",
+        )
+        empty = self.interaction(self.actor, self.panel_channel)
+        self.invoke_category("list", empty, empty_panel_id)
+        self.assertIn("No ticket categories", self.texts(empty))
+        self.assertTrue(empty.response.messages[0][1]["ephemeral"])
+
+
+class TestTicketCategoriesAndModal(TicketsTestCase):
+    def test_zero_category_panels_keep_legacy_single_button(self):
+        for style in (None, "dropdown"):
+            panel, view, _ = self.post_panel(style=style)
+            self.assertIsInstance(view, app.tickets.TicketPanelView)
+            self.assertEqual(view.panel_style, style or "button")
+            self.assertEqual(view.category_buttons, [])
+            self.assertIsNone(view.category_select)
+            self.assertEqual(view.open_button.label, "Open Ticket")
+            self.assertEqual(
+                view.open_button.custom_id, f"ticket_open:{panel.panel_id}"
+            )
+
+    def test_multi_button_modal_and_submit_creates_configured_ticket(self):
+        custom_category = self.guild.add_channel(
+            FakeCategory(self.guild, CUSTOM_CATEGORY_ID)
+        )
+        custom_role = self.guild.add_role(
+            FakeRole(CUSTOM_SUPPORT_ROLE_ID, "Billing")
+        )
+        panel, _, _ = self.post_panel(style="button")
+        entry, _ = self.add_category(
+            panel.panel_id,
+            "Billing",
+            description="Payment help",
+            emoji="💳",
+            discord_category=custom_category,
+            support_role=custom_role,
+            prefix="Billing Team!!",
+        )
+        self.assertIsNotNone(entry)
+        view, _ = self.live_panel_view(panel)
+        self.assertIsNone(view.open_button)
+        self.assertIsNone(view.category_select)
+        self.assertEqual(len(view.category_buttons), 1)
+        button = view.category_buttons[0]
+        self.assertEqual(button.label, "Billing")
+        self.assertEqual(
+            button.custom_id,
+            f"ticket_cat_btn:{entry.category_entry_id}",
+        )
+        self.assertEqual(button.emoji.name, "💳")
+
+        click = self.interaction(self.opener, self.panel_channel)
+        start = len(self.guild.events)
+        asyncio.run(button.callback(click))
+        click_events = self.guild.events[start:]
+        self.assertEqual(len(click.response.modals), 1)
+        modal = click.response.modals[0]
+        self.assertIsInstance(modal, app.tickets.TicketPreCreateModal)
+        self.assertEqual(
+            click_events[-1][0], "response.send_modal"
+        )
+        self.assertNotIn("response.defer", [e[0] for e in click_events])
+        self.assertEqual(self.category.created_channels, [])
+        self.assertEqual(custom_category.created_channels, [])
+        self.assertEqual(app.db.list_tickets(GUILD_A), [])
+        self.assertEqual(modal.title, "Open Ticket - Billing")
+        self.assertEqual(modal.subject.label, "Subject")
+        self.assertEqual(modal.subject.style, discord.TextStyle.short)
+        self.assertTrue(modal.subject.required)
+        self.assertEqual(modal.subject.max_length, 100)
+        self.assertEqual(modal.details.label, "Details")
+        self.assertEqual(modal.details.style, discord.TextStyle.paragraph)
+        self.assertTrue(modal.details.required)
+        self.assertEqual(modal.details.max_length, 1000)
+
+        submit, submit_events = self.submit_modal(
+            modal,
+            values=("Invoice question", "Please check invoice #42."),
+        )
+        self.assertEqual(submit_events[0], ("response.defer", True))
+        self.assertTrue(submit.response.deferred)
+        self.assertEqual(submit.response.messages, [])
+        self.assertEqual(len(submit.followup.messages), 1)
+        self.assertTrue(submit.followup.messages[0][1]["ephemeral"])
+
+        ticket = app.db.list_tickets(GUILD_A)[-1]
+        channel = self.guild.get_channel(ticket.channel_id)
+        self.assertEqual(len(custom_category.created_channels), 1)
+        self.assertEqual(
+            custom_category.created_channels[0]["name"],
+            "billing-team-0001",
+        )
+        self.assertEqual(channel.name, "billing-team-0001")
+        self.assertEqual(channel.category, custom_category)
+        overwrites = custom_category.created_channels[0]["overwrites"]
+        self.assertIs(overwrites[custom_role].view_channel, True)
+        self.assertIs(overwrites[custom_role].send_messages, True)
+        self.assertNotIn(self.support_role, overwrites)
+        self.assertEqual(ticket.category_label, "Billing")
+        self.assertEqual(ticket.subject, "Invoice question")
+        self.assertEqual(ticket.details, "Please check invoice #42.")
+        self.assertEqual(ticket.support_role_id, CUSTOM_SUPPORT_ROLE_ID)
+        self.assertEqual(ticket.panel_id, panel.panel_id)
+        self.assertIn(channel.mention, self.texts(submit))
+
+        welcome_embed = channel.sent[0]["kwargs"]["embed"]
+        welcome_fields = {
+            field.name: field.value for field in welcome_embed.fields
+        }
+        self.assertEqual(welcome_fields["Category"], "Billing")
+        self.assertEqual(welcome_fields["Subject"], "Invoice question")
+        self.assertEqual(
+            welcome_fields["Details"], "Please check invoice #42."
+        )
+        self.assertIsInstance(
+            channel.sent[0]["kwargs"]["view"], app.tickets.TicketControlView
+        )
+        log_text = embed_text(self.latest_embed(self.log_channel))
+        self.assertIn("Billing", log_text)
+        self.assertIn("Invoice question", log_text)
+
+    def test_modal_title_and_labels_truncate_and_bad_emoji_is_ignored(self):
+        panel, _, _ = self.post_panel(style="button")
+        entry, _ = self.add_category(
+            panel.panel_id,
+            "Very Long Category Label " + ("z" * 55),
+            subject_label="S" * 70,
+            details_label="D" * 70,
+        )
+        modal = self.open_modal(panel, entry)
+        self.assertEqual(len(modal.title), 45)
+        self.assertEqual(modal.title, ("Open Ticket - " + entry.label)[:45])
+        self.assertEqual(modal.subject.label, "S" * 45)
+        self.assertEqual(modal.details.label, "D" * 45)
+
+        bad_entry_id = app.db.create_ticket_panel_category(
+            panel.panel_id,
+            GUILD_A,
+            "Bad Emoji",
+            emoji="not an emoji",
+        )
+        button_view = app.tickets._build_ticket_panel_view(
+            app.db.get_ticket_panel(panel.panel_id)
+        )
+        bad_button = button_for(
+            button_view, f"ticket_cat_btn:{bad_entry_id}"
+        )
+        self.assertIsNone(getattr(bad_button, "emoji", None))
+
+        dropdown_panel_id = app.db.create_ticket_panel(
+            GUILD_A,
+            PANEL_CHANNEL_ID,
+            0,
+            "Dropdown",
+            "Dropdown panel",
+            "Open",
+            ACTOR_ID,
+            "dropdown",
+        )
+        app.db.create_ticket_panel_category(
+            dropdown_panel_id,
+            GUILD_A,
+            "Safe Option",
+            description="Still renders",
+            emoji="also not an emoji",
+        )
+        dropdown_view = app.tickets._build_ticket_panel_view(
+            app.db.get_ticket_panel(dropdown_panel_id)
+        )
+        option = dropdown_view.category_select.options[0]
+        self.assertEqual(option.label, "Safe Option")
+        self.assertEqual(option.description, "Still renders")
+        self.assertIsNone(option.emoji)
+
+    def test_dropdown_routes_selection_and_submit_creates_ticket(self):
+        panel, _, _ = self.post_panel(style="dropdown")
+        first, _ = self.add_category(
+            panel.panel_id,
+            "General",
+            description="General help",
+            emoji="🎫",
+            prefix="general",
+        )
+        second, _ = self.add_category(
+            panel.panel_id,
+            "Billing",
+            description="Payments",
+            emoji="💳",
+            prefix="billing",
+        )
+        view, _ = self.live_panel_view(panel)
+        select = view.category_select
+        self.assertIsNotNone(select)
+        self.assertEqual(
+            select.custom_id, f"ticket_cat_select:{panel.panel_id}"
+        )
+        self.assertEqual(select.min_values, 1)
+        self.assertEqual(select.max_values, 1)
+        self.assertEqual(
+            [option.label for option in select.options],
+            ["General", "Billing"],
+        )
+        self.assertEqual(
+            [option.description for option in select.options],
+            ["General help", "Payments"],
+        )
+        self.assertEqual(
+            [option.value for option in select.options],
+            [
+                str(first.category_entry_id),
+                str(second.category_entry_id),
+            ],
+        )
+        self.assertEqual(select.options[0].emoji.name, "🎫")
+        self.assertEqual(select.options[1].emoji.name, "💳")
+
+        click = self.interaction(
+            self.opener,
+            self.panel_channel,
+            data={"values": [str(second.category_entry_id)]},
+        )
+        start = len(self.guild.events)
+        asyncio.run(select.callback(click))
+        click_events = self.guild.events[start:]
+        self.assertEqual(len(click.response.modals), 1)
+        self.assertNotIn("response.defer", [e[0] for e in click_events])
+        modal = click.response.modals[0]
+        self.assertIn("Billing", modal.title)
+        self.assertEqual(self.category.created_channels, [])
+
+        submit, submit_events = self.submit_modal(
+            modal, values=("Refund", "Need a refund")
+        )
+        self.assertEqual(submit_events[0], ("response.defer", True))
+        ticket = app.db.list_tickets(GUILD_A)[-1]
+        channel = self.guild.get_channel(ticket.channel_id)
+        self.assertEqual(channel.name, "billing-0001")
+        self.assertEqual(ticket.category_label, "Billing")
+        self.assertEqual(ticket.subject, "Refund")
+        self.assertEqual(ticket.details, "Need a refund")
+
+        stale = self.interaction(
+            self.opener,
+            self.panel_channel,
+            data={"values": ["999999"]},
+        )
+        asyncio.run(select.callback(stale))
+        self.assertIn("no longer available", self.texts(stale))
+        self.assertEqual(stale.response.modals, [])
+
+        invalid = self.interaction(
+            self.opener,
+            self.panel_channel,
+            data={"values": ["not-an-id"]},
+        )
+        asyncio.run(select.callback(invalid))
+        self.assertIn("Invalid ticket category selection", self.texts(invalid))
+
+    def test_enable_modal_false_opens_ticket_directly(self):
+        panel, _, _ = self.post_panel(style="button")
+        entry, _ = self.add_category(
+            panel.panel_id, "Direct", prefix="help", ask_form=False
+        )
+        start = len(self.guild.events)
+        click = self.open_from_category(panel, entry)
+        self.assertEqual(click.response.modals, [])
+        self.assertEqual(click.response.messages[0][1]["ephemeral"], True)
+        self.assertEqual(self.texts(click).count("Your ticket has been created"), 1)
+        self.assertNotIn(
+            "response.defer",
+            [event[0] for event in self.guild.events[start:]],
+        )
+        self.assertEqual(self.category.created_channels[0]["name"], "help-0001")
+        ticket = app.db.list_tickets(GUILD_A)[-1]
+        self.assertEqual(ticket.category_label, "Direct")
+        self.assertIsNone(ticket.subject)
+        self.assertIsNone(ticket.details)
+        self.assertEqual(ticket.support_role_id, SUPPORT_ROLE_ID)
+
+    def test_prechecks_block_modal_for_blacklist_and_max_open(self):
+        panel, _, _ = self.post_panel(
+            style="button", max_open_per_user=1
+        )
+        modal_entry, _ = self.add_category(
+            panel.panel_id, "Ask", prefix="ask"
+        )
+        direct_entry, _ = self.add_category(
+            panel.panel_id, "Direct", prefix="direct", ask_form=False
+        )
+        app.db.add_ticket_blacklist(
+            GUILD_A, OPENER_ID, "Repeated abuse", ACTOR_ID
+        )
+        blocked = self.open_from_category(panel, modal_entry)
+        self.assertEqual(blocked.response.modals, [])
+        self.assertIn("blacklisted", self.texts(blocked).lower())
+        self.assertIn("Repeated abuse", self.texts(blocked))
+        self.assertTrue(blocked.response.messages[0][1]["ephemeral"])
+        self.assertEqual(self.category.created_channels, [])
+
+        app.db.remove_ticket_blacklist(GUILD_A, OPENER_ID)
+        opened = self.open_from_category(panel, direct_entry)
+        self.assertIn("Your ticket has been created", self.texts(opened))
+        self.assertEqual(len(app.db.list_tickets(GUILD_A)), 1)
+        self.assertEqual(len(self.category.created_channels), 1)
+
+        limited = self.open_from_category(panel, modal_entry)
+        self.assertEqual(limited.response.modals, [])
+        self.assertIn("at most 1", self.texts(limited))
+        self.assertTrue(limited.response.messages[0][1]["ephemeral"])
+        self.assertEqual(len(self.category.created_channels), 1)
+        self.assertEqual(len(app.db.list_tickets(GUILD_A)), 1)
+
+    def test_prechecks_block_modal_when_disabled_or_missing_targets(self):
+        panel, _, _ = self.post_panel(style="button")
+        custom_category = self.guild.add_channel(
+            FakeCategory(self.guild, CUSTOM_CATEGORY_ID)
+        )
+        custom_role = self.guild.add_role(
+            FakeRole(CUSTOM_SUPPORT_ROLE_ID, "Billing")
+        )
+        entry, _ = self.add_category(
+            panel.panel_id,
+            "Billing",
+            discord_category=custom_category,
+            support_role=custom_role,
+        )
+
+        del self.guild.roles[CUSTOM_SUPPORT_ROLE_ID]
+        missing_role = self.open_from_category(panel, entry)
+        self.assertEqual(missing_role.response.modals, [])
+        self.assertIn("support role", self.texts(missing_role).lower())
+        self.guild.add_role(custom_role)
+
+        del self.guild.channels[CUSTOM_CATEGORY_ID]
+        missing_category = self.open_from_category(panel, entry)
+        self.assertEqual(missing_category.response.modals, [])
+        self.assertIn("category", self.texts(missing_category).lower())
+        self.guild.add_channel(custom_category)
+
+        app.db.delete_ticket_panel_category(entry.category_entry_id)
+        stale = self.open_from_category(panel, entry)
+        self.assertEqual(stale.response.modals, [])
+        self.assertIn("no longer available", self.texts(stale))
+
+        current, _ = self.add_category(panel.panel_id, "Current")
+        app.set_guild_mode(GUILD_A, "custom", {"core"})
+        app.state.module_enabled_cache.pop(GUILD_A, None)
+        disabled = self.open_from_category(panel, current)
+        self.assertEqual(disabled.response.modals, [])
+        self.assertIn("disabled", self.texts(disabled).lower())
+        self.assertTrue(disabled.response.messages[0][1]["ephemeral"])
+        self.assertEqual(self.category.created_channels, [])
+        self.assertEqual(custom_category.created_channels, [])
+
+    def test_modal_submit_rechecks_blacklist_category_module_and_settings(
+        self,
+    ):
+        panel, _, _ = self.post_panel(style="button")
+        entry, _ = self.add_category(
+            panel.panel_id, "Ask", prefix="ask"
+        )
+
+        blacklist_modal = self.open_modal(panel, entry)
+        app.db.add_ticket_blacklist(
+            GUILD_A, OPENER_ID, "Race blacklist", ACTOR_ID
+        )
+        blocked, events = self.submit_modal(blacklist_modal)
+        self.assertEqual(events[0], ("response.defer", True))
+        self.assertIn("blacklisted", self.texts(blocked).lower())
+        self.assertIn("Race blacklist", self.texts(blocked))
+        self.assertTrue(blocked.followup.messages[0][1]["ephemeral"])
+        self.assertEqual(self.category.created_channels, [])
+        self.assertEqual(app.db.list_tickets(GUILD_A), [])
+        self.assertEqual(
+            app.db.get_ticket_settings(GUILD_A).ticket_counter, 0
+        )
+        app.db.remove_ticket_blacklist(GUILD_A, OPENER_ID)
+
+        removed_modal = self.open_modal(panel, entry)
+        app.db.delete_ticket_panel_category(entry.category_entry_id)
+        removed, events = self.submit_modal(removed_modal)
+        self.assertEqual(events[0], ("response.defer", True))
+        self.assertIn("no longer available", self.texts(removed))
+        self.assertEqual(self.category.created_channels, [])
+        self.assertEqual(app.db.list_tickets(GUILD_A), [])
+
+        replacement, _ = self.add_category(
+            panel.panel_id, "Ask", prefix="ask"
+        )
+        disabled_modal = self.open_modal(panel, replacement)
+        app.set_guild_mode(GUILD_A, "custom", {"core"})
+        app.state.module_enabled_cache.pop(GUILD_A, None)
+        disabled, events = self.submit_modal(disabled_modal)
+        self.assertEqual(events[0], ("response.defer", True))
+        self.assertIn("disabled", self.texts(disabled).lower())
+        self.assertEqual(self.category.created_channels, [])
+        self.assertEqual(app.db.list_tickets(GUILD_A), [])
+
+        enable_tickets()
+        settings_modal = self.open_modal(panel, replacement)
+        conn = app.db_connect()
+        conn.execute(
+            "DELETE FROM ticket_settings WHERE guild_id = ?", (GUILD_A,)
+        )
+        conn.commit()
+        conn.close()
+        no_settings, events = self.submit_modal(settings_modal)
+        self.assertEqual(events[0], ("response.defer", True))
+        self.assertIn("not configured", self.texts(no_settings).lower())
+        self.assertEqual(self.category.created_channels, [])
+        self.assertEqual(app.db.list_tickets(GUILD_A), [])
+
+    def test_modal_submit_rechecks_max_open_race(self):
+        panel, _, _ = self.post_panel(
+            style="button", max_open_per_user=1
+        )
+        entry, _ = self.add_category(
+            panel.panel_id, "Ask", prefix="ask"
+        )
+        modal = self.open_modal(panel, entry)
+        other_channel = self.guild.add_channel(
+            FakeChannel(self.guild, 52001, "ticket-0001")
+        )
+        app.db.create_ticket(
+            GUILD_A, 1, other_channel.id, panel.panel_id, OPENER_ID
+        )
+
+        limited, events = self.submit_modal(modal)
+        self.assertEqual(events[0], ("response.defer", True))
+        self.assertIn("at most 1", self.texts(limited))
+        self.assertIn(other_channel.mention, self.texts(limited))
+        self.assertTrue(limited.followup.messages[0][1]["ephemeral"])
+        self.assertEqual(self.category.created_channels, [])
+        self.assertEqual(len(app.db.list_tickets(GUILD_A)), 1)
+        self.assertEqual(
+            app.db.get_ticket_settings(GUILD_A).ticket_counter, 0
+        )
+
+    def test_modal_submit_rechecks_target_role_and_category(self):
+        custom_category = self.guild.add_channel(
+            FakeCategory(self.guild, CUSTOM_CATEGORY_ID)
+        )
+        custom_role = self.guild.add_role(
+            FakeRole(CUSTOM_SUPPORT_ROLE_ID, "Billing")
+        )
+        panel, _, _ = self.post_panel(style="button")
+        entry, _ = self.add_category(
+            panel.panel_id,
+            "Billing",
+            discord_category=custom_category,
+            support_role=custom_role,
+            prefix="billing",
+        )
+
+        role_modal = self.open_modal(panel, entry)
+        del self.guild.roles[CUSTOM_SUPPORT_ROLE_ID]
+        blocked_role, events = self.submit_modal(role_modal)
+        self.assertEqual(events[0], ("response.defer", True))
+        self.assertIn("support role", self.texts(blocked_role).lower())
+        self.assertTrue(blocked_role.followup.messages[0][1]["ephemeral"])
+        self.guild.add_role(custom_role)
+
+        category_modal = self.open_modal(panel, entry)
+        del self.guild.channels[CUSTOM_CATEGORY_ID]
+        blocked_category, events = self.submit_modal(category_modal)
+        self.assertEqual(events[0], ("response.defer", True))
+        self.assertIn("category", self.texts(blocked_category).lower())
+        self.assertEqual(self.category.created_channels, [])
+        self.assertEqual(custom_category.created_channels, [])
+        self.assertEqual(app.db.list_tickets(GUILD_A), [])
+
+
+class TestTicketPerTicketAuthorizationAndStartup(TicketsTestCase):
+    def test_per_ticket_support_role_authorization_and_legacy_fallback(self):
+        custom_role = self.guild.add_role(
+            FakeRole(CUSTOM_SUPPORT_ROLE_ID, "Billing")
+        )
+        custom_support = self.guild.add_member(
+            FakeMember(CUSTOM_SUPPORT_ID, roles=[custom_role])
+        )
+        panel, _, _ = self.post_panel(style="button")
+        entry, _ = self.add_category(
+            panel.panel_id,
+            "Billing",
+            support_role=custom_role,
+            ask_form=False,
+            prefix="billing",
+        )
+        self.open_from_category(panel, entry)
+        ticket = app.db.list_tickets(GUILD_A)[-1]
+        channel = self.guild.get_channel(ticket.channel_id)
+        control_view = channel.sent[0]["kwargs"]["view"]
+        control_message = channel.sent[0]["message"]
+        self.assertEqual(ticket.support_role_id, CUSTOM_SUPPORT_ROLE_ID)
+
+        denied_claim = self.interaction(
+            self.support, channel, message=control_message
+        )
+        asyncio.run(control_view.claim_button.callback(denied_claim))
+        self.assertIn("Only support staff", self.texts(denied_claim))
+        self.assertIsNone(app.db.get_ticket(ticket.ticket_id).claimed_by)
+
+        claim = self.interaction(
+            custom_support, channel, message=control_message
+        )
+        asyncio.run(control_view.claim_button.callback(claim))
+        self.assertEqual(
+            app.db.get_ticket(ticket.ticket_id).claimed_by,
+            CUSTOM_SUPPORT_ID,
+        )
+        claimed_view = claim.response.edits[-1][1]["view"]
+
+        denied_close = self.interaction(
+            self.support, channel, message=control_message
+        )
+        asyncio.run(claimed_view.close_button.callback(denied_close))
+        self.assertIn(
+            "Only the ticket opener or support staff", self.texts(denied_close)
+        )
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).status, "open")
+
+        unclaim = self.interaction(
+            custom_support, channel, message=control_message
+        )
+        asyncio.run(claimed_view.claim_button.callback(unclaim))
+        self.assertIsNone(app.db.get_ticket(ticket.ticket_id).claimed_by)
+        unclaimed_view = unclaim.response.edits[-1][1]["view"]
+        reclaim = self.interaction(
+            custom_support, channel, message=control_message
+        )
+        asyncio.run(unclaimed_view.claim_button.callback(reclaim))
+        claimed_view = reclaim.response.edits[-1][1]["view"]
+        self.assertEqual(
+            app.db.get_ticket(ticket.ticket_id).claimed_by,
+            CUSTOM_SUPPORT_ID,
+        )
+
+        rename = self.interaction(custom_support, channel)
+        self.invoke("rename", rename, "Billing Case")
+        self.assertEqual(channel.name, "billing-case")
+        denied_rename = self.interaction(self.support, channel)
+        self.invoke("rename", denied_rename, "Nope")
+        self.assertIn("support role", self.texts(denied_rename).lower())
+        self.assertEqual(channel.name, "billing-case")
+
+        add = self.interaction(custom_support, channel)
+        self.invoke("add", add, self.outsider)
+        self.assertEqual(
+            channel.set_permissions_calls[-1]["target"], self.outsider
+        )
+        denied_add = self.interaction(self.support, channel)
+        self.invoke("add", denied_add, self.outsider)
+        self.assertIn("support role", self.texts(denied_add).lower())
+
+        remove = self.interaction(custom_support, channel)
+        self.invoke("remove", remove, custom_support)
+        self.assertIn("support role access remains", self.texts(remove))
+
+        _, confirm_view = self.request_close(
+            claimed_view, custom_support, channel
+        )
+        self.confirm_close(confirm_view, custom_support, channel)
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).status, "closed")
+        closed_view = control_message.edits[-1]["view"]
+
+        denied_reopen = self.interaction(
+            self.support, channel, message=control_message
+        )
+        asyncio.run(closed_view.close_button.callback(denied_reopen))
+        self.assertIn("Only support staff", self.texts(denied_reopen))
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).status, "closed")
+
+        reopen = self.interaction(
+            custom_support, channel, message=control_message
+        )
+        asyncio.run(closed_view.close_button.callback(reopen))
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).status, "open")
+        reopened_view = reopen.response.edits[-1][1]["view"]
+
+        denied_delete = self.interaction(self.support, channel)
+        asyncio.run(reopened_view.delete_button.callback(denied_delete))
+        self.assertIn("Only support staff", self.texts(denied_delete))
+        self.assertFalse(channel.deleted)
+
+        allowed_delete = self.interaction(custom_support, channel)
+        asyncio.run(reopened_view.delete_button.callback(allowed_delete))
+        self.assertTrue(channel.deleted)
+        self.assertIn("Ticket deletion confirmed", self.texts(allowed_delete))
+
+        legacy_channel = self.guild.add_channel(
+            FakeChannel(self.guild, 52222, "ticket-0002")
+        )
+        legacy_ticket_id = app.db.create_ticket(
+            GUILD_A, 2, legacy_channel.id, panel.panel_id, OPENER_ID
+        )
+        legacy_ticket = app.db.get_ticket(legacy_ticket_id)
+        self.assertIsNone(legacy_ticket.support_role_id)
+        legacy_view = app.tickets.TicketControlView(
+            legacy_ticket_id, bot=self.bot
+        )
+        legacy_claim = self.interaction(self.support, legacy_channel)
+        asyncio.run(legacy_view.claim_button.callback(legacy_claim))
+        self.assertEqual(
+            app.db.get_ticket(legacy_ticket_id).claimed_by, SUPPORT_ID
+        )
+
+    def test_startup_restores_button_and_dropdown_category_panels(self):
+        button_panel_id = app.db.create_ticket_panel(
+            GUILD_A,
+            PANEL_CHANNEL_ID,
+            7001,
+            "Buttons",
+            "Button panel",
+            "Custom",
+            ACTOR_ID,
+            "button",
+        )
+        app.db.create_ticket_panel_category(
+            button_panel_id, GUILD_A, "General", emoji="🎫"
+        )
+        app.db.create_ticket_panel_category(
+            button_panel_id, GUILD_A, "Billing", emoji="💳"
+        )
+        dropdown_panel_id = app.db.create_ticket_panel(
+            GUILD_A,
+            PANEL_CHANNEL_ID,
+            7002,
+            "Dropdown",
+            "Dropdown panel",
+            "Open",
+            ACTOR_ID,
+            "dropdown",
+        )
+        app.db.create_ticket_panel_category(
+            dropdown_panel_id,
+            GUILD_A,
+            "Support",
+            description="Get help",
+            emoji="🎫",
+        )
+        app.db.create_ticket_panel_category(
+            dropdown_panel_id,
+            GUILD_A,
+            "Report",
+            description="Report an issue",
+            emoji="<:report:123456789012345678>",
+        )
+        self.configure()
+        bot = FakeBot(self.guild)
+        registered = asyncio.run(app.tickets.register_ticket_views(bot))
+        panel_views = [
+            view
+            for view in bot.added_views
+            if isinstance(view, app.tickets.TicketPanelView)
+        ]
+        self.assertEqual(registered, 2)
+        self.assertEqual(len(panel_views), 2)
+        by_id = {view.panel_id: view for view in panel_views}
+
+        button_view = by_id[button_panel_id]
+        self.assertEqual(button_view.panel_style, "button")
+        self.assertIsNone(button_view.open_button)
+        self.assertEqual(
+            [button.label for button in button_view.category_buttons],
+            ["General", "Billing"],
+        )
+        self.assertEqual(
+            [button.emoji.name for button in button_view.category_buttons],
+            ["🎫", "💳"],
+        )
+        entries = app.db.list_ticket_panel_categories(button_panel_id)
+        self.assertEqual(
+            [
+                button.custom_id
+                for button in button_view.category_buttons
+            ],
+            [
+                f"ticket_cat_btn:{entries[0].category_entry_id}",
+                f"ticket_cat_btn:{entries[1].category_entry_id}",
+            ],
+        )
+
+        dropdown_view = by_id[dropdown_panel_id]
+        self.assertEqual(dropdown_view.panel_style, "dropdown")
+        self.assertIsNone(dropdown_view.open_button)
+        select = dropdown_view.category_select
+        self.assertEqual(
+            select.custom_id, f"ticket_cat_select:{dropdown_panel_id}"
+        )
+        self.assertEqual(
+            [option.label for option in select.options],
+            ["Support", "Report"],
+        )
+        self.assertEqual(
+            [option.description for option in select.options],
+            ["Get help", "Report an issue"],
+        )
+        self.assertEqual(
+            [option.emoji.name for option in select.options],
+            ["🎫", "report"],
+        )
+        dropdown_entries = app.db.list_ticket_panel_categories(
+            dropdown_panel_id
+        )
+        self.assertEqual(
+            [option.value for option in select.options],
+            [
+                str(dropdown_entries[0].category_entry_id),
+                str(dropdown_entries[1].category_entry_id),
+            ],
+        )
+
+        click = self.interaction(self.opener, self.panel_channel)
+        asyncio.run(button_view.category_buttons[0].callback(click))
+        self.assertEqual(len(click.response.modals), 1)
+        self.assertIn("General", click.response.modals[0].title)
 
 
 if __name__ == "__main__":

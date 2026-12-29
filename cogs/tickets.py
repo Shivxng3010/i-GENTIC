@@ -5,7 +5,7 @@ import datetime
 import functools
 import logging
 import re
-from typing import Optional
+from typing import Literal, Optional
 
 import discord
 from discord import app_commands
@@ -20,6 +20,14 @@ TICKET_MODULE_ID = "community.tickets"
 DEFAULT_BUTTON_LABEL = "Open Ticket"
 TICKET_NAME_MAX_LENGTH = 100
 BLACKLIST_EMBED_TOTAL_BUDGET = 3600
+CATEGORY_EMBED_TOTAL_BUDGET = 3600
+CATEGORY_LABEL_MAX_LENGTH = 80
+CATEGORY_DESCRIPTION_MAX_LENGTH = 100
+CATEGORY_BUTTON_LIMIT = 5
+CATEGORY_DROPDOWN_LIMIT = 25
+MODAL_LABEL_MAX_LENGTH = 45
+SUBJECT_MAX_LENGTH = 100
+DETAILS_MAX_LENGTH = 1000
 CATEGORY_PERMISSIONS = (
     "view_channel",
     "manage_channels",
@@ -105,16 +113,89 @@ async def _edit_ephemeral(interaction, content, *, embed=None):
         logger.debug("Could not update ephemeral ticket confirmation")
 
 
-def _is_ticket_staff(member, settings):
+def _ticket_support_role_id(settings, ticket=None):
+    if ticket is not None and getattr(ticket, "support_role_id", None) is not None:
+        return int(ticket.support_role_id)
+
+    if settings is not None:
+        role_id = getattr(settings, "support_role_id", None)
+
+        if role_id is not None:
+            return int(role_id)
+
+    return None
+
+
+def _is_ticket_staff(member, settings, ticket=None):
     return bool(
         _has_permission(member, "manage_channels")
-        or (settings is not None and _has_role(member, settings.support_role_id))
+        or _has_role(member, _ticket_support_role_id(settings, ticket))
     )
 
 
 def _ticket_name_slug(name):
     slug = re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")
     return slug[:TICKET_NAME_MAX_LENGTH].strip("-")
+
+
+def _ticket_channel_name(prefix, ticket_number):
+    suffix = f"-{int(ticket_number):04d}"
+    slug = _ticket_name_slug(prefix) or "ticket"
+    max_slug_length = max(1, TICKET_NAME_MAX_LENGTH - len(suffix))
+    slug = slug[:max_slug_length].rstrip("-") or "ticket"
+    return f"{slug}{suffix}"
+
+
+def _parse_emoji(value):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+
+    if not text:
+        return None
+
+    custom_like = (
+        text.startswith("<") or text.endswith(">") or ":" in text
+    )
+
+    try:
+        if custom_like:
+            if not re.fullmatch(
+                r"<a?:[A-Za-z0-9_]{2,32}:\d{13,20}>", text
+            ):
+                return None
+
+            emoji = discord.PartialEmoji.from_str(text)
+
+            if emoji is None or emoji.id is None:
+                return None
+
+            return emoji
+
+        if text.isascii() or any(character.isspace() for character in text):
+            return None
+
+        emoji = discord.PartialEmoji.from_str(text)
+
+        if emoji is None or not getattr(emoji, "name", None):
+            return None
+
+        return emoji
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _clean_emoji_text(value):
+    text = str(value).strip() if value is not None else ""
+
+    if not text:
+        return None
+
+    if _parse_emoji(text) is None:
+        raise ValueError("invalid emoji")
+
+    return text
 
 
 def _embed_from_message(message):
@@ -159,6 +240,27 @@ def _ticket_control_embed(ticket, base_embed=None, *, actor=None):
             name="Claimed by",
             value=f"<@{int(ticket.claimed_by)}>",
             inline=True,
+        )
+
+    category_label = getattr(ticket, "category_label", None)
+
+    if category_label:
+        embed.add_field(
+            name="Category", value=str(category_label)[:1024], inline=True
+        )
+
+    subject = getattr(ticket, "subject", None)
+
+    if subject:
+        embed.add_field(
+            name="Subject", value=str(subject)[:1024], inline=False
+        )
+
+    details = getattr(ticket, "details", None)
+
+    if details:
+        embed.add_field(
+            name="Details", value=str(details)[:1024], inline=False
         )
 
     return embed
@@ -217,6 +319,90 @@ def _blacklist_embed_pages(entries):
         embeds.append(embed)
 
     return embeds
+
+
+def _paginated_text_embed_pages(
+    title, continuation_title, lines, *, budget=CATEGORY_EMBED_TOTAL_BUDGET
+):
+    title = str(title)[:256]
+    continuation_title = str(continuation_title)[:256]
+    footer_reserve = len("Page 9999/9999")
+    overhead = max(len(title), len(continuation_title)) + footer_reserve + 16
+    description_budget = min(4096, max(256, budget - overhead))
+    cleaned_lines = []
+
+    for line in lines:
+        text = str(line)
+
+        if len(text) > description_budget:
+            text = text[: description_budget - 3] + "..."
+
+        cleaned_lines.append(text)
+
+    pages = []
+    current = []
+    current_length = 0
+
+    for line in cleaned_lines:
+        extra = len(line) + (1 if current else 0)
+
+        if current and current_length + extra > description_budget:
+            pages.append("\n".join(current))
+            current = []
+            current_length = 0
+            extra = len(line)
+
+        current.append(line)
+        current_length += extra
+
+    if current:
+        pages.append("\n".join(current))
+
+    embeds = []
+    total = len(pages)
+
+    for index, description in enumerate(pages, start=1):
+        embed = discord.Embed(
+            title=title if index == 1 else continuation_title,
+            description=description,
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text=f"Page {index}/{total}")
+        embeds.append(embed)
+
+    return embeds
+
+
+def _category_list_embed_pages(categories, settings):
+    default_category_id = getattr(settings, "category_id", None)
+    default_support_role_id = getattr(settings, "support_role_id", None)
+    lines = []
+
+    for category in categories:
+        category_id = (
+            category.target_category_id
+            if category.target_category_id is not None
+            else default_category_id
+        )
+        role_id = (
+            category.support_role_id
+            if category.support_role_id is not None
+            else default_support_role_id
+        )
+        category_text = f"<#{int(category_id)}>" if category_id else "Not set"
+        role_text = f"<@&{int(role_id)}>" if role_id else "Not set"
+        label = discord.utils.escape_markdown(str(category.label))[:80]
+        modal_text = "On" if category.enable_modal else "Off"
+        lines.append(
+            f"• Entry **{category.category_entry_id}** | Panel "
+            f"**{category.panel_id}** | **{label}** | Category: "
+            f"{category_text} | Role: {role_text} | Prefix: "
+            f"`{category.channel_prefix}` | Modal: {modal_text}"
+        )
+
+    return _paginated_text_embed_pages(
+        "Ticket Categories", "Ticket Categories (continued)", lines
+    )
 
 
 def _admin_required(callback):
@@ -463,24 +649,222 @@ async def _send_ticket_log(
 
 
 class TicketPanelView(discord.ui.View):
-    """Persistent button that opens a private ticket channel."""
+    """Persistent panel with a legacy button or category controls."""
 
-    def __init__(self, panel_id, button_label=DEFAULT_BUTTON_LABEL, bot=None):
+    def __init__(
+        self,
+        panel_id,
+        button_label=DEFAULT_BUTTON_LABEL,
+        bot=None,
+        *,
+        panel_style="button",
+        categories=None,
+    ):
         super().__init__(timeout=None)
         self.panel_id = int(panel_id)
         self.bot = bot
+        self.panel_style = (
+            "dropdown" if panel_style == "dropdown" else "button"
+        )
+        self.categories = list(categories or [])
         label = str(button_label or DEFAULT_BUTTON_LABEL).strip()
         self.button_label = (label or DEFAULT_BUTTON_LABEL)[:80]
-        self.open_button = discord.ui.Button(
-            label=self.button_label,
-            style=discord.ButtonStyle.primary,
-            custom_id=f"ticket_open:{self.panel_id}",
-        )
-        self.open_button.callback = self._open_callback
-        self.add_item(self.open_button)
+        self.open_button = None
+        self.category_buttons = []
+        self.category_select = None
+
+        if not self.categories:
+            self.open_button = discord.ui.Button(
+                label=self.button_label,
+                style=discord.ButtonStyle.primary,
+                custom_id=f"ticket_open:{self.panel_id}",
+            )
+            self.open_button.callback = self._open_callback
+            self.add_item(self.open_button)
+            return
+
+        if self.panel_style == "dropdown":
+            options = []
+
+            for category in self.categories[:CATEGORY_DROPDOWN_LIMIT]:
+                option_kwargs = {
+                    "label": str(category.label or "Ticket")[:100],
+                    "value": str(int(category.category_entry_id)),
+                }
+                description = str(
+                    getattr(category, "description", None) or ""
+                ).strip()
+
+                if description:
+                    option_kwargs["description"] = description[
+                        :CATEGORY_DESCRIPTION_MAX_LENGTH
+                    ]
+
+                emoji = _parse_emoji(getattr(category, "emoji", None))
+
+                if emoji is not None:
+                    option_kwargs["emoji"] = emoji
+
+                try:
+                    options.append(discord.SelectOption(**option_kwargs))
+                except (ValueError, TypeError):
+                    option_kwargs.pop("emoji", None)
+                    options.append(discord.SelectOption(**option_kwargs))
+
+            if options:
+                select = discord.ui.Select(
+                    custom_id=f"ticket_cat_select:{self.panel_id}",
+                    placeholder="Select a ticket category",
+                    min_values=1,
+                    max_values=1,
+                    options=options,
+                )
+
+                async def select_callback(interaction, _select=select):
+                    values = _selected_interaction_values(interaction, _select)
+
+                    if not values:
+                        await _reply(
+                            interaction, "❌ Please select a ticket category."
+                        )
+                        return
+
+                    try:
+                        entry_id = int(values[0])
+                    except (TypeError, ValueError):
+                        await _reply(
+                            interaction,
+                            "❌ Invalid ticket category selection.",
+                        )
+                        return
+
+                    await self._handle_category_selection(
+                        interaction, entry_id
+                    )
+
+                select.callback = select_callback
+                self.category_select = select
+                self.add_item(select)
+            return
+
+        for category in self.categories[:CATEGORY_BUTTON_LIMIT]:
+            button_kwargs = {
+                "label": str(category.label or "Ticket")[
+                    :CATEGORY_LABEL_MAX_LENGTH
+                ],
+                "style": discord.ButtonStyle.primary,
+                "custom_id": (
+                    f"ticket_cat_btn:{int(category.category_entry_id)}"
+                ),
+            }
+            emoji = _parse_emoji(getattr(category, "emoji", None))
+
+            if emoji is not None:
+                button_kwargs["emoji"] = emoji
+
+            try:
+                button = discord.ui.Button(**button_kwargs)
+            except (ValueError, TypeError):
+                button_kwargs.pop("emoji", None)
+                button = discord.ui.Button(**button_kwargs)
+
+            async def button_callback(
+                interaction, _entry_id=int(category.category_entry_id)
+            ):
+                await self._handle_category_selection(interaction, _entry_id)
+
+            button.callback = button_callback
+            self.category_buttons.append(button)
+            self.add_item(button)
 
     def _resolve_bot(self, interaction):
         return self.bot or getattr(interaction, "client", None)
+
+    async def _handle_category_selection(
+        self, interaction, category_entry_id
+    ):
+        opener = interaction.user
+
+        if getattr(opener, "bot", False):
+            return
+
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ Tickets can only be opened inside a server."
+            )
+            return
+
+        try:
+            entry_id = int(category_entry_id)
+        except (TypeError, ValueError):
+            await _reply(interaction, "❌ Invalid ticket category selection.")
+            return
+
+        category_entry = await asyncio.to_thread(
+            db.get_ticket_panel_category, entry_id
+        )
+
+        if (
+            category_entry is None
+            or category_entry.panel_id != self.panel_id
+            or category_entry.guild_id != guild.id
+        ):
+            await _reply(
+                interaction,
+                "❌ This ticket category is no longer available. Ask an "
+                "admin to refresh the panel.",
+            )
+            return
+
+        context = await _resolve_ticket_open_context(
+            interaction,
+            guild=guild,
+            panel_id=self.panel_id,
+            opener=opener,
+            category_entry=category_entry,
+        )
+
+        if context is None:
+            return
+
+        if getattr(category_entry, "enable_modal", True):
+            modal = TicketPreCreateModal(
+                panel_id=self.panel_id,
+                category_entry_id=category_entry.category_entry_id,
+                bot=self._resolve_bot(interaction),
+                category_label=category_entry.label,
+                subject_label=(
+                    getattr(category_entry, "subject_label", None)
+                    or "Subject"
+                ),
+                details_label=(
+                    getattr(category_entry, "details_label", None)
+                    or "Details"
+                ),
+            )
+
+            try:
+                await interaction.response.send_modal(modal)
+            except (discord.HTTPException, AttributeError) as error:
+                logger.warning(
+                    "Could not open ticket modal for panel %s: %s",
+                    self.panel_id,
+                    type(error).__name__,
+                )
+                await _reply(
+                    interaction,
+                    "❌ I could not open the ticket form. Please try again.",
+                )
+            return
+
+        await _create_ticket_from_context(
+            interaction,
+            self._resolve_bot(interaction),
+            context,
+            opener=opener,
+        )
 
     async def _open_callback(self, interaction):
         opener = interaction.user
@@ -496,256 +880,514 @@ class TicketPanelView(discord.ui.View):
             )
             return
 
-        if not modules_runtime.is_module_enabled(guild.id, TICKET_MODULE_ID):
-            await modules_runtime.send_module_disabled(
-                interaction, TICKET_MODULE_ID
-            )
-            return
-
-        panel = await asyncio.to_thread(db.get_ticket_panel, self.panel_id)
-
-        if panel is not None and panel.guild_id != guild.id:
-            await _reply(
-                interaction,
-                "❌ This ticket panel is no longer valid. Ask an admin to "
-                "post a new panel.",
-            )
-            return
-
-        settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
-
-        if settings is None:
-            await _reply(
-                interaction,
-                "❌ Tickets are not configured yet. Ask an admin to run "
-                "`/ticket setup`.",
-            )
-            return
-
-        blacklist_entry = await asyncio.to_thread(
-            db.get_ticket_blacklist_entry, guild.id, opener.id
+        context = await _resolve_ticket_open_context(
+            interaction,
+            guild=guild,
+            panel_id=self.panel_id,
+            opener=opener,
         )
 
-        if blacklist_entry is not None:
-            text = "❌ You are blacklisted from opening tickets in this server."
-            reason = str(getattr(blacklist_entry, "reason", None) or "").strip()
-
-            if reason:
-                text += f"\nReason: {reason[:500]}"
-
-            await _reply(interaction, text)
+        if context is None:
             return
 
-        max_open = int(getattr(settings, "max_open_per_user", None) or 1)
-        open_tickets = await asyncio.to_thread(
-            db.list_open_tickets_for_user, guild.id, opener.id
+        await _create_ticket_from_context(
+            interaction,
+            self._resolve_bot(interaction),
+            context,
+            opener=opener,
         )
-        existing_open = []
 
-        for open_ticket in open_tickets:
-            existing_channel = _get_guild_channel(guild, open_ticket.channel_id)
 
-            if existing_channel is not None:
-                existing_open.append((open_ticket, existing_channel))
+def _selected_interaction_values(interaction, select=None):
+    data = getattr(interaction, "data", None)
 
-        if len(existing_open) >= max_open:
-            lines = []
+    if isinstance(data, dict):
+        values = data.get("values")
 
-            for open_ticket, existing_channel in existing_open:
-                mention = getattr(
-                    existing_channel,
-                    "mention",
-                    f"<#{open_ticket.channel_id}>",
-                )
-                jump_url = getattr(existing_channel, "jump_url", None) or (
-                    f"https://discord.com/channels/{guild.id}/"
-                    f"{open_ticket.channel_id}"
-                )
-                lines.append(f"• {mention} - {jump_url}")
+        if values:
+            return [str(value) for value in values]
 
-            limit_word = "ticket" if max_open == 1 else "tickets"
-            await _reply(
-                interaction,
-                f"❌ You can have at most {max_open} open {limit_word} at a "
-                "time. You already have open ticket(s):\n" + "\n".join(lines),
-            )
-            return
+    values = getattr(select, "values", None) if select is not None else None
+    return [str(value) for value in (values or [])]
 
-        category = _get_guild_channel(guild, settings.category_id)
 
-        if category is None:
-            await _reply(
-                interaction,
-                "❌ The configured ticket category no longer exists. Ask an "
-                "admin to run `/ticket setup` again.",
-            )
-            return
+class TicketPreCreateModal(discord.ui.Modal):
+    """Modal collecting a ticket subject and details before creation."""
 
-        support_role = _get_guild_role(guild, settings.support_role_id)
+    def __init__(
+        self,
+        *,
+        panel_id,
+        category_entry_id,
+        bot=None,
+        category_label=None,
+        subject_label="Subject",
+        details_label="Details",
+    ):
+        label = str(category_label or "").strip()
+        title = f"Open Ticket - {label}" if label else "Open Ticket"
+        super().__init__(title=title[:MODAL_LABEL_MAX_LENGTH])
+        self.panel_id = int(panel_id)
+        self.category_entry_id = int(category_entry_id)
+        self.bot = bot
+        self.subject = discord.ui.TextInput(
+            label=(str(subject_label or "Subject").strip() or "Subject")[
+                :MODAL_LABEL_MAX_LENGTH
+            ],
+            style=discord.TextStyle.short,
+            required=True,
+            max_length=SUBJECT_MAX_LENGTH,
+        )
+        self.details = discord.ui.TextInput(
+            label=(str(details_label or "Details").strip() or "Details")[
+                :MODAL_LABEL_MAX_LENGTH
+            ],
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=DETAILS_MAX_LENGTH,
+        )
+        self.add_item(self.subject)
+        self.add_item(self.details)
 
-        if support_role is None:
-            await _reply(
-                interaction,
-                "❌ The configured support role no longer exists. Ask an "
-                "admin to run `/ticket setup` again.",
-            )
-            return
-
-        me = getattr(guild, "me", None)
-
-        if me is None:
-            await _reply(
-                interaction,
-                "❌ I could not resolve my server member. Please try again.",
-            )
-            return
-
-        bot = self._resolve_bot(interaction)
-
+    async def on_submit(self, interaction):
         try:
-            ticket_number = await asyncio.to_thread(
-                db.increment_ticket_counter, guild.id
-            )
-        except ValueError:
-            await _reply(
-                interaction,
-                "❌ Tickets are not configured yet. Ask an admin to run "
-                "`/ticket setup`.",
-            )
-            return
-
-        overwrites = {}
-        default_role = getattr(guild, "default_role", None)
-
-        if default_role is not None:
-            overwrites[default_role] = discord.PermissionOverwrite(
-                view_channel=False
-            )
-
-        allowed_permissions = {
-            "view_channel": True,
-            "send_messages": True,
-            "read_message_history": True,
-            "attach_files": True,
-        }
-
-        for target in (opener, support_role, me):
-            if target is not None:
-                overwrites[target] = discord.PermissionOverwrite(
-                    **allowed_permissions
-                )
-
-        channel_name = f"ticket-{ticket_number:04d}"
-        reason = (
-            f"Ticket opened by {getattr(opener, 'display_name', opener)} "
-            f"({getattr(opener, 'id', 'unknown')})"
-        )[:512]
-
-        try:
-            ticket_channel = await category.create_text_channel(
-                name=channel_name,
-                overwrites=overwrites,
-                reason=reason,
-            )
-        except discord.Forbidden:
-            await _reply(
-                interaction,
-                "❌ I could not create the ticket channel. Check my Manage "
-                "Channels permission and category access.",
-            )
-            return
-        except discord.HTTPException as error:
+            await interaction.response.defer(ephemeral=True)
+        except (discord.NotFound, discord.HTTPException, AttributeError) as error:
             logger.warning(
-                "Ticket channel creation failed for guild %s: %s",
-                guild.id,
+                "Could not defer ticket modal for category %s: %s",
+                self.category_entry_id,
                 type(error).__name__,
             )
+            return
+
+        subject = str(getattr(self.subject, "value", "") or "").strip()
+        details = str(getattr(self.details, "value", "") or "").strip()
+
+        if not subject:
+            await _reply(interaction, "❌ Subject is required.")
+            return
+
+        if not details:
+            await _reply(interaction, "❌ Details are required.")
+            return
+
+        subject = subject[:SUBJECT_MAX_LENGTH]
+        details = details[:DETAILS_MAX_LENGTH]
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
             await _reply(
-                interaction,
-                "❌ Discord could not create the ticket channel. Please try "
-                "again later.",
+                interaction, "❌ Tickets can only be opened inside a server."
             )
             return
 
-        try:
-            ticket_id = await asyncio.to_thread(
-                db.create_ticket,
-                guild.id,
-                ticket_number,
-                ticket_channel.id,
-                self.panel_id,
-                opener.id,
-            )
-        except Exception:
-            logger.exception(
-                "Could not save ticket row for guild %s", guild.id
-            )
-
-            try:
-                await ticket_channel.delete(reason="Ticket setup save failed")
-            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                pass
-
-            await _reply(
-                interaction,
-                "❌ I could not save the ticket. Please try again.",
-            )
-            return
-
-        ticket = await asyncio.to_thread(db.get_ticket, ticket_id)
-        control_view = TicketControlView(ticket_id, bot=bot)
-        welcome_embed = discord.Embed(
-            title=f"Ticket #{ticket_number:04d}",
-            description=(
-                f"Welcome {getattr(opener, 'mention', opener)}! A member of "
-                f"{getattr(support_role, 'mention', support_role)} will be "
-                "with you shortly.\n\nPlease describe your issue in this "
-                "channel."
-            ),
-            color=discord.Color.blurple(),
-            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        category_entry = await asyncio.to_thread(
+            db.get_ticket_panel_category, self.category_entry_id
         )
-        welcome_sent = False
 
-        try:
-            await ticket_channel.send(
-                embed=welcome_embed,
-                view=control_view,
-                allowed_mentions=discord.AllowedMentions(
-                    users=[opener], roles=[support_role], everyone=False
-                ),
+        if (
+            category_entry is None
+            or category_entry.panel_id != self.panel_id
+            or category_entry.guild_id != guild.id
+        ):
+            await _reply(
+                interaction,
+                "❌ This ticket category is no longer available. Ask an "
+                "admin to refresh the panel.",
             )
-            welcome_sent = True
-        except (discord.Forbidden, discord.HTTPException) as error:
-            logger.warning(
-                "Could not post ticket welcome for ticket %s: %s",
-                ticket_id,
-                type(error).__name__,
-            )
+            return
 
-        if welcome_sent and ticket is not None:
-            register_ticket_control_view(bot, ticket, view=control_view)
+        context = await _resolve_ticket_open_context(
+            interaction,
+            guild=guild,
+            panel_id=self.panel_id,
+            opener=interaction.user,
+            category_entry=category_entry,
+        )
 
-        await _send_ticket_log(
-            guild,
+        if context is None:
+            return
+
+        bot = self.bot or getattr(interaction, "client", None)
+        await _create_ticket_from_context(
+            interaction,
             bot,
-            settings.log_channel_id,
-            "Ticket created",
-            actor=opener,
-            target=opener,
-            ticket_number=ticket_number,
-            channel=ticket_channel,
-            details=f"Panel: {self.panel_id}",
+            context,
+            opener=interaction.user,
+            subject=subject,
+            details=details,
         )
 
-        mention = getattr(ticket_channel, "mention", f"<#{ticket_channel.id}>")
-        jump_url = getattr(ticket_channel, "jump_url", None) or (
-            f"https://discord.com/channels/{guild.id}/{ticket_channel.id}"
+
+async def _resolve_ticket_open_context(
+    interaction,
+    *,
+    guild,
+    panel_id,
+    opener,
+    category_entry=None,
+):
+    if not modules_runtime.is_module_enabled(guild.id, TICKET_MODULE_ID):
+        await modules_runtime.send_module_disabled(
+            interaction, TICKET_MODULE_ID
+        )
+        return None
+
+    panel = await asyncio.to_thread(db.get_ticket_panel, panel_id)
+
+    if category_entry is not None:
+        if (
+            panel is None
+            or panel.guild_id != guild.id
+            or category_entry.panel_id != panel.panel_id
+            or category_entry.guild_id != guild.id
+        ):
+            await _reply(
+                interaction,
+                "❌ This ticket category is no longer available. Ask an "
+                "admin to refresh the panel.",
+            )
+            return None
+    elif panel is not None and panel.guild_id != guild.id:
+        await _reply(
+            interaction,
+            "❌ This ticket panel is no longer valid. Ask an admin to post "
+            "a new panel.",
+        )
+        return None
+
+    settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+
+    if settings is None:
+        await _reply(
+            interaction,
+            "❌ Tickets are not configured yet. Ask an admin to run "
+            "`/ticket setup`.",
+        )
+        return None
+
+    if category_entry is not None:
+        target_category_id = (
+            category_entry.target_category_id
+            if category_entry.target_category_id is not None
+            else settings.category_id
+        )
+        support_role_id = (
+            category_entry.support_role_id
+            if category_entry.support_role_id is not None
+            else settings.support_role_id
+        )
+        category_label = category_entry.label
+        channel_prefix = category_entry.channel_prefix
+    else:
+        target_category_id = settings.category_id
+        support_role_id = settings.support_role_id
+        category_label = None
+        channel_prefix = "ticket"
+
+    category = _get_guild_channel(guild, target_category_id)
+
+    if category is None:
+        await _reply(
+            interaction,
+            "❌ The configured ticket category no longer exists. Ask an "
+            "admin to run `/ticket setup` or update the ticket category.",
+        )
+        return None
+
+    support_role = _get_guild_role(guild, support_role_id)
+
+    if support_role is None:
+        await _reply(
+            interaction,
+            "❌ The configured support role no longer exists. Ask an admin "
+            "to run `/ticket setup` or update the ticket category.",
+        )
+        return None
+
+    blacklist_entry = await asyncio.to_thread(
+        db.get_ticket_blacklist_entry, guild.id, opener.id
+    )
+
+    if blacklist_entry is not None:
+        text = "❌ You are blacklisted from opening tickets in this server."
+        reason = str(getattr(blacklist_entry, "reason", None) or "").strip()
+
+        if reason:
+            text += f"\nReason: {reason[:500]}"
+
+        await _reply(interaction, text)
+        return None
+
+    max_open = int(getattr(settings, "max_open_per_user", None) or 1)
+    open_tickets = await asyncio.to_thread(
+        db.list_open_tickets_for_user, guild.id, opener.id
+    )
+    existing_open = []
+
+    for open_ticket in open_tickets:
+        existing_channel = _get_guild_channel(guild, open_ticket.channel_id)
+
+        if existing_channel is not None:
+            existing_open.append((open_ticket, existing_channel))
+
+    if len(existing_open) >= max_open:
+        lines = []
+
+        for open_ticket, existing_channel in existing_open:
+            mention = getattr(
+                existing_channel,
+                "mention",
+                f"<#{open_ticket.channel_id}>",
+            )
+            jump_url = getattr(existing_channel, "jump_url", None) or (
+                f"https://discord.com/channels/{guild.id}/"
+                f"{open_ticket.channel_id}"
+            )
+            lines.append(f"• {mention} - {jump_url}")
+
+        limit_word = "ticket" if max_open == 1 else "tickets"
+        await _reply(
+            interaction,
+            f"❌ You can have at most {max_open} open {limit_word} at a "
+            "time. You already have open ticket(s):\n" + "\n".join(lines),
+        )
+        return None
+
+    me = getattr(guild, "me", None)
+
+    if me is None:
+        await _reply(
+            interaction,
+            "❌ I could not resolve my server member. Please try again.",
+        )
+        return None
+
+    return {
+        "guild": guild,
+        "panel_id": int(panel_id),
+        "panel": panel,
+        "settings": settings,
+        "category": category,
+        "support_role": support_role,
+        "category_entry": category_entry,
+        "category_label": category_label,
+        "channel_prefix": channel_prefix or "ticket",
+        "category_id": getattr(category, "id", target_category_id),
+        "support_role_id": getattr(support_role, "id", support_role_id),
+    }
+
+
+async def _create_ticket_from_context(
+    interaction,
+    bot,
+    context,
+    *,
+    opener,
+    subject=None,
+    details=None,
+):
+    guild = context["guild"]
+    panel_id = context["panel_id"]
+    settings = context["settings"]
+    category = context["category"]
+    support_role = context["support_role"]
+    category_label = context.get("category_label")
+    prefix = context.get("channel_prefix") or "ticket"
+
+    try:
+        ticket_number = await asyncio.to_thread(
+            db.increment_ticket_counter, guild.id
+        )
+    except ValueError:
+        await _reply(
+            interaction,
+            "❌ Tickets are not configured yet. Ask an admin to run "
+            "`/ticket setup`.",
+        )
+        return
+
+    overwrites = {}
+    default_role = getattr(guild, "default_role", None)
+
+    if default_role is not None:
+        overwrites[default_role] = discord.PermissionOverwrite(
+            view_channel=False
+        )
+
+    allowed_permissions = {
+        "view_channel": True,
+        "send_messages": True,
+        "read_message_history": True,
+        "attach_files": True,
+    }
+
+    for target in (opener, support_role, guild.me):
+        if target is not None:
+            overwrites[target] = discord.PermissionOverwrite(
+                **allowed_permissions
+            )
+
+    channel_name = _ticket_channel_name(prefix, ticket_number)
+    reason = (
+        f"Ticket opened by {getattr(opener, 'display_name', opener)} "
+        f"({getattr(opener, 'id', 'unknown')})"
+    )[:512]
+
+    try:
+        ticket_channel = await category.create_text_channel(
+            name=channel_name,
+            overwrites=overwrites,
+            reason=reason,
+        )
+    except discord.Forbidden:
+        await _reply(
+            interaction,
+            "❌ I could not create the ticket channel. Check my Manage "
+            "Channels permission and category access.",
+        )
+        return
+    except discord.HTTPException as error:
+        logger.warning(
+            "Ticket channel creation failed for guild %s: %s",
+            guild.id,
+            type(error).__name__,
         )
         await _reply(
             interaction,
-            f"✅ Your ticket has been created: {mention}\n{jump_url}",
+            "❌ Discord could not create the ticket channel. Please try "
+            "again later.",
         )
+        return
+
+    try:
+        ticket_id = await asyncio.to_thread(
+            db.create_ticket,
+            guild.id,
+            ticket_number,
+            ticket_channel.id,
+            panel_id,
+            opener.id,
+            category_label=category_label,
+            subject=subject,
+            details=details,
+            support_role_id=context.get("support_role_id"),
+        )
+    except Exception:
+        logger.exception(
+            "Could not save ticket row for guild %s", guild.id
+        )
+
+        try:
+            await ticket_channel.delete(reason="Ticket setup save failed")
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            pass
+
+        await _reply(
+            interaction,
+            "❌ I could not save the ticket. Please try again.",
+        )
+        return
+
+    ticket = await asyncio.to_thread(db.get_ticket, ticket_id)
+    control_view = TicketControlView(
+        ticket_id,
+        bot=bot,
+        status=getattr(ticket, "status", "open"),
+        claimed_by=getattr(ticket, "claimed_by", None),
+    )
+    welcome_embed = discord.Embed(
+        title=f"Ticket #{ticket_number:04d}",
+        description=(
+            f"Welcome {getattr(opener, 'mention', opener)}! A member of "
+            f"{getattr(support_role, 'mention', support_role)} will be "
+            "with you shortly.\n\nPlease describe your issue in this "
+            "channel."
+        ),
+        color=discord.Color.blurple(),
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+
+    if category_label:
+        welcome_embed.add_field(
+            name="Category",
+            value=str(category_label)[:1024],
+            inline=True,
+        )
+
+    if subject:
+        welcome_embed.add_field(
+            name="Subject", value=str(subject)[:1024], inline=False
+        )
+
+    if details:
+        welcome_embed.add_field(
+            name="Details", value=str(details)[:1024], inline=False
+        )
+
+    welcome_sent = False
+
+    try:
+        await ticket_channel.send(
+            embed=welcome_embed,
+            view=control_view,
+            allowed_mentions=discord.AllowedMentions(
+                users=[opener], roles=[support_role], everyone=False
+            ),
+        )
+        welcome_sent = True
+    except (discord.Forbidden, discord.HTTPException) as error:
+        logger.warning(
+            "Could not post ticket welcome for ticket %s: %s",
+            ticket_id,
+            type(error).__name__,
+        )
+
+    if welcome_sent and ticket is not None:
+        register_ticket_control_view(bot, ticket, view=control_view)
+
+    log_details = f"Panel: {panel_id}"
+
+    if category_label:
+        log_details += f" | Category: {category_label}"
+
+    if subject:
+        log_details += f" | Subject: {subject}"
+
+    await _send_ticket_log(
+        guild,
+        bot,
+        settings.log_channel_id,
+        "Ticket created",
+        actor=opener,
+        target=opener,
+        ticket_number=ticket_number,
+        channel=ticket_channel,
+        details=log_details,
+    )
+
+    mention = getattr(ticket_channel, "mention", f"<#{ticket_channel.id}>")
+    jump_url = getattr(ticket_channel, "jump_url", None) or (
+        f"https://discord.com/channels/{guild.id}/{ticket_channel.id}"
+    )
+    await _reply(
+        interaction,
+        f"✅ Your ticket has been created: {mention}\n{jump_url}",
+    )
+
+
+def _build_ticket_panel_view(panel, *, categories=None, bot=None):
+    if categories is None:
+        categories = db.list_ticket_panel_categories(panel.panel_id)
+
+    return TicketPanelView(
+        panel.panel_id,
+        button_label=getattr(panel, "button_label", None)
+        or DEFAULT_BUTTON_LABEL,
+        bot=bot,
+        panel_style=getattr(panel, "panel_style", None) or "button",
+        categories=categories,
+    )
 
 
 class TicketCloseConfirmView(discord.ui.View):
@@ -798,8 +1440,8 @@ class TicketCloseConfirmView(discord.ui.View):
         actor = interaction.user
         settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
         is_opener = actor.id == ticket.opener_id
-        is_support = settings is not None and _has_role(
-            actor, settings.support_role_id
+        is_support = _has_role(
+            actor, _ticket_support_role_id(settings, ticket)
         )
         is_staff = _has_permission(actor, "manage_channels")
 
@@ -1023,8 +1665,8 @@ class TicketControlView(discord.ui.View):
 
         actor = interaction.user
         is_opener = actor.id == ticket.opener_id
-        is_support = settings is not None and _has_role(
-            actor, settings.support_role_id
+        is_support = _has_role(
+            actor, _ticket_support_role_id(settings, ticket)
         )
         is_staff = _has_permission(actor, "manage_channels")
 
@@ -1063,7 +1705,7 @@ class TicketControlView(discord.ui.View):
 
         actor = interaction.user
 
-        if not _is_ticket_staff(actor, settings):
+        if not _is_ticket_staff(actor, settings, ticket):
             await _reply(
                 interaction,
                 "❌ Only support staff can claim or unclaim tickets.",
@@ -1192,7 +1834,7 @@ class TicketControlView(discord.ui.View):
 
         actor = interaction.user
 
-        if not _is_ticket_staff(actor, settings):
+        if not _is_ticket_staff(actor, settings, ticket):
             await _reply(
                 interaction, "❌ Only support staff can reopen tickets."
             )
@@ -1294,8 +1936,8 @@ class TicketControlView(discord.ui.View):
 
         actor = interaction.user
         settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
-        is_support = settings is not None and _has_role(
-            actor, settings.support_role_id
+        is_support = _has_role(
+            actor, _ticket_support_role_id(settings, ticket)
         )
         is_staff = _has_permission(actor, "manage_channels")
 
@@ -1394,6 +2036,30 @@ def _install_control_view(bot, view, *, old_view=None):
     return view
 
 
+def _install_panel_view(bot, view, *, old_view=None):
+    if bot is None:
+        return view
+
+    cache = _view_cache(bot, "_ticket_panel_views")
+    cache[view.panel_id] = view
+
+    if old_view is not None and old_view is not view:
+        try:
+            old_view.stop()
+        except Exception:
+            logger.debug(
+                "Could not stop previous ticket panel view %s",
+                view.panel_id,
+            )
+
+    add_view = getattr(bot, "add_view", None)
+
+    if callable(add_view):
+        add_view(view)
+
+    return view
+
+
 def register_ticket_panel_view(bot, panel, *, view=None):
     if bot is None:
         return None
@@ -1405,12 +2071,7 @@ def register_ticket_panel_view(bot, panel, *, view=None):
         return existing
 
     if view is None:
-        view = TicketPanelView(
-            panel.panel_id,
-            button_label=getattr(panel, "button_label", None)
-            or DEFAULT_BUTTON_LABEL,
-            bot=bot,
-        )
+        view = _build_ticket_panel_view(panel, bot=bot)
 
     cache[panel.panel_id] = view
     add_view = getattr(bot, "add_view", None)
@@ -1419,6 +2080,89 @@ def register_ticket_panel_view(bot, panel, *, view=None):
         add_view(view)
 
     return view
+
+
+async def _refresh_live_panel_message(guild, bot, panel_id):
+    panel = await asyncio.to_thread(db.get_ticket_panel, panel_id)
+
+    if panel is None:
+        return False
+
+    categories = await asyncio.to_thread(
+        db.list_ticket_panel_categories, panel_id
+    )
+    channel = _get_guild_channel(guild, panel.channel_id)
+
+    if channel is None and bot is not None:
+        getter = getattr(bot, "get_channel", None)
+
+        if callable(getter):
+            channel = getter(panel.channel_id)
+
+    if channel is None or not panel.message_id:
+        logger.warning(
+            "Could not refresh panel %s: channel or message is missing",
+            panel_id,
+        )
+        return False
+
+    fetcher = getattr(channel, "fetch_message", None)
+
+    if not callable(fetcher):
+        logger.warning(
+            "Could not refresh panel %s: channel cannot fetch messages",
+            panel_id,
+        )
+        return False
+
+    try:
+        message = await fetcher(panel.message_id)
+    except (
+        discord.NotFound,
+        discord.Forbidden,
+        discord.HTTPException,
+        AttributeError,
+    ) as error:
+        logger.warning(
+            "Could not fetch panel message %s: %s",
+            panel_id,
+            type(error).__name__,
+        )
+        return False
+
+    if message is None:
+        return False
+
+    view = _build_ticket_panel_view(
+        panel, categories=categories, bot=bot
+    )
+
+    try:
+        await message.edit(view=view)
+    except (
+        discord.NotFound,
+        discord.Forbidden,
+        discord.HTTPException,
+        AttributeError,
+    ) as error:
+        logger.warning(
+            "Could not edit panel message %s: %s",
+            panel_id,
+            type(error).__name__,
+        )
+        return False
+
+    old_view = None
+
+    if bot is not None:
+        cache = getattr(bot, "_ticket_panel_views", None)
+
+        if isinstance(cache, dict):
+            old_view = cache.get(panel_id)
+
+        _install_panel_view(bot, view, old_view=old_view)
+
+    return True
 
 
 def register_ticket_control_view(bot, ticket, *, view=None):
@@ -1514,6 +2258,11 @@ class TicketsCog(commands.Cog):
         description="Manage users blocked from opening tickets.",
         parent=ticket_group,
     )
+    category_group = app_commands.Group(
+        name="category",
+        description="Manage multi-category ticket panels.",
+        parent=ticket_group,
+    )
 
     def __init__(self, bot):
         self.bot = bot
@@ -1543,7 +2292,7 @@ class TicketsCog(commands.Cog):
 
         settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
 
-        if not _is_ticket_staff(interaction.user, settings):
+        if not _is_ticket_staff(interaction.user, settings, ticket):
             await _reply(
                 interaction,
                 "❌ You need the support role or **Manage Channels** to "
@@ -1657,7 +2406,8 @@ class TicketsCog(commands.Cog):
         channel="Text channel where the ticket panel will be posted.",
         title="Panel embed title.",
         description="Panel embed description and instructions.",
-        button_label="Label for the Open Ticket button.",
+        button_label="Label for the legacy Open Ticket button.",
+        style="Panel control style when categories are added (default: button).",
     )
     async def panel(
         self,
@@ -1666,6 +2416,7 @@ class TicketsCog(commands.Cog):
         title: str,
         description: str,
         button_label: str = DEFAULT_BUTTON_LABEL,
+        style: Optional[Literal["button", "dropdown"]] = None,
     ):
         guild = interaction.guild
         settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
@@ -1709,6 +2460,15 @@ class TicketsCog(commands.Cog):
             )
             return
 
+        panel_style = style or "button"
+
+        if panel_style not in ("button", "dropdown"):
+            await _reply(
+                interaction,
+                "❌ Panel style must be `button` or `dropdown`.",
+            )
+            return
+
         panel_id = await asyncio.to_thread(
             db.create_ticket_panel,
             guild.id,
@@ -1718,13 +2478,19 @@ class TicketsCog(commands.Cog):
             description,
             button_label,
             getattr(interaction.user, "id", None),
+            panel_style,
         )
         embed = discord.Embed(
             title=title,
             description=description,
             color=discord.Color.blurple(),
         )
-        view = TicketPanelView(panel_id, button_label=button_label, bot=self.bot)
+        view = TicketPanelView(
+            panel_id,
+            button_label=button_label,
+            bot=self.bot,
+            panel_style=panel_style,
+        )
 
         try:
             message = await channel.send(embed=embed, view=view)
@@ -1910,11 +2676,8 @@ class TicketsCog(commands.Cog):
 
         mention = getattr(user, "mention", f"<@{getattr(user, 'id', 'unknown')}>")
         actor_mention = getattr(actor, "mention", actor)
-        keeps_support_access = (
-            settings is not None
-            and settings.support_role_id is not None
-            and _has_role(user, settings.support_role_id)
-        )
+        ticket_support_role_id = _ticket_support_role_id(settings, ticket)
+        keeps_support_access = _has_role(user, ticket_support_role_id)
         suffix = (
             " Their support role access remains unchanged."
             if keeps_support_access
@@ -2025,6 +2788,414 @@ class TicketsCog(commands.Cog):
             channel=channel,
             details=f"Renamed {old_name or 'channel'} to {slug}",
         )
+
+    @category_group.command(
+        name="add", description="Add a ticket category to a panel."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        panel_id="ID of the ticket panel to add this category to.",
+        label="Category label shown on the button or dropdown.",
+        description="Optional dropdown description (max 100 chars).",
+        emoji="Optional emoji for the button or dropdown option.",
+        discord_category="Optional Discord category for tickets in this category.",
+        support_role="Optional support role for tickets in this category.",
+        prefix="Optional channel name prefix (default: ticket).",
+        ask_form="Ask for Subject and Details before creating the ticket.",
+        subject_label="Optional label for the subject field in the form.",
+        details_label="Optional label for the details field in the form.",
+    )
+    async def category_add(
+        self,
+        interaction: discord.Interaction,
+        panel_id: int,
+        label: str,
+        description: Optional[str] = None,
+        emoji: Optional[str] = None,
+        discord_category: Optional[discord.CategoryChannel] = None,
+        support_role: Optional[discord.Role] = None,
+        prefix: Optional[str] = None,
+        ask_form: bool = True,
+        subject_label: Optional[str] = None,
+        details_label: Optional[str] = None,
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        panel = await asyncio.to_thread(db.get_ticket_panel, panel_id)
+
+        if panel is None or panel.guild_id != guild.id:
+            await _reply(
+                interaction,
+                f"❌ Ticket panel `{panel_id}` was not found in this server.",
+            )
+            return
+
+        existing = await asyncio.to_thread(
+            db.list_ticket_panel_categories, panel.panel_id
+        )
+        style = getattr(panel, "panel_style", None) or "button"
+        limit = (
+            CATEGORY_DROPDOWN_LIMIT
+            if style == "dropdown"
+            else CATEGORY_BUTTON_LIMIT
+        )
+
+        if len(existing) >= limit:
+            if style == "dropdown":
+                text = (
+                    f"❌ A dropdown panel can have at most "
+                    f"{CATEGORY_DROPDOWN_LIMIT} categories."
+                )
+            else:
+                text = (
+                    f"❌ A button panel can have at most "
+                    f"{CATEGORY_BUTTON_LIMIT} categories. Switch the panel "
+                    "to `dropdown` with `/ticket category style` to add more."
+                )
+
+            await _reply(interaction, text)
+            return
+
+        cleaned_label = str(label or "").strip()
+
+        if not cleaned_label:
+            await _reply(interaction, "❌ Category label is required.")
+            return
+
+        if len(cleaned_label) > CATEGORY_LABEL_MAX_LENGTH:
+            await _reply(
+                interaction,
+                f"❌ Category label must be "
+                f"{CATEGORY_LABEL_MAX_LENGTH} characters or fewer.",
+            )
+            return
+
+        cleaned_description = (
+            str(description).strip() if description is not None else ""
+        ) or None
+
+        if (
+            cleaned_description is not None
+            and len(cleaned_description) > CATEGORY_DESCRIPTION_MAX_LENGTH
+        ):
+            await _reply(
+                interaction,
+                f"❌ Category description must be "
+                f"{CATEGORY_DESCRIPTION_MAX_LENGTH} characters or fewer.",
+            )
+            return
+
+        try:
+            cleaned_emoji = _clean_emoji_text(emoji)
+        except ValueError:
+            await _reply(
+                interaction,
+                "❌ That emoji is not valid. Use a Unicode emoji or a "
+                "custom emoji like `<:name:id>`.",
+            )
+            return
+
+        target_category_id = (
+            getattr(discord_category, "id", None)
+            if discord_category is not None
+            else None
+        )
+
+        if discord_category is not None and target_category_id is None:
+            await _reply(
+                interaction, "❌ Could not resolve that Discord category."
+            )
+            return
+
+        if (
+            discord_category is not None
+            and getattr(discord_category, "guild", None) is not None
+            and discord_category.guild.id != guild.id
+        ):
+            await _reply(
+                interaction,
+                "❌ That Discord category belongs to another server.",
+            )
+            return
+
+        support_role_id = (
+            getattr(support_role, "id", None)
+            if support_role is not None
+            else None
+        )
+
+        if support_role is not None and support_role_id is None:
+            await _reply(
+                interaction, "❌ Could not resolve that support role."
+            )
+            return
+
+        if (
+            support_role is not None
+            and getattr(support_role, "guild", None) is not None
+            and support_role.guild.id != guild.id
+        ):
+            await _reply(
+                interaction,
+                "❌ That support role belongs to another server.",
+            )
+            return
+
+        cleaned_prefix = _ticket_name_slug(prefix) if prefix is not None else ""
+        cleaned_prefix = cleaned_prefix or "ticket"
+        cleaned_subject_label = (
+            str(subject_label).strip() if subject_label is not None else ""
+        ) or "Subject"
+        cleaned_details_label = (
+            str(details_label).strip() if details_label is not None else ""
+        ) or "Details"
+
+        try:
+            entry_id = await asyncio.to_thread(
+                db.create_ticket_panel_category,
+                panel.panel_id,
+                guild.id,
+                cleaned_label,
+                description=cleaned_description,
+                emoji=cleaned_emoji,
+                target_category_id=target_category_id,
+                support_role_id=support_role_id,
+                channel_prefix=cleaned_prefix,
+                enable_modal=bool(ask_form),
+                subject_label=cleaned_subject_label,
+                details_label=cleaned_details_label,
+            )
+        except ValueError as error:
+            await _reply(
+                interaction, f"❌ Could not add category: {error}."
+            )
+            return
+
+        refreshed = await _refresh_live_panel_message(
+            guild, self.bot, panel.panel_id
+        )
+        text = (
+            f"✅ Added ticket category **{cleaned_label}** "
+            f"(entry `{entry_id}`) to panel `{panel.panel_id}`."
+        )
+
+        if not refreshed:
+            text += (
+                " The live panel message could not be refreshed; check my "
+                "permissions or repost the panel."
+            )
+
+        await _reply(interaction, text)
+
+    @category_group.command(
+        name="list", description="List ticket panel categories."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        panel_id="Optional panel ID to list categories for only that panel."
+    )
+    async def category_list(
+        self,
+        interaction: discord.Interaction,
+        panel_id: Optional[int] = None,
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        if panel_id is not None:
+            panel = await asyncio.to_thread(db.get_ticket_panel, panel_id)
+
+            if panel is None or panel.guild_id != guild.id:
+                await _reply(
+                    interaction,
+                    f"❌ Ticket panel `{panel_id}` was not found in this "
+                    "server.",
+                )
+                return
+
+            categories = await asyncio.to_thread(
+                db.list_ticket_panel_categories, panel.panel_id
+            )
+        else:
+            panels = await asyncio.to_thread(db.list_ticket_panels, guild.id)
+            categories = []
+
+            for panel in panels:
+                categories.extend(
+                    await asyncio.to_thread(
+                        db.list_ticket_panel_categories, panel.panel_id
+                    )
+                )
+
+        if not categories:
+            await _reply(
+                interaction, "ℹ️ No ticket categories are configured."
+            )
+            return
+
+        settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+        embeds = _category_list_embed_pages(categories, settings)
+
+        if not embeds:
+            await _reply(
+                interaction, "ℹ️ No ticket categories are configured."
+            )
+            return
+
+        await _reply(interaction, embed=embeds[0])
+
+        for embed in embeds[1:]:
+            try:
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            except (discord.Forbidden, discord.HTTPException) as error:
+                logger.warning(
+                    "Could not send category list page for guild %s: %s",
+                    guild.id,
+                    type(error).__name__,
+                )
+                break
+
+    @category_group.command(
+        name="remove", description="Remove a ticket panel category."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        category_entry_id="Entry ID of the category to remove."
+    )
+    async def category_remove(
+        self, interaction: discord.Interaction, category_entry_id: int
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        entry = await asyncio.to_thread(
+            db.get_ticket_panel_category, category_entry_id
+        )
+
+        if entry is None or entry.guild_id != guild.id:
+            await _reply(
+                interaction,
+                f"❌ Ticket category entry `{category_entry_id}` was not "
+                "found in this server.",
+            )
+            return
+
+        removed = await asyncio.to_thread(
+            db.delete_ticket_panel_category, entry.category_entry_id
+        )
+
+        if not removed:
+            await _reply(
+                interaction,
+                f"❌ Ticket category entry `{category_entry_id}` was not "
+                "found.",
+            )
+            return
+
+        remaining = await asyncio.to_thread(
+            db.list_ticket_panel_categories, entry.panel_id
+        )
+        refreshed = await _refresh_live_panel_message(
+            guild, self.bot, entry.panel_id
+        )
+        text = (
+            f"✅ Removed ticket category **{entry.label}** "
+            f"(entry `{entry.category_entry_id}`) from panel "
+            f"`{entry.panel_id}`."
+        )
+
+        if not remaining:
+            text += " The panel now uses the legacy single-button view."
+
+        if not refreshed:
+            text += (
+                " The live panel message could not be refreshed; check my "
+                "permissions or repost the panel."
+            )
+
+        await _reply(interaction, text)
+
+    @category_group.command(
+        name="style", description="Change a ticket panel control style."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        panel_id="ID of the ticket panel to update.",
+        style="Control style for the panel's categories.",
+    )
+    async def category_style(
+        self,
+        interaction: discord.Interaction,
+        panel_id: int,
+        style: Literal["button", "dropdown"],
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        panel = await asyncio.to_thread(db.get_ticket_panel, panel_id)
+
+        if panel is None or panel.guild_id != guild.id:
+            await _reply(
+                interaction,
+                f"❌ Ticket panel `{panel_id}` was not found in this server.",
+            )
+            return
+
+        categories = await asyncio.to_thread(
+            db.list_ticket_panel_categories, panel.panel_id
+        )
+
+        if style == "button" and len(categories) > CATEGORY_BUTTON_LIMIT:
+            await _reply(
+                interaction,
+                f"❌ This panel has {len(categories)} categories. Button "
+                f"style supports at most {CATEGORY_BUTTON_LIMIT}; remove "
+                "categories or keep `dropdown`.",
+            )
+            return
+
+        await asyncio.to_thread(
+            db.update_ticket_panel_style, panel.panel_id, style
+        )
+        refreshed = await _refresh_live_panel_message(
+            guild, self.bot, panel.panel_id
+        )
+        text = (
+            f"✅ Ticket panel `{panel.panel_id}` style set to **{style}**."
+        )
+
+        if not refreshed:
+            text += (
+                " The live panel message could not be refreshed; check my "
+                "permissions or repost the panel."
+            )
+
+        await _reply(interaction, text)
 
     @blacklist_group.command(
         name="add", description="Blacklist a user from opening tickets."

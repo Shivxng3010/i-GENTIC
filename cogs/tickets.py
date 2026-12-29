@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import functools
 import logging
+import re
 from typing import Optional
 
 import discord
@@ -17,6 +18,8 @@ logger = logging.getLogger("i_GENTIC.tickets")
 
 TICKET_MODULE_ID = "community.tickets"
 DEFAULT_BUTTON_LABEL = "Open Ticket"
+TICKET_NAME_MAX_LENGTH = 100
+BLACKLIST_EMBED_TOTAL_BUDGET = 3600
 CATEGORY_PERMISSIONS = (
     "view_channel",
     "manage_channels",
@@ -71,15 +74,16 @@ def _has_role(member, role_id):
     return getattr(top_role, "id", None) == role_id
 
 
-async def _reply(interaction, text=None, *, embed=None):
-    if interaction.response.is_done():
-        return await interaction.followup.send(
-            text, embed=embed, ephemeral=True
-        )
+async def _reply(interaction, text=None, *, embed=None, view=None):
+    kwargs = {"embed": embed, "ephemeral": True}
 
-    return await interaction.response.send_message(
-        text, embed=embed, ephemeral=True
-    )
+    if view is not None:
+        kwargs["view"] = view
+
+    if interaction.response.is_done():
+        return await interaction.followup.send(text, **kwargs)
+
+    return await interaction.response.send_message(text, **kwargs)
 
 
 async def _safe_followup(interaction, text):
@@ -89,14 +93,130 @@ async def _safe_followup(interaction, text):
         logger.debug("Could not send ticket followup for a failed action")
 
 
-async def _edit_message(interaction, *, embed=None, view=None):
-    edit = getattr(interaction.response, "edit_message", None)
+async def _edit_ephemeral(interaction, content, *, embed=None):
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(content, embed=embed, ephemeral=True)
+        else:
+            await interaction.response.edit_message(
+                content=content, embed=embed, view=None
+            )
+    except (discord.Forbidden, discord.HTTPException, AttributeError):
+        logger.debug("Could not update ephemeral ticket confirmation")
 
-    if callable(edit) and not interaction.response.is_done():
-        await edit(embed=embed, view=view)
-        return
 
-    await _reply(interaction, "✅ Ticket status updated.")
+def _is_ticket_staff(member, settings):
+    return bool(
+        _has_permission(member, "manage_channels")
+        or (settings is not None and _has_role(member, settings.support_role_id))
+    )
+
+
+def _ticket_name_slug(name):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")
+    return slug[:TICKET_NAME_MAX_LENGTH].strip("-")
+
+
+def _embed_from_message(message):
+    embeds = getattr(message, "embeds", None)
+
+    if not embeds:
+        return None
+
+    try:
+        return embeds[0]
+    except (IndexError, TypeError):
+        return None
+
+
+def _ticket_control_embed(ticket, base_embed=None, *, actor=None):
+    description = getattr(base_embed, "description", None) or ""
+    number = int(ticket.ticket_number)
+
+    if ticket.status == "closed":
+        title = f"Ticket #{number:04d} Closed"
+        color = discord.Color.dark_grey()
+        status_value = (
+            f"Closed by {getattr(actor, 'mention', actor)}"
+            if actor is not None
+            else "Closed"
+        )
+    else:
+        title = f"Ticket #{number:04d}"
+        color = discord.Color.blurple()
+        status_value = "Open"
+
+    embed = discord.Embed(
+        title=title[:256],
+        description=description[:4096],
+        color=color,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.add_field(name="Status", value=status_value[:1024], inline=True)
+
+    if ticket.claimed_by is not None:
+        embed.add_field(
+            name="Claimed by",
+            value=f"<@{int(ticket.claimed_by)}>",
+            inline=True,
+        )
+
+    return embed
+
+
+def _blacklist_embed_pages(entries):
+    title = "Ticket Blacklist"
+    continuation_title = "Ticket Blacklist (continued)"
+    footer_reserve = len("Page 9999/9999")
+    overhead = max(len(title), len(continuation_title)) + footer_reserve + 16
+    description_budget = max(256, BLACKLIST_EMBED_TOTAL_BUDGET - overhead)
+    lines = []
+
+    for entry in entries:
+        mention = f"<@{int(entry.user_id)}>"
+        line = f"• {mention} (`{int(entry.user_id)}`)"
+        reason = str(getattr(entry, "reason", None) or "").replace("\n", " ").strip()
+
+        if reason:
+            line += f" - {reason}"
+
+        if len(line) > description_budget:
+            line = line[: description_budget - 3] + "..."
+
+        lines.append(line)
+
+    pages = []
+    current = []
+    current_length = 0
+
+    for line in lines:
+        extra = len(line) + (1 if current else 0)
+
+        if current and current_length + extra > description_budget:
+            pages.append("\n".join(current))
+            current = []
+            current_length = 0
+            extra = len(line)
+
+        current.append(line)
+        current_length += extra
+
+    if current:
+        pages.append("\n".join(current))
+
+    embeds = []
+    total = len(pages)
+
+    for index, description in enumerate(pages, start=1):
+        embed = discord.Embed(
+            title=title if index == 1 else continuation_title,
+            description=description,
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text=f"Page {index}/{total}")
+        embeds.append(embed)
+
+    return embeds
 
 
 def _admin_required(callback):
@@ -268,6 +388,7 @@ async def _send_ticket_log(
     *,
     actor=None,
     target=None,
+    target_label="Opener",
     ticket_number=None,
     channel=None,
     details=None,
@@ -315,7 +436,7 @@ async def _send_ticket_log(
 
     if target is not None:
         embed.add_field(
-            name="Opener",
+            name=str(target_label)[:256],
             value=(
                 f"{getattr(target, 'mention', target)} "
                 f"(`{getattr(target, 'id', 'unknown')}`)"
@@ -398,6 +519,55 @@ class TicketPanelView(discord.ui.View):
                 interaction,
                 "❌ Tickets are not configured yet. Ask an admin to run "
                 "`/ticket setup`.",
+            )
+            return
+
+        blacklist_entry = await asyncio.to_thread(
+            db.get_ticket_blacklist_entry, guild.id, opener.id
+        )
+
+        if blacklist_entry is not None:
+            text = "❌ You are blacklisted from opening tickets in this server."
+            reason = str(getattr(blacklist_entry, "reason", None) or "").strip()
+
+            if reason:
+                text += f"\nReason: {reason[:500]}"
+
+            await _reply(interaction, text)
+            return
+
+        max_open = int(getattr(settings, "max_open_per_user", None) or 1)
+        open_tickets = await asyncio.to_thread(
+            db.list_open_tickets_for_user, guild.id, opener.id
+        )
+        existing_open = []
+
+        for open_ticket in open_tickets:
+            existing_channel = _get_guild_channel(guild, open_ticket.channel_id)
+
+            if existing_channel is not None:
+                existing_open.append((open_ticket, existing_channel))
+
+        if len(existing_open) >= max_open:
+            lines = []
+
+            for open_ticket, existing_channel in existing_open:
+                mention = getattr(
+                    existing_channel,
+                    "mention",
+                    f"<#{open_ticket.channel_id}>",
+                )
+                jump_url = getattr(existing_channel, "jump_url", None) or (
+                    f"https://discord.com/channels/{guild.id}/"
+                    f"{open_ticket.channel_id}"
+                )
+                lines.append(f"• {mention} - {jump_url}")
+
+            limit_word = "ticket" if max_open == 1 else "tickets"
+            await _reply(
+                interaction,
+                f"❌ You can have at most {max_open} open {limit_word} at a "
+                "time. You already have open ticket(s):\n" + "\n".join(lines),
             )
             return
 
@@ -578,52 +748,51 @@ class TicketPanelView(discord.ui.View):
         )
 
 
-class TicketControlView(discord.ui.View):
-    """Persistent close/delete controls posted inside a ticket channel."""
+class TicketCloseConfirmView(discord.ui.View):
+    """Ephemeral confirmation for closing a ticket from its control message."""
 
-    def __init__(self, ticket_id, bot=None):
-        super().__init__(timeout=None)
+    def __init__(
+        self,
+        ticket_id,
+        *,
+        control_message=None,
+        control_embed=None,
+        control_view=None,
+        bot=None,
+    ):
+        super().__init__(timeout=120)
         self.ticket_id = int(ticket_id)
+        self.control_message = control_message
+        self.control_embed = control_embed
+        self.control_view = control_view
         self.bot = bot
-        self.close_button = discord.ui.Button(
-            label="Close Ticket",
-            style=discord.ButtonStyle.danger,
-            custom_id=f"ticket_close:{self.ticket_id}",
+        self.confirm_button = discord.ui.Button(
+            label="Confirm Close", style=discord.ButtonStyle.danger
         )
-        self.close_button.callback = self._close_callback
-        self.add_item(self.close_button)
-        self.delete_button = discord.ui.Button(
-            label="Delete Ticket",
-            style=discord.ButtonStyle.secondary,
-            custom_id=f"ticket_delete:{self.ticket_id}",
+        self.confirm_button.callback = self._confirm_callback
+        self.add_item(self.confirm_button)
+        self.cancel_button = discord.ui.Button(
+            label="Cancel", style=discord.ButtonStyle.secondary
         )
-        self.delete_button.callback = self._delete_callback
-        self.add_item(self.delete_button)
+        self.cancel_button.callback = self._cancel_callback
+        self.add_item(self.cancel_button)
 
     def _resolve_bot(self, interaction):
         return self.bot or getattr(interaction, "client", None)
 
-    async def _load_ticket(self, interaction):
+    async def _confirm_callback(self, interaction):
         guild = getattr(interaction, "guild", None)
         ticket = await asyncio.to_thread(db.get_ticket, self.ticket_id)
 
         if ticket is None:
-            await _reply(interaction, "❌ Ticket not found.")
-            return None, None
+            await _edit_ephemeral(interaction, "❌ Ticket not found.")
+            return
 
         if guild is None or ticket.guild_id != guild.id:
-            await _reply(
+            await _edit_ephemeral(
                 interaction,
                 "❌ This ticket control does not belong to this server.",
             )
-            return None, None
-
-        return guild, ticket
-
-    async def _close_callback(self, interaction):
-        guild, ticket = await self._load_ticket(interaction)
-
-        if ticket is None:
             return
 
         actor = interaction.user
@@ -635,7 +804,7 @@ class TicketControlView(discord.ui.View):
         is_staff = _has_permission(actor, "manage_channels")
 
         if not (is_opener or is_support or is_staff):
-            await _reply(
+            await _edit_ephemeral(
                 interaction,
                 "❌ Only the ticket opener or support staff can close this "
                 "ticket.",
@@ -643,7 +812,9 @@ class TicketControlView(discord.ui.View):
             return
 
         if ticket.status == "closed":
-            await _reply(interaction, "ℹ️ This ticket is already closed.")
+            await _edit_ephemeral(
+                interaction, "ℹ️ This ticket is already closed."
+            )
             return
 
         closed = await asyncio.to_thread(
@@ -651,7 +822,9 @@ class TicketControlView(discord.ui.View):
         )
 
         if not closed:
-            await _reply(interaction, "ℹ️ This ticket is already closed.")
+            await _edit_ephemeral(
+                interaction, "ℹ️ This ticket is already closed."
+            )
             return
 
         bot = self._resolve_bot(interaction)
@@ -674,7 +847,11 @@ class TicketControlView(discord.ui.View):
                             f"({actor.id})"
                         )[:512],
                     )
-                except (discord.Forbidden, discord.NotFound, discord.HTTPException) as error:
+                except (
+                    discord.Forbidden,
+                    discord.NotFound,
+                    discord.HTTPException,
+                ) as error:
                     logger.warning(
                         "Could not update ticket channel overwrites for "
                         "ticket %s: %s",
@@ -682,27 +859,60 @@ class TicketControlView(discord.ui.View):
                         type(error).__name__,
                     )
 
-        self.close_button.disabled = True
-        closed_embed = discord.Embed(
-            title=f"Ticket #{ticket.ticket_number:04d} Closed",
-            description=(
-                f"This ticket was closed by "
-                f"{getattr(actor, 'mention', actor)}. The opener can no "
-                "longer send messages in this channel."
-            ),
-            color=discord.Color.dark_grey(),
-            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        updated_ticket = await asyncio.to_thread(
+            db.get_ticket, ticket.ticket_id
         )
 
-        try:
-            await _edit_message(interaction, embed=closed_embed, view=self)
-        except (discord.Forbidden, discord.HTTPException) as error:
-            logger.warning(
-                "Could not update closed ticket message for ticket %s: %s",
-                ticket.ticket_id,
-                type(error).__name__,
+        if updated_ticket is not None:
+            ticket = updated_ticket
+
+        new_view = TicketControlView(
+            ticket.ticket_id,
+            bot=bot,
+            status="closed",
+            claimed_by=ticket.claimed_by,
+        )
+        closed_embed = _ticket_control_embed(
+            ticket, self.control_embed, actor=actor
+        )
+        original_updated = False
+
+        if self.control_message is not None:
+            editor = getattr(self.control_message, "edit", None)
+
+            if callable(editor):
+                try:
+                    await editor(embed=closed_embed, view=new_view)
+                    original_updated = True
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                ) as error:
+                    logger.warning(
+                        "Could not update original ticket control message "
+                        "for ticket %s: %s",
+                        ticket.ticket_id,
+                        type(error).__name__,
+                    )
+            else:
+                logger.warning(
+                    "Original ticket control message for ticket %s cannot "
+                    "be edited",
+                    ticket.ticket_id,
+                )
+
+        _install_control_view(bot, new_view, old_view=self.control_view)
+
+        if original_updated:
+            message = f"✅ Ticket #{ticket.ticket_number:04d} is now closed."
+        else:
+            message = (
+                f"✅ Ticket #{ticket.ticket_number:04d} is now closed. The "
+                "original control message could not be updated."
             )
-            await _safe_followup(interaction, "✅ Ticket closed.")
+
+        await _edit_ephemeral(interaction, message)
 
         opener = _get_guild_member(guild, ticket.opener_id)
         await _send_ticket_log(
@@ -715,6 +925,365 @@ class TicketControlView(discord.ui.View):
             ticket_number=ticket.ticket_number,
             channel=channel,
             details=f"Closed by {getattr(actor, 'display_name', actor)}",
+        )
+
+    async def _cancel_callback(self, interaction):
+        await _edit_ephemeral(
+            interaction, "Close cancelled. This ticket is still open."
+        )
+
+
+class TicketControlView(discord.ui.View):
+    """Persistent close/reopen, claim, and delete controls inside a ticket."""
+
+    def __init__(
+        self, ticket_id, bot=None, *, status="open", claimed_by=None
+    ):
+        super().__init__(timeout=None)
+        self.ticket_id = int(ticket_id)
+        self.bot = bot
+        self.status = "closed" if status == "closed" else "open"
+        self.claimed_by = (
+            int(claimed_by) if claimed_by is not None else None
+        )
+
+        if self.status == "closed":
+            self.close_button = discord.ui.Button(
+                label="Reopen Ticket",
+                style=discord.ButtonStyle.success,
+                custom_id=f"ticket_reopen:{self.ticket_id}",
+            )
+            self.close_button.callback = self._reopen_callback
+        else:
+            self.close_button = discord.ui.Button(
+                label="Close Ticket",
+                style=discord.ButtonStyle.danger,
+                custom_id=f"ticket_close:{self.ticket_id}",
+            )
+            self.close_button.callback = self._close_callback
+
+        self.add_item(self.close_button)
+        self.claim_button = discord.ui.Button(
+            label="Unclaim" if self.claimed_by is not None else "Claim",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"ticket_claim:{self.ticket_id}",
+        )
+        self.claim_button.callback = self._claim_callback
+        self.add_item(self.claim_button)
+        self.delete_button = discord.ui.Button(
+            label="Delete Ticket",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"ticket_delete:{self.ticket_id}",
+        )
+        self.delete_button.callback = self._delete_callback
+        self.add_item(self.delete_button)
+
+    def _resolve_bot(self, interaction):
+        return self.bot or getattr(interaction, "client", None)
+
+    def _state_view(self, *, status, claimed_by):
+        return TicketControlView(
+            self.ticket_id,
+            bot=self.bot,
+            status=status,
+            claimed_by=claimed_by,
+        )
+
+    async def _load_ticket(self, interaction):
+        guild = getattr(interaction, "guild", None)
+        ticket = await asyncio.to_thread(db.get_ticket, self.ticket_id)
+
+        if ticket is None:
+            await _reply(interaction, "❌ Ticket not found.")
+            return None, None
+
+        if guild is None or ticket.guild_id != guild.id:
+            await _reply(
+                interaction,
+                "❌ This ticket control does not belong to this server.",
+            )
+            return None, None
+
+        return guild, ticket
+
+    async def _load_context(self, interaction):
+        guild, ticket = await self._load_ticket(interaction)
+
+        if ticket is None:
+            return None, None, None
+
+        settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+        return guild, ticket, settings
+
+    async def _close_callback(self, interaction):
+        guild, ticket, settings = await self._load_context(interaction)
+
+        if ticket is None:
+            return
+
+        actor = interaction.user
+        is_opener = actor.id == ticket.opener_id
+        is_support = settings is not None and _has_role(
+            actor, settings.support_role_id
+        )
+        is_staff = _has_permission(actor, "manage_channels")
+
+        if not (is_opener or is_support or is_staff):
+            await _reply(
+                interaction,
+                "❌ Only the ticket opener or support staff can close this "
+                "ticket.",
+            )
+            return
+
+        if ticket.status == "closed":
+            await _reply(interaction, "ℹ️ This ticket is already closed.")
+            return
+
+        control_message = getattr(interaction, "message", None)
+        confirm_view = TicketCloseConfirmView(
+            ticket.ticket_id,
+            control_message=control_message,
+            control_embed=_embed_from_message(control_message),
+            control_view=self,
+            bot=self._resolve_bot(interaction),
+        )
+        await _reply(
+            interaction,
+            f"Close ticket #{ticket.ticket_number:04d}? The opener will no "
+            "longer be able to send messages.",
+            view=confirm_view,
+        )
+
+    async def _claim_callback(self, interaction):
+        guild, ticket, settings = await self._load_context(interaction)
+
+        if ticket is None:
+            return
+
+        actor = interaction.user
+
+        if not _is_ticket_staff(actor, settings):
+            await _reply(
+                interaction,
+                "❌ Only support staff can claim or unclaim tickets.",
+            )
+            return
+
+        bot = self._resolve_bot(interaction)
+        action = None
+
+        if ticket.claimed_by is None:
+            claimed = await asyncio.to_thread(
+                db.claim_ticket, ticket.ticket_id, actor.id
+            )
+
+            if claimed:
+                action = "claimed"
+            else:
+                current = await asyncio.to_thread(
+                    db.get_ticket, ticket.ticket_id
+                )
+
+                if current is None:
+                    await _reply(interaction, "❌ Ticket not found.")
+                    return
+
+                if current.claimed_by is not None:
+                    await _reply(
+                        interaction,
+                        "❌ This ticket is already claimed by "
+                        f"<@{int(current.claimed_by)}>.",
+                    )
+                    return
+
+                await _reply(
+                    interaction,
+                    "❌ Could not update the ticket claim. Please try again.",
+                )
+                return
+        else:
+            can_unclaim = actor.id == ticket.claimed_by or _has_permission(
+                actor, "manage_channels"
+            )
+
+            if not can_unclaim:
+                await _reply(
+                    interaction,
+                    "❌ This ticket is already claimed by "
+                    f"<@{int(ticket.claimed_by)}>.",
+                )
+                return
+
+            unclaimed = await asyncio.to_thread(
+                db.unclaim_ticket, ticket.ticket_id
+            )
+
+            if unclaimed:
+                action = "unclaimed"
+            else:
+                current = await asyncio.to_thread(
+                    db.get_ticket, ticket.ticket_id
+                )
+
+                if current is not None and current.claimed_by is not None:
+                    await _reply(
+                        interaction,
+                        "❌ This ticket is already claimed by "
+                        f"<@{int(current.claimed_by)}>.",
+                    )
+                else:
+                    await _reply(
+                        interaction, "ℹ️ This ticket is already unclaimed."
+                    )
+                return
+
+        current = await asyncio.to_thread(db.get_ticket, ticket.ticket_id)
+
+        if current is None:
+            await _reply(interaction, "❌ Ticket not found.")
+            return
+
+        new_view = self._state_view(
+            status=current.status, claimed_by=current.claimed_by
+        )
+        embed = _ticket_control_embed(
+            current, _embed_from_message(getattr(interaction, "message", None))
+        )
+
+        try:
+            await interaction.response.edit_message(embed=embed, view=new_view)
+        except (discord.Forbidden, discord.HTTPException) as error:
+            logger.warning(
+                "Could not update ticket control message for claim on "
+                "ticket %s: %s",
+                current.ticket_id,
+                type(error).__name__,
+            )
+            await _safe_followup(interaction, "✅ Ticket claim updated.")
+
+        _install_control_view(bot, new_view, old_view=self)
+
+        action_title = (
+            "Ticket claimed" if action == "claimed" else "Ticket unclaimed"
+        )
+        details = (
+            f"Claimed by {getattr(actor, 'display_name', actor)}"
+            if action == "claimed"
+            else f"Unclaimed by {getattr(actor, 'display_name', actor)}"
+        )
+        await _send_ticket_log(
+            guild,
+            bot,
+            settings.log_channel_id if settings is not None else None,
+            action_title,
+            actor=actor,
+            target=_get_guild_member(guild, current.opener_id),
+            ticket_number=current.ticket_number,
+            channel=_ticket_channel(interaction, guild, bot, current),
+            details=details,
+        )
+
+    async def _reopen_callback(self, interaction):
+        guild, ticket, settings = await self._load_context(interaction)
+
+        if ticket is None:
+            return
+
+        actor = interaction.user
+
+        if not _is_ticket_staff(actor, settings):
+            await _reply(
+                interaction, "❌ Only support staff can reopen tickets."
+            )
+            return
+
+        if ticket.status != "closed":
+            await _reply(interaction, "ℹ️ This ticket is already open.")
+            return
+
+        reopened = await asyncio.to_thread(db.reopen_ticket, ticket.ticket_id)
+
+        if not reopened:
+            current = await asyncio.to_thread(db.get_ticket, ticket.ticket_id)
+
+            if current is not None and current.status == "open":
+                await _reply(interaction, "ℹ️ This ticket is already open.")
+            else:
+                await _reply(
+                    interaction,
+                    "❌ Could not reopen this ticket. Please try again.",
+                )
+            return
+
+        bot = self._resolve_bot(interaction)
+        channel = _ticket_channel(interaction, guild, bot, ticket)
+
+        if channel is not None:
+            opener = _get_guild_member(guild, ticket.opener_id)
+
+            if opener is not None:
+                try:
+                    await channel.set_permissions(
+                        opener,
+                        view_channel=True,
+                        send_messages=True,
+                        read_message_history=True,
+                        attach_files=True,
+                        reason=(
+                            f"Ticket reopened by "
+                            f"{getattr(actor, 'display_name', actor)} "
+                            f"({actor.id})"
+                        )[:512],
+                    )
+                except (
+                    discord.Forbidden,
+                    discord.NotFound,
+                    discord.HTTPException,
+                ) as error:
+                    logger.warning(
+                        "Could not restore ticket channel overwrites for "
+                        "ticket %s: %s",
+                        ticket.ticket_id,
+                        type(error).__name__,
+                    )
+
+        current = await asyncio.to_thread(db.get_ticket, ticket.ticket_id)
+
+        if current is None:
+            await _reply(interaction, "❌ Ticket not found.")
+            return
+
+        new_view = self._state_view(
+            status=current.status, claimed_by=current.claimed_by
+        )
+        embed = _ticket_control_embed(
+            current, _embed_from_message(getattr(interaction, "message", None))
+        )
+
+        try:
+            await interaction.response.edit_message(embed=embed, view=new_view)
+        except (discord.Forbidden, discord.HTTPException) as error:
+            logger.warning(
+                "Could not update ticket control message for reopen on "
+                "ticket %s: %s",
+                current.ticket_id,
+                type(error).__name__,
+            )
+            await _safe_followup(interaction, "✅ Ticket reopened.")
+
+        _install_control_view(bot, new_view, old_view=self)
+
+        await _send_ticket_log(
+            guild,
+            bot,
+            settings.log_channel_id if settings is not None else None,
+            "Ticket reopened",
+            actor=actor,
+            target=_get_guild_member(guild, current.opener_id),
+            ticket_number=current.ticket_number,
+            channel=channel,
+            details=f"Reopened by {getattr(actor, 'display_name', actor)}",
         )
 
     async def _delete_callback(self, interaction):
@@ -801,6 +1370,30 @@ class TicketControlView(discord.ui.View):
         unregister_ticket_control_view(bot, ticket.ticket_id)
 
 
+def _install_control_view(bot, view, *, old_view=None):
+    if bot is None:
+        return view
+
+    cache = _view_cache(bot, "_ticket_control_views")
+    cache[view.ticket_id] = view
+
+    if old_view is not None and old_view is not view:
+        try:
+            old_view.stop()
+        except Exception:
+            logger.debug(
+                "Could not stop previous ticket control view %s",
+                view.ticket_id,
+            )
+
+    add_view = getattr(bot, "add_view", None)
+
+    if callable(add_view):
+        add_view(view)
+
+    return view
+
+
 def register_ticket_panel_view(bot, panel, *, view=None):
     if bot is None:
         return None
@@ -839,7 +1432,12 @@ def register_ticket_control_view(bot, ticket, *, view=None):
         return existing
 
     if view is None:
-        view = TicketControlView(ticket.ticket_id, bot=bot)
+        view = TicketControlView(
+            ticket.ticket_id,
+            bot=bot,
+            status=getattr(ticket, "status", "open"),
+            claimed_by=getattr(ticket, "claimed_by", None),
+        )
 
     cache[ticket.ticket_id] = view
     add_view = getattr(bot, "add_view", None)
@@ -904,16 +1502,56 @@ async def register_ticket_views(bot):
 
 
 class TicketsCog(commands.Cog):
-    """Ticket setup, panel posting, and persistent ticket controls."""
+    """Ticket setup, panel posting, staff controls, and blacklist commands."""
 
     ticket_group = app_commands.Group(
         name="ticket",
         description="Configure and manage support tickets.",
         guild_only=True,
     )
+    blacklist_group = app_commands.Group(
+        name="blacklist",
+        description="Manage users blocked from opening tickets.",
+        parent=ticket_group,
+    )
 
     def __init__(self, bot):
         self.bot = bot
+
+    async def _ticket_command_context(self, interaction):
+        guild = getattr(interaction, "guild", None)
+        channel = getattr(interaction, "channel", None)
+
+        if guild is None or channel is None:
+            await _reply(
+                interaction,
+                "❌ This command can only be used inside a ticket channel.",
+            )
+            return None
+
+        ticket = await asyncio.to_thread(
+            db.get_ticket_by_channel, getattr(channel, "id", None)
+        )
+
+        if ticket is None or ticket.guild_id != guild.id:
+            await _reply(
+                interaction,
+                "❌ This command can only be used inside a tracked ticket "
+                "channel.",
+            )
+            return None
+
+        settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+
+        if not _is_ticket_staff(interaction.user, settings):
+            await _reply(
+                interaction,
+                "❌ You need the support role or **Manage Channels** to "
+                "manage this ticket.",
+            )
+            return None
+
+        return channel, ticket, settings
 
     @ticket_group.command(
         name="setup", description="Configure the ticket category and support role."
@@ -924,6 +1562,7 @@ class TicketsCog(commands.Cog):
         category="Category where private ticket channels are created.",
         support_role="Role that can see and manage every ticket.",
         log_channel="Optional channel for ticket creation and deletion logs.",
+        max_open_per_user="Maximum open tickets per user (1-10, default 1).",
     )
     async def setup(
         self,
@@ -931,9 +1570,19 @@ class TicketsCog(commands.Cog):
         category: discord.CategoryChannel,
         support_role: discord.Role,
         log_channel: Optional[discord.TextChannel] = None,
+        max_open_per_user: Optional[app_commands.Range[int, 1, 10]] = None,
     ):
         guild = interaction.guild
         me = getattr(guild, "me", None)
+
+        if max_open_per_user is not None and not (
+            1 <= int(max_open_per_user) <= 10
+        ):
+            await _reply(
+                interaction,
+                "❌ Max open tickets per user must be between 1 and 10.",
+            )
+            return
 
         if me is None:
             await _reply(
@@ -967,11 +1616,23 @@ class TicketsCog(commands.Cog):
                 )
                 return
 
+        existing = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+
+        if max_open_per_user is None:
+            resolved_max_open = (
+                int(existing.max_open_per_user or 1)
+                if existing is not None
+                else 1
+            )
+        else:
+            resolved_max_open = int(max_open_per_user)
+
         settings = db.TicketSettings(
             guild_id=guild.id,
             category_id=category.id,
             support_role_id=support_role.id,
             log_channel_id=getattr(log_channel, "id", None),
+            max_open_per_user=resolved_max_open,
         )
         await asyncio.to_thread(db.save_ticket_settings, settings)
         log_text = (
@@ -983,7 +1644,8 @@ class TicketsCog(commands.Cog):
             interaction,
             f"✅ Ticket settings saved. Category: "
             f"**{getattr(category, 'name', category.id)}**; support role: "
-            f"{getattr(support_role, 'mention', support_role)}.{log_text}",
+            f"{getattr(support_role, 'mention', support_role)}; max open "
+            f"tickets per user: **{resolved_max_open}**.{log_text}",
         )
 
     @ticket_group.command(
@@ -1106,6 +1768,374 @@ class TicketsCog(commands.Cog):
             interaction,
             f"✅ Ticket panel posted in {mention}. [Jump to panel]({jump_url})",
         )
+
+    @ticket_group.command(
+        name="add", description="Add a member to the current ticket channel."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @app_commands.describe(user="Member to add to this ticket channel.")
+    async def add(self, interaction: discord.Interaction, user: discord.Member):
+        context = await self._ticket_command_context(interaction)
+
+        if context is None:
+            return
+
+        channel, ticket, settings = context
+        guild = interaction.guild
+        actor = interaction.user
+        mention = getattr(user, "mention", f"<@{getattr(user, 'id', 'unknown')}>")
+
+        try:
+            await channel.set_permissions(
+                user,
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                attach_files=True,
+                reason=(
+                    f"Added to ticket by "
+                    f"{getattr(actor, 'display_name', actor)} "
+                    f"({getattr(actor, 'id', 'unknown')})"
+                )[:512],
+            )
+        except (discord.Forbidden, discord.HTTPException) as error:
+            logger.warning(
+                "Could not add user %s to ticket %s: %s",
+                getattr(user, "id", None),
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+            await _reply(
+                interaction,
+                "❌ I could not add that member to this ticket. Check my "
+                "Manage Channels permission.",
+            )
+            return
+
+        actor_mention = getattr(actor, "mention", actor)
+        notice = f"✅ {mention} was added to this ticket by {actor_mention}."
+
+        try:
+            await channel.send(
+                notice,
+                allowed_mentions=discord.AllowedMentions(
+                    users=[user], roles=[], everyone=False
+                ),
+            )
+        except (discord.Forbidden, discord.HTTPException) as error:
+            logger.warning(
+                "Could not post add notice in ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+
+        await _reply(interaction, notice)
+        await _send_ticket_log(
+            guild,
+            self.bot,
+            settings.log_channel_id if settings is not None else None,
+            "Ticket user added",
+            actor=actor,
+            target=user,
+            target_label="User",
+            ticket_number=ticket.ticket_number,
+            channel=channel,
+            details=f"Added {mention} to the ticket.",
+        )
+
+    @ticket_group.command(
+        name="remove", description="Remove a member from the current ticket channel."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @app_commands.describe(user="Member whose explicit ticket access is removed.")
+    async def remove(
+        self, interaction: discord.Interaction, user: discord.Member
+    ):
+        context = await self._ticket_command_context(interaction)
+
+        if context is None:
+            return
+
+        channel, ticket, settings = context
+        guild = interaction.guild
+        actor = interaction.user
+
+        if getattr(user, "id", None) == ticket.opener_id:
+            await _reply(
+                interaction,
+                "❌ You cannot remove the ticket opener from their own ticket.",
+            )
+            return
+
+        client = getattr(interaction, "client", None)
+        bot_user = getattr(client, "user", None) or getattr(
+            self.bot, "user", None
+        )
+        guild_me = getattr(guild, "me", None)
+        bot_ids = {
+            getattr(bot_user, "id", None),
+            getattr(guild_me, "id", None),
+        }
+
+        if getattr(user, "id", None) in bot_ids:
+            await _reply(
+                interaction,
+                "❌ You cannot remove the bot from a ticket channel.",
+            )
+            return
+
+        try:
+            await channel.set_permissions(
+                user,
+                overwrite=None,
+                reason=(
+                    f"Removed from ticket by "
+                    f"{getattr(actor, 'display_name', actor)} "
+                    f"({getattr(actor, 'id', 'unknown')})"
+                )[:512],
+            )
+        except (discord.Forbidden, discord.HTTPException) as error:
+            logger.warning(
+                "Could not remove user %s from ticket %s: %s",
+                getattr(user, "id", None),
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+            await _reply(
+                interaction,
+                "❌ I could not remove that member from this ticket. Check my "
+                "Manage Channels permission.",
+            )
+            return
+
+        mention = getattr(user, "mention", f"<@{getattr(user, 'id', 'unknown')}>")
+        actor_mention = getattr(actor, "mention", actor)
+        keeps_support_access = (
+            settings is not None
+            and settings.support_role_id is not None
+            and _has_role(user, settings.support_role_id)
+        )
+        suffix = (
+            " Their support role access remains unchanged."
+            if keeps_support_access
+            else ""
+        )
+        notice = (
+            f"✅ {mention} was removed from this ticket by "
+            f"{actor_mention}.{suffix}"
+        )
+
+        try:
+            await channel.send(
+                notice,
+                allowed_mentions=discord.AllowedMentions(
+                    users=[user], roles=[], everyone=False
+                ),
+            )
+        except (discord.Forbidden, discord.HTTPException) as error:
+            logger.warning(
+                "Could not post remove notice in ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+
+        await _reply(interaction, notice)
+        await _send_ticket_log(
+            guild,
+            self.bot,
+            settings.log_channel_id if settings is not None else None,
+            "Ticket user removed",
+            actor=actor,
+            target=user,
+            target_label="User",
+            ticket_number=ticket.ticket_number,
+            channel=channel,
+            details=(
+                f"Removed {mention} from the ticket."
+                + (" Support role access kept." if keeps_support_access else "")
+            ),
+        )
+
+    @ticket_group.command(
+        name="rename", description="Rename the current ticket channel."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @app_commands.describe(name="New ticket channel name (sanitized to a slug).")
+    async def rename(self, interaction: discord.Interaction, name: str):
+        context = await self._ticket_command_context(interaction)
+
+        if context is None:
+            return
+
+        channel, ticket, settings = context
+        guild = interaction.guild
+        actor = interaction.user
+        slug = _ticket_name_slug(name)
+
+        if not slug:
+            await _reply(
+                interaction,
+                "❌ Ticket name must contain at least one letter or number "
+                "after sanitizing.",
+            )
+            return
+
+        old_name = getattr(channel, "name", None)
+
+        if slug == old_name:
+            await _reply(
+                interaction,
+                f"ℹ️ This ticket channel is already named `{slug}`.",
+            )
+            return
+
+        try:
+            await channel.edit(
+                name=slug,
+                reason=(
+                    f"Ticket renamed by "
+                    f"{getattr(actor, 'display_name', actor)} "
+                    f"({getattr(actor, 'id', 'unknown')})"
+                )[:512],
+            )
+        except (discord.HTTPException, discord.RateLimited) as error:
+            logger.warning(
+                "Could not rename ticket channel for ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+            await _reply(
+                interaction,
+                "❌ Discord could not rename this ticket channel. It may be "
+                "rate limited, or I may lack Manage Channels permission.",
+            )
+            return
+
+        await _reply(
+            interaction, f"✅ Ticket channel renamed to `{slug}`."
+        )
+        await _send_ticket_log(
+            guild,
+            self.bot,
+            settings.log_channel_id if settings is not None else None,
+            "Ticket renamed",
+            actor=actor,
+            target=_get_guild_member(guild, ticket.opener_id),
+            ticket_number=ticket.ticket_number,
+            channel=channel,
+            details=f"Renamed {old_name or 'channel'} to {slug}",
+        )
+
+    @blacklist_group.command(
+        name="add", description="Blacklist a user from opening tickets."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        user="User who may no longer open tickets.",
+        reason="Optional reason shown when the user tries to open a ticket.",
+    )
+    async def blacklist_add(
+        self,
+        interaction: discord.Interaction,
+        user: discord.User,
+        reason: Optional[str] = None,
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        cleaned_reason = str(reason).strip() if reason is not None else None
+
+        if not cleaned_reason:
+            cleaned_reason = None
+
+        await asyncio.to_thread(
+            db.add_ticket_blacklist,
+            guild.id,
+            user.id,
+            cleaned_reason,
+            getattr(interaction.user, "id", None),
+        )
+        mention = getattr(user, "mention", f"<@{user.id}>")
+        text = f"✅ {mention} is now blacklisted from opening tickets."
+
+        if cleaned_reason:
+            text += f" Reason: {cleaned_reason[:500]}"
+
+        await _reply(interaction, text)
+
+    @blacklist_group.command(
+        name="remove", description="Remove a user from the ticket blacklist."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(user="User to remove from the ticket blacklist.")
+    async def blacklist_remove(
+        self, interaction: discord.Interaction, user: discord.User
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        removed = await asyncio.to_thread(
+            db.remove_ticket_blacklist, guild.id, user.id
+        )
+        mention = getattr(user, "mention", f"<@{user.id}>")
+
+        if removed:
+            await _reply(
+                interaction,
+                f"✅ {mention} was removed from the ticket blacklist.",
+            )
+        else:
+            await _reply(
+                interaction, f"ℹ️ {mention} is not on the ticket blacklist."
+            )
+
+    @blacklist_group.command(
+        name="list", description="List users blacklisted from opening tickets."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    async def blacklist_list(self, interaction: discord.Interaction):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        entries = await asyncio.to_thread(db.list_ticket_blacklist, guild.id)
+
+        if not entries:
+            await _reply(
+                interaction, "✅ No users are blacklisted in this server."
+            )
+            return
+
+        embeds = _blacklist_embed_pages(entries)
+        await _reply(interaction, embed=embeds[0])
+
+        for embed in embeds[1:]:
+            try:
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            except (discord.Forbidden, discord.HTTPException) as error:
+                logger.warning(
+                    "Could not send blacklist page for guild %s: %s",
+                    guild.id,
+                    type(error).__name__,
+                )
+                break
 
 
 async def setup(bot):

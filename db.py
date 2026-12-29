@@ -1285,9 +1285,19 @@ def _init_db_sync():
             support_role_id INTEGER,
             log_channel_id INTEGER,
             ticket_counter INTEGER NOT NULL DEFAULT 0,
+            max_open_per_user INTEGER DEFAULT 1,
             updated_at TEXT NOT NULL
         )
     """)
+
+    cursor.execute("PRAGMA table_info(ticket_settings)")
+    ticket_settings_columns = {row[1] for row in cursor.fetchall()}
+
+    if "max_open_per_user" not in ticket_settings_columns:
+        cursor.execute(
+            "ALTER TABLE ticket_settings ADD COLUMN "
+            "max_open_per_user INTEGER DEFAULT 1"
+        )
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS ticket_panels (
@@ -1319,13 +1329,40 @@ def _init_db_sync():
                 CHECK (status IN ('open', 'closed')),
             created_at TEXT NOT NULL,
             closed_at TEXT,
-            closed_by INTEGER
+            closed_by INTEGER,
+            claimed_by INTEGER,
+            claimed_at TEXT
         )
     """)
+
+    cursor.execute("PRAGMA table_info(tickets)")
+    ticket_columns = {row[1] for row in cursor.fetchall()}
+
+    if "claimed_by" not in ticket_columns:
+        cursor.execute(
+            "ALTER TABLE tickets ADD COLUMN claimed_by INTEGER"
+        )
+
+    if "claimed_at" not in ticket_columns:
+        cursor.execute(
+            "ALTER TABLE tickets ADD COLUMN claimed_at TEXT"
+        )
+
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_tickets_guild_status "
         "ON tickets(guild_id, status)"
     )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS ticket_blacklist (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            reason TEXT,
+            added_by INTEGER,
+            added_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, user_id)
+        )
+    """)
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
@@ -3075,6 +3112,7 @@ class TicketSettings:
     support_role_id: int = None
     log_channel_id: int = None
     ticket_counter: int = 0
+    max_open_per_user: int = 1
     updated_at: str = None
 
 
@@ -3103,6 +3141,17 @@ class Ticket:
     created_at: str
     closed_at: str = None
     closed_by: int = None
+    claimed_by: int = None
+    claimed_at: str = None
+
+
+@dataclass(frozen=True)
+class TicketBlacklistEntry:
+    guild_id: int
+    user_id: int
+    reason: str
+    added_by: int
+    added_at: str
 
 
 def _ticket_now():
@@ -3113,7 +3162,7 @@ def get_ticket_settings(guild_id):
     conn = db_connect()
     row = conn.execute(
         "SELECT category_id, support_role_id, log_channel_id, ticket_counter, "
-        "updated_at FROM ticket_settings WHERE guild_id = ?",
+        "max_open_per_user, updated_at FROM ticket_settings WHERE guild_id = ?",
         (guild_id,),
     ).fetchone()
     conn.close()
@@ -3127,30 +3176,35 @@ def get_ticket_settings(guild_id):
         support_role_id=row[1],
         log_channel_id=row[2],
         ticket_counter=int(row[3] or 0),
-        updated_at=row[4],
+        max_open_per_user=int(row[4] or 1),
+        updated_at=row[5],
     )
 
 
 def save_ticket_settings(settings):
     """Store ticket setup without changing the existing ticket counter."""
     conn = db_connect()
+    max_open = int(getattr(settings, "max_open_per_user", None) or 1)
 
     try:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "INSERT INTO ticket_settings "
             "(guild_id, category_id, support_role_id, log_channel_id, "
-            "ticket_counter, updated_at) VALUES (?, ?, ?, ?, 0, ?) "
+            "ticket_counter, max_open_per_user, updated_at) "
+            "VALUES (?, ?, ?, ?, 0, ?, ?) "
             "ON CONFLICT(guild_id) DO UPDATE SET "
             "category_id = excluded.category_id, "
             "support_role_id = excluded.support_role_id, "
             "log_channel_id = excluded.log_channel_id, "
+            "max_open_per_user = excluded.max_open_per_user, "
             "updated_at = excluded.updated_at",
             (
                 settings.guild_id,
                 settings.category_id,
                 settings.support_role_id,
                 settings.log_channel_id,
+                max_open,
                 _ticket_now(),
             ),
         )
@@ -3337,12 +3391,15 @@ def _ticket_from_row(row):
         created_at=row[7],
         closed_at=row[8],
         closed_by=row[9],
+        claimed_by=row[10],
+        claimed_at=row[11],
     )
 
 
 _TICKET_SELECT = (
     "SELECT ticket_id, guild_id, ticket_number, channel_id, panel_id, "
-    "opener_id, status, created_at, closed_at, closed_by FROM tickets"
+    "opener_id, status, created_at, closed_at, closed_by, claimed_by, "
+    "claimed_at FROM tickets"
 )
 
 
@@ -3422,3 +3479,123 @@ def close_ticket(ticket_id, closed_by=None):
 
 def mark_ticket_closed(ticket_id, closed_by=None):
     return close_ticket(ticket_id, closed_by)
+
+
+def reopen_ticket(ticket_id):
+    """Reopen a closed ticket and clear its close metadata."""
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE tickets SET status = 'open', closed_at = NULL, "
+        "closed_by = NULL WHERE ticket_id = ? AND status = 'closed'",
+        (ticket_id,),
+    )
+    conn.commit()
+    reopened = cursor.rowcount == 1
+    conn.close()
+    return reopened
+
+
+def claim_ticket(ticket_id, user_id):
+    """Claim an unclaimed ticket; False when missing or already claimed."""
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE tickets SET claimed_by = ?, claimed_at = ? "
+        "WHERE ticket_id = ? AND claimed_by IS NULL",
+        (user_id, _ticket_now(), ticket_id),
+    )
+    conn.commit()
+    claimed = cursor.rowcount == 1
+    conn.close()
+    return claimed
+
+
+def unclaim_ticket(ticket_id):
+    """Clear the current claim; False when missing or unclaimed."""
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE tickets SET claimed_by = NULL, claimed_at = NULL "
+        "WHERE ticket_id = ? AND claimed_by IS NOT NULL",
+        (ticket_id,),
+    )
+    conn.commit()
+    unclaimed = cursor.rowcount == 1
+    conn.close()
+    return unclaimed
+
+
+def list_open_tickets_for_user(guild_id, opener_id):
+    """List a user's open tickets in one guild, oldest first."""
+    conn = db_connect()
+    rows = conn.execute(
+        f"{_TICKET_SELECT} WHERE guild_id = ? AND opener_id = ? "
+        "AND status = 'open' ORDER BY ticket_id ASC",
+        (guild_id, opener_id),
+    ).fetchall()
+    conn.close()
+    return [_ticket_from_row(row) for row in rows]
+
+
+def _ticket_blacklist_from_row(row):
+    return TicketBlacklistEntry(
+        guild_id=row[0],
+        user_id=row[1],
+        reason=row[2],
+        added_by=row[3],
+        added_at=row[4],
+    )
+
+
+def add_ticket_blacklist(guild_id, user_id, reason=None, added_by=None):
+    """Add or update a blacklist entry for a guild user."""
+    conn = db_connect()
+    conn.execute(
+        "INSERT INTO ticket_blacklist "
+        "(guild_id, user_id, reason, added_by, added_at) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(guild_id, user_id) DO UPDATE SET "
+        "reason = excluded.reason, added_by = excluded.added_by, "
+        "added_at = excluded.added_at",
+        (guild_id, user_id, reason, added_by, _ticket_now()),
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def remove_ticket_blacklist(guild_id, user_id):
+    conn = db_connect()
+    cursor = conn.execute(
+        "DELETE FROM ticket_blacklist WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id),
+    )
+    conn.commit()
+    removed = cursor.rowcount == 1
+    conn.close()
+    return removed
+
+
+def get_ticket_blacklist_entry(guild_id, user_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT guild_id, user_id, reason, added_by, added_at "
+        "FROM ticket_blacklist WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id),
+    ).fetchone()
+    conn.close()
+    return _ticket_blacklist_from_row(row) if row is not None else None
+
+
+def is_ticket_blacklisted(guild_id, user_id):
+    return get_ticket_blacklist_entry(guild_id, user_id) is not None
+
+
+def list_ticket_blacklist(guild_id):
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT guild_id, user_id, reason, added_by, added_at "
+        "FROM ticket_blacklist WHERE guild_id = ? "
+        "ORDER BY added_at ASC, user_id ASC",
+        (guild_id,),
+    ).fetchall()
+    conn.close()
+    return [_ticket_blacklist_from_row(row) for row in rows]

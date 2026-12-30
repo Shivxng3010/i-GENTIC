@@ -1500,6 +1500,94 @@ def _init_db_sync():
         "ON ticket_transcripts(ticket_id, created_at)"
     )
 
+    # --- COMMUNITY APPLICATIONS ---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS application_forms (
+            form_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT,
+            panel_channel_id INTEGER,
+            panel_message_id INTEGER,
+            review_channel_id INTEGER,
+            reviewer_role_id INTEGER,
+            accept_role_id INTEGER,
+            remove_role_id INTEGER,
+            required_role_id INTEGER,
+            min_account_days INTEGER DEFAULT 0,
+            cooldown_hours INTEGER DEFAULT 0,
+            button_label TEXT DEFAULT 'Apply',
+            button_emoji TEXT,
+            is_open INTEGER DEFAULT 1,
+            created_by INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (guild_id, slug)
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_application_forms_guild_slug "
+        "ON application_forms(guild_id, slug)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS application_questions (
+            question_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            form_id INTEGER NOT NULL,
+            guild_id INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            prompt TEXT NOT NULL,
+            field_type TEXT NOT NULL,
+            options_json TEXT,
+            is_required INTEGER DEFAULT 1,
+            placeholder TEXT,
+            max_length INTEGER,
+            created_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_application_questions_form_position "
+        "ON application_questions(form_id, position)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS application_submissions (
+            submission_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            form_id INTEGER NOT NULL,
+            guild_id INTEGER NOT NULL,
+            applicant_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            review_channel_id INTEGER,
+            review_message_id INTEGER,
+            reviewer_id INTEGER,
+            review_reason TEXT,
+            interview_ticket_id INTEGER,
+            created_at TEXT NOT NULL,
+            reviewed_at TEXT
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_application_submissions_lookup "
+        "ON application_submissions"
+        "(guild_id, form_id, applicant_id, status)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS application_answers (
+            answer_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            submission_id INTEGER NOT NULL,
+            question_id INTEGER,
+            question_snapshot TEXT NOT NULL,
+            answer_text TEXT,
+            position INTEGER NOT NULL
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_application_answers_submission "
+        "ON application_answers(submission_id, position)"
+    )
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
             guild_id INTEGER NOT NULL,
@@ -4504,3 +4592,820 @@ def count_ticket_snippets(guild_id):
     ).fetchone()
     conn.close()
     return int(row[0] or 0) if row is not None else 0
+
+
+# --- COMMUNITY APPLICATIONS ---
+APPLICATION_FIELD_TYPES = ("short", "paragraph", "yes_no", "choice")
+APPLICATION_SUBMISSION_STATUSES = (
+    "pending",
+    "accepted",
+    "denied",
+    "hold",
+    "withdrawn",
+)
+APPLICATION_SLUG_MAX_LENGTH = 50
+APPLICATION_TITLE_MAX_LENGTH = 100
+APPLICATION_DESCRIPTION_MAX_LENGTH = 1000
+APPLICATION_BUTTON_LABEL_MAX_LENGTH = 80
+APPLICATION_PROMPT_MAX_LENGTH = 500
+APPLICATION_PLACEHOLDER_MAX_LENGTH = 100
+APPLICATION_OPTION_MAX_LENGTH = 100
+APPLICATION_QUESTION_MAX_LENGTH = 4000
+APPLICATION_QUESTIONS_MAX = 25
+APPLICATION_CHOICE_MIN_OPTIONS = 2
+APPLICATION_CHOICE_MAX_OPTIONS = 20
+_UNSET_APPLICATION = object()
+
+
+@dataclass(frozen=True)
+class ApplicationForm:
+    form_id: int
+    guild_id: int
+    slug: str
+    title: str
+    description: str = None
+    panel_channel_id: int = None
+    panel_message_id: int = None
+    review_channel_id: int = None
+    reviewer_role_id: int = None
+    accept_role_id: int = None
+    remove_role_id: int = None
+    required_role_id: int = None
+    min_account_days: int = 0
+    cooldown_hours: int = 0
+    button_label: str = "Apply"
+    button_emoji: str = None
+    is_open: bool = True
+    created_by: int = None
+    created_at: str = None
+    updated_at: str = None
+
+
+@dataclass(frozen=True)
+class ApplicationQuestion:
+    question_id: int
+    form_id: int
+    guild_id: int
+    position: int
+    prompt: str
+    field_type: str
+    options_json: str = None
+    is_required: bool = True
+    placeholder: str = None
+    max_length: int = None
+    created_at: str = None
+
+    @property
+    def options(self):
+        if not self.options_json:
+            return ()
+
+        try:
+            values = json.loads(self.options_json)
+        except (TypeError, ValueError):
+            return ()
+
+        if not isinstance(values, list):
+            return ()
+
+        return tuple(str(value) for value in values)
+
+
+@dataclass(frozen=True)
+class ApplicationSubmission:
+    submission_id: int
+    form_id: int
+    guild_id: int
+    applicant_id: int
+    status: str = "pending"
+    review_channel_id: int = None
+    review_message_id: int = None
+    reviewer_id: int = None
+    review_reason: str = None
+    interview_ticket_id: int = None
+    created_at: str = None
+    reviewed_at: str = None
+
+
+@dataclass(frozen=True)
+class ApplicationAnswer:
+    answer_id: int
+    submission_id: int
+    question_id: int
+    question_snapshot: str
+    answer_text: str
+    position: int
+
+
+def _application_now():
+    return datetime.datetime.now(_config.IST).isoformat()
+
+
+def application_slug(value):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+    return slug[:APPLICATION_SLUG_MAX_LENGTH].strip("-")
+
+
+def _application_int_or_none(value, field_name):
+    if value is None:
+        return None
+
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field_name} must be an integer") from None
+
+
+def _application_non_negative_int(value, field_name):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field_name} must be an integer") from None
+
+    if number < 0:
+        raise ValueError(f"{field_name} must be zero or greater")
+
+    return number
+
+
+def _application_text(value, field_name, max_length, *, required=False):
+    text = str(value).strip() if value is not None else ""
+
+    if not text:
+        if required:
+            raise ValueError(f"{field_name} is required")
+
+        return None
+
+    if len(text) > max_length:
+        raise ValueError(
+            f"{field_name} must be {max_length} characters or fewer"
+        )
+
+    return text
+
+
+_APPLICATION_FORM_SELECT = (
+    "SELECT form_id, guild_id, slug, title, description, panel_channel_id, "
+    "panel_message_id, review_channel_id, reviewer_role_id, accept_role_id, "
+    "remove_role_id, required_role_id, min_account_days, cooldown_hours, "
+    "button_label, button_emoji, is_open, created_by, created_at, updated_at "
+    "FROM application_forms"
+)
+
+
+def _application_form_from_row(row):
+    return ApplicationForm(
+        form_id=int(row[0]),
+        guild_id=row[1],
+        slug=row[2],
+        title=row[3],
+        description=row[4],
+        panel_channel_id=row[5],
+        panel_message_id=row[6],
+        review_channel_id=row[7],
+        reviewer_role_id=row[8],
+        accept_role_id=row[9],
+        remove_role_id=row[10],
+        required_role_id=row[11],
+        min_account_days=int(row[12] or 0),
+        cooldown_hours=int(row[13] or 0),
+        button_label=row[14] or "Apply",
+        button_emoji=row[15],
+        is_open=bool(row[16]) if row[16] is not None else True,
+        created_by=row[17],
+        created_at=row[18],
+        updated_at=row[19],
+    )
+
+
+def create_application_form(
+    guild_id,
+    slug,
+    title,
+    *,
+    description=None,
+    review_channel_id=None,
+    reviewer_role_id=None,
+    accept_role_id=None,
+    remove_role_id=None,
+    required_role_id=None,
+    min_account_days=0,
+    cooldown_hours=0,
+    button_label="Apply",
+    button_emoji=None,
+    created_by=None,
+):
+    cleaned_slug = application_slug(slug)
+
+    if not cleaned_slug:
+        raise ValueError("slug is required")
+
+    cleaned_title = _application_text(
+        title,
+        "title",
+        APPLICATION_TITLE_MAX_LENGTH,
+        required=True,
+    )
+    cleaned_description = _application_text(
+        description,
+        "description",
+        APPLICATION_DESCRIPTION_MAX_LENGTH,
+    )
+    cleaned_button_label = (
+        _application_text(
+            button_label,
+            "button label",
+            APPLICATION_BUTTON_LABEL_MAX_LENGTH,
+        )
+        or "Apply"
+    )
+    cleaned_button_emoji = (
+        str(button_emoji).strip() or None
+        if button_emoji is not None
+        else None
+    )
+    min_days = _application_non_negative_int(
+        min_account_days, "min_account_days"
+    )
+    cooldown = _application_non_negative_int(
+        cooldown_hours, "cooldown_hours"
+    )
+    review_channel = _application_int_or_none(
+        review_channel_id, "review_channel_id"
+    )
+    reviewer_role = _application_int_or_none(
+        reviewer_role_id, "reviewer_role_id"
+    )
+    accept_role = _application_int_or_none(accept_role_id, "accept_role_id")
+    remove_role = _application_int_or_none(remove_role_id, "remove_role_id")
+    required_role = _application_int_or_none(
+        required_role_id, "required_role_id"
+    )
+
+    conn = db_connect()
+
+    try:
+        existing = conn.execute(
+            "SELECT form_id FROM application_forms "
+            "WHERE guild_id = ? AND slug = ?",
+            (guild_id, cleaned_slug),
+        ).fetchone()
+
+        if existing is not None:
+            raise ValueError("a form with that slug already exists")
+
+        now = _application_now()
+        cursor = conn.execute(
+            "INSERT INTO application_forms "
+            "(guild_id, slug, title, description, review_channel_id, "
+            "reviewer_role_id, accept_role_id, remove_role_id, "
+            "required_role_id, min_account_days, cooldown_hours, "
+            "button_label, button_emoji, is_open, created_by, created_at, "
+            "updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+            (
+                guild_id,
+                cleaned_slug,
+                cleaned_title,
+                cleaned_description,
+                review_channel,
+                reviewer_role,
+                accept_role,
+                remove_role,
+                required_role,
+                min_days,
+                cooldown,
+                cleaned_button_label,
+                cleaned_button_emoji,
+                created_by,
+                now,
+                now,
+            ),
+        )
+        form_id = int(cursor.lastrowid)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return form_id
+
+
+def get_application_form(form_id):
+    conn = db_connect()
+    row = conn.execute(
+        f"{_APPLICATION_FORM_SELECT} WHERE form_id = ?", (form_id,)
+    ).fetchone()
+    conn.close()
+    return _application_form_from_row(row) if row is not None else None
+
+
+def get_application_form_by_slug(guild_id, slug):
+    cleaned_slug = application_slug(slug)
+
+    if not cleaned_slug:
+        return None
+
+    conn = db_connect()
+    row = conn.execute(
+        f"{_APPLICATION_FORM_SELECT} WHERE guild_id = ? AND slug = ?",
+        (guild_id, cleaned_slug),
+    ).fetchone()
+    conn.close()
+    return _application_form_from_row(row) if row is not None else None
+
+
+def list_application_forms(guild_id=None):
+    conn = db_connect()
+
+    if guild_id is None:
+        rows = conn.execute(
+            f"{_APPLICATION_FORM_SELECT} ORDER BY form_id ASC"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"{_APPLICATION_FORM_SELECT} WHERE guild_id = ? "
+            "ORDER BY form_id ASC",
+            (guild_id,),
+        ).fetchall()
+
+    conn.close()
+    return [_application_form_from_row(row) for row in rows]
+
+
+def list_application_panel_forms():
+    """Persisted forms that have a live panel message to restore on startup."""
+    conn = db_connect()
+    rows = conn.execute(
+        f"{_APPLICATION_FORM_SELECT} WHERE panel_message_id IS NOT NULL "
+        "ORDER BY form_id ASC"
+    ).fetchall()
+    conn.close()
+    return [_application_form_from_row(row) for row in rows]
+
+
+def update_application_form(
+    form_id,
+    *,
+    title=_UNSET_APPLICATION,
+    description=_UNSET_APPLICATION,
+    review_channel_id=_UNSET_APPLICATION,
+    reviewer_role_id=_UNSET_APPLICATION,
+    accept_role_id=_UNSET_APPLICATION,
+    remove_role_id=_UNSET_APPLICATION,
+    required_role_id=_UNSET_APPLICATION,
+    min_account_days=_UNSET_APPLICATION,
+    cooldown_hours=_UNSET_APPLICATION,
+    button_label=_UNSET_APPLICATION,
+    button_emoji=_UNSET_APPLICATION,
+):
+    fields = {}
+
+    if title is not _UNSET_APPLICATION:
+        fields["title"] = _application_text(
+            title,
+            "title",
+            APPLICATION_TITLE_MAX_LENGTH,
+            required=True,
+        )
+
+    if description is not _UNSET_APPLICATION:
+        fields["description"] = _application_text(
+            description,
+            "description",
+            APPLICATION_DESCRIPTION_MAX_LENGTH,
+        )
+
+    for field_name, value in (
+        ("review_channel_id", review_channel_id),
+        ("reviewer_role_id", reviewer_role_id),
+        ("accept_role_id", accept_role_id),
+        ("remove_role_id", remove_role_id),
+        ("required_role_id", required_role_id),
+    ):
+        if value is not _UNSET_APPLICATION:
+            fields[field_name] = _application_int_or_none(value, field_name)
+
+    if min_account_days is not _UNSET_APPLICATION:
+        fields["min_account_days"] = _application_non_negative_int(
+            min_account_days, "min_account_days"
+        )
+
+    if cooldown_hours is not _UNSET_APPLICATION:
+        fields["cooldown_hours"] = _application_non_negative_int(
+            cooldown_hours, "cooldown_hours"
+        )
+
+    if button_label is not _UNSET_APPLICATION:
+        cleaned = _application_text(
+            button_label,
+            "button label",
+            APPLICATION_BUTTON_LABEL_MAX_LENGTH,
+        )
+
+        if not cleaned:
+            raise ValueError("button label is required")
+
+        fields["button_label"] = cleaned
+
+    if button_emoji is not _UNSET_APPLICATION:
+        fields["button_emoji"] = (
+            str(button_emoji).strip() or None
+            if button_emoji is not None
+            else None
+        )
+
+    conn = db_connect()
+
+    try:
+        existing = conn.execute(
+            "SELECT form_id FROM application_forms WHERE form_id = ?",
+            (form_id,),
+        ).fetchone()
+
+        if existing is None:
+            return False
+
+        if not fields:
+            return True
+
+        assignments = [f"{name} = ?" for name in fields]
+        assignments.append("updated_at = ?")
+        values = list(fields.values())
+        values.extend((_application_now(), form_id))
+        conn.execute(
+            "UPDATE application_forms SET " + ", ".join(assignments)
+            + " WHERE form_id = ?",
+            values,
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return True
+
+
+def set_application_form_panel(form_id, channel_id, message_id):
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE application_forms SET panel_channel_id = ?, "
+        "panel_message_id = ?, updated_at = ? WHERE form_id = ?",
+        (channel_id, message_id, _application_now(), form_id),
+    )
+    conn.commit()
+    updated = cursor.rowcount == 1
+    conn.close()
+    return updated
+
+
+def set_application_form_open(form_id, is_open):
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE application_forms SET is_open = ?, updated_at = ? "
+        "WHERE form_id = ?",
+        (1 if is_open else 0, _application_now(), form_id),
+    )
+    conn.commit()
+    updated = cursor.rowcount == 1
+    conn.close()
+    return updated
+
+
+def delete_application_form(form_id):
+    """Delete a form and its questions; keep submission history intact."""
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE application_answers SET question_id = NULL "
+            "WHERE question_id IN "
+            "(SELECT question_id FROM application_questions WHERE form_id = ?)",
+            (form_id,),
+        )
+        conn.execute(
+            "DELETE FROM application_questions WHERE form_id = ?", (form_id,)
+        )
+        cursor = conn.execute(
+            "DELETE FROM application_forms WHERE form_id = ?", (form_id,)
+        )
+        conn.commit()
+        deleted = cursor.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return deleted
+
+
+_APPLICATION_QUESTION_SELECT = (
+    "SELECT question_id, form_id, guild_id, position, prompt, field_type, "
+    "options_json, is_required, placeholder, max_length, created_at "
+    "FROM application_questions"
+)
+
+
+def _application_question_from_row(row):
+    return ApplicationQuestion(
+        question_id=int(row[0]),
+        form_id=row[1],
+        guild_id=row[2],
+        position=int(row[3]),
+        prompt=row[4],
+        field_type=row[5],
+        options_json=row[6],
+        is_required=bool(row[7]) if row[7] is not None else True,
+        placeholder=row[8],
+        max_length=int(row[9]) if row[9] is not None else None,
+        created_at=row[10],
+    )
+
+
+def _application_choice_options(options):
+    if options is None:
+        raise ValueError("choice questions require 2 to 20 options")
+
+    if isinstance(options, str):
+        raw_values = [part.strip() for part in options.split(",")]
+    else:
+        try:
+            raw_values = [str(item).strip() for item in options]
+        except TypeError:
+            raise ValueError(
+                "choice questions require 2 to 20 options"
+            ) from None
+
+    cleaned = [value for value in raw_values if value]
+
+    if len(cleaned) < APPLICATION_CHOICE_MIN_OPTIONS:
+        raise ValueError(
+            f"choice questions require at least "
+            f"{APPLICATION_CHOICE_MIN_OPTIONS} options"
+        )
+
+    if len(cleaned) > APPLICATION_CHOICE_MAX_OPTIONS:
+        raise ValueError(
+            f"choice questions allow at most "
+            f"{APPLICATION_CHOICE_MAX_OPTIONS} options"
+        )
+
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError("choice options must be unique")
+
+    for value in cleaned:
+        if len(value) > APPLICATION_OPTION_MAX_LENGTH:
+            raise ValueError(
+                f"each choice option must be "
+                f"{APPLICATION_OPTION_MAX_LENGTH} characters or fewer"
+            )
+
+    return cleaned
+
+
+def add_application_question(
+    form_id,
+    guild_id,
+    prompt,
+    field_type,
+    *,
+    options=None,
+    required=True,
+    placeholder=None,
+    max_length=None,
+):
+    if field_type not in APPLICATION_FIELD_TYPES:
+        raise ValueError("invalid question field type")
+
+    cleaned_prompt = _application_text(
+        prompt,
+        "prompt",
+        APPLICATION_PROMPT_MAX_LENGTH,
+        required=True,
+    )
+    cleaned_placeholder = _application_text(
+        placeholder,
+        "placeholder",
+        APPLICATION_PLACEHOLDER_MAX_LENGTH,
+    )
+
+    if max_length is not None:
+        try:
+            max_length = int(max_length)
+        except (TypeError, ValueError):
+            raise ValueError("max_length must be an integer") from None
+
+        if (
+            max_length < 1
+            or max_length > APPLICATION_QUESTION_MAX_LENGTH
+        ):
+            raise ValueError(
+                "max_length must be between 1 and "
+                f"{APPLICATION_QUESTION_MAX_LENGTH}"
+            )
+
+    if field_type == "choice":
+        options_json = json.dumps(_application_choice_options(options))
+    else:
+        if options is not None:
+            raise ValueError(
+                "options are only valid for choice questions"
+            )
+
+        options_json = None
+
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        form = conn.execute(
+            "SELECT guild_id FROM application_forms WHERE form_id = ?",
+            (form_id,),
+        ).fetchone()
+
+        if form is None or form[0] != guild_id:
+            raise ValueError("form not found")
+
+        count = conn.execute(
+            "SELECT COUNT(*) FROM application_questions WHERE form_id = ?",
+            (form_id,),
+        ).fetchone()[0]
+
+        if int(count or 0) >= APPLICATION_QUESTIONS_MAX:
+            raise ValueError(
+                f"a form can have at most {APPLICATION_QUESTIONS_MAX} "
+                "questions"
+            )
+
+        next_position = conn.execute(
+            "SELECT COALESCE(MAX(position), 0) + 1 "
+            "FROM application_questions WHERE form_id = ?",
+            (form_id,),
+        ).fetchone()[0]
+        cursor = conn.execute(
+            "INSERT INTO application_questions "
+            "(form_id, guild_id, position, prompt, field_type, options_json, "
+            "is_required, placeholder, max_length, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                form_id,
+                guild_id,
+                int(next_position),
+                cleaned_prompt,
+                field_type,
+                options_json,
+                1 if required else 0,
+                cleaned_placeholder,
+                max_length,
+                _application_now(),
+            ),
+        )
+        question_id = int(cursor.lastrowid)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return question_id
+
+
+def get_application_question(question_id):
+    conn = db_connect()
+    row = conn.execute(
+        f"{_APPLICATION_QUESTION_SELECT} WHERE question_id = ?",
+        (question_id,),
+    ).fetchone()
+    conn.close()
+    return _application_question_from_row(row) if row is not None else None
+
+
+def list_application_questions(form_id):
+    conn = db_connect()
+    rows = conn.execute(
+        f"{_APPLICATION_QUESTION_SELECT} WHERE form_id = ? "
+        "ORDER BY position ASC, question_id ASC",
+        (form_id,),
+    ).fetchall()
+    conn.close()
+    return [_application_question_from_row(row) for row in rows]
+
+
+def count_application_questions(form_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT COUNT(*) FROM application_questions WHERE form_id = ?",
+        (form_id,),
+    ).fetchone()
+    conn.close()
+    return int(row[0] or 0) if row is not None else 0
+
+
+def _renumber_application_questions(conn, form_id):
+    rows = conn.execute(
+        "SELECT question_id FROM application_questions WHERE form_id = ? "
+        "ORDER BY position ASC, question_id ASC",
+        (form_id,),
+    ).fetchall()
+
+    for index, row in enumerate(rows, start=1):
+        conn.execute(
+            "UPDATE application_questions SET position = ? "
+            "WHERE question_id = ?",
+            (index, row[0]),
+        )
+
+
+def remove_application_question(form_id, position):
+    try:
+        position = int(position)
+    except (TypeError, ValueError):
+        return False
+
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT question_id FROM application_questions "
+            "WHERE form_id = ? AND position = ?",
+            (form_id, position),
+        ).fetchone()
+
+        if row is None:
+            conn.rollback()
+            return False
+
+        conn.execute(
+            "UPDATE application_answers SET question_id = NULL "
+            "WHERE question_id = ?",
+            (row[0],),
+        )
+        conn.execute(
+            "DELETE FROM application_questions WHERE question_id = ?",
+            (row[0],),
+        )
+        _renumber_application_questions(conn, form_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return True
+
+
+def move_application_question(form_id, position, new_position):
+    try:
+        position = int(position)
+        new_position = int(new_position)
+    except (TypeError, ValueError):
+        return False
+
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT question_id FROM application_questions "
+            "WHERE form_id = ? ORDER BY position ASC, question_id ASC",
+            (form_id,),
+        ).fetchall()
+        question_ids = [row[0] for row in rows]
+
+        if (
+            position < 1
+            or position > len(question_ids)
+            or new_position < 1
+            or new_position > len(question_ids)
+        ):
+            conn.rollback()
+            return False
+
+        moved = question_ids.pop(position - 1)
+        question_ids.insert(new_position - 1, moved)
+
+        for index, question_id in enumerate(question_ids, start=1):
+            conn.execute(
+                "UPDATE application_questions SET position = ? "
+                "WHERE question_id = ?",
+                (index, question_id),
+            )
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return True

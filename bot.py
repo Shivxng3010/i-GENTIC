@@ -43,6 +43,7 @@ EXTENSIONS = (
     "cogs.levels",
     "cogs.moderation",
     "cogs.tickets",
+    "cogs.applications",
     "cogs.setup",
     "cogs.knowledge",
     "cogs.onboarding",
@@ -164,6 +165,19 @@ async def on_ready():
         logger.info(f"Registered {registered} persistent ticket views")
     except Exception as e:
         logger.warning(f"Could not register persistent ticket views: {e}")
+
+    # Restart ke baad application panel Apply buttons dobara register karo.
+    from cogs.applications import register_application_views
+
+    try:
+        registered = await register_application_views(bot)
+        logger.info(
+            f"Registered {registered} persistent application panel views"
+        )
+    except Exception as e:
+        logger.warning(
+            f"Could not register persistent application panel views: {e}"
+        )
 
     # 30 din se purane AI usage rows hatana (per-user daily limit table).
     try:

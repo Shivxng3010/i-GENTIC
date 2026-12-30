@@ -1287,6 +1287,7 @@ def _init_db_sync():
             log_channel_id INTEGER,
             ticket_counter INTEGER NOT NULL DEFAULT 0,
             max_open_per_user INTEGER DEFAULT 1,
+            dm_transcripts INTEGER DEFAULT 1,
             updated_at TEXT NOT NULL
         )
     """)
@@ -1298,6 +1299,12 @@ def _init_db_sync():
         cursor.execute(
             "ALTER TABLE ticket_settings ADD COLUMN "
             "max_open_per_user INTEGER DEFAULT 1"
+        )
+
+    if "dm_transcripts" not in ticket_settings_columns:
+        cursor.execute(
+            "ALTER TABLE ticket_settings ADD COLUMN "
+            "dm_transcripts INTEGER DEFAULT 1"
         )
 
     cursor.execute("""
@@ -1421,6 +1428,27 @@ def _init_db_sync():
             PRIMARY KEY (guild_id, user_id)
         )
     """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS ticket_transcripts (
+            transcript_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id INTEGER NOT NULL,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            message_count INTEGER NOT NULL,
+            truncated INTEGER DEFAULT 0,
+            generated_by INTEGER,
+            trigger_type TEXT NOT NULL,
+            log_channel_id INTEGER,
+            log_message_id INTEGER,
+            dm_sent INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ticket_transcripts_ticket_created "
+        "ON ticket_transcripts(ticket_id, created_at)"
+    )
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
@@ -3172,6 +3200,7 @@ class TicketSettings:
     ticket_counter: int = 0
     max_open_per_user: int = 1
     updated_at: str = None
+    dm_transcripts: bool = None
 
 
 @dataclass(frozen=True)
@@ -3235,6 +3264,22 @@ class TicketBlacklistEntry:
     added_at: str
 
 
+@dataclass(frozen=True)
+class TicketTranscript:
+    transcript_id: int
+    ticket_id: int
+    guild_id: int
+    channel_id: int
+    message_count: int
+    truncated: bool
+    generated_by: int
+    trigger_type: str
+    log_channel_id: int
+    log_message_id: int
+    dm_sent: bool
+    created_at: str
+
+
 def _ticket_now():
     return datetime.datetime.now(_config.IST).isoformat()
 
@@ -3243,7 +3288,8 @@ def get_ticket_settings(guild_id):
     conn = db_connect()
     row = conn.execute(
         "SELECT category_id, support_role_id, log_channel_id, ticket_counter, "
-        "max_open_per_user, updated_at FROM ticket_settings WHERE guild_id = ?",
+        "max_open_per_user, updated_at, dm_transcripts "
+        "FROM ticket_settings WHERE guild_id = ?",
         (guild_id,),
     ).fetchone()
     conn.close()
@@ -3259,6 +3305,7 @@ def get_ticket_settings(guild_id):
         ticket_counter=int(row[3] or 0),
         max_open_per_user=int(row[4] or 1),
         updated_at=row[5],
+        dm_transcripts=bool(row[6]) if row[6] is not None else True,
     )
 
 
@@ -3266,19 +3313,34 @@ def save_ticket_settings(settings):
     """Store ticket setup without changing the existing ticket counter."""
     conn = db_connect()
     max_open = int(getattr(settings, "max_open_per_user", None) or 1)
+    requested_dm = getattr(settings, "dm_transcripts", None)
 
     try:
         conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT dm_transcripts FROM ticket_settings WHERE guild_id = ?",
+            (settings.guild_id,),
+        ).fetchone()
+
+        if requested_dm is None:
+            if existing is None or existing[0] is None:
+                dm_transcripts = 1
+            else:
+                dm_transcripts = 1 if existing[0] else 0
+        else:
+            dm_transcripts = 1 if requested_dm else 0
+
         conn.execute(
             "INSERT INTO ticket_settings "
             "(guild_id, category_id, support_role_id, log_channel_id, "
-            "ticket_counter, max_open_per_user, updated_at) "
-            "VALUES (?, ?, ?, ?, 0, ?, ?) "
+            "ticket_counter, max_open_per_user, dm_transcripts, updated_at) "
+            "VALUES (?, ?, ?, ?, 0, ?, ?, ?) "
             "ON CONFLICT(guild_id) DO UPDATE SET "
             "category_id = excluded.category_id, "
             "support_role_id = excluded.support_role_id, "
             "log_channel_id = excluded.log_channel_id, "
             "max_open_per_user = excluded.max_open_per_user, "
+            "dm_transcripts = excluded.dm_transcripts, "
             "updated_at = excluded.updated_at",
             (
                 settings.guild_id,
@@ -3286,6 +3348,7 @@ def save_ticket_settings(settings):
                 settings.support_role_id,
                 settings.log_channel_id,
                 max_open,
+                dm_transcripts,
                 _ticket_now(),
             ),
         )
@@ -3871,3 +3934,106 @@ def list_ticket_blacklist(guild_id):
     ).fetchall()
     conn.close()
     return [_ticket_blacklist_from_row(row) for row in rows]
+
+
+def create_ticket_transcript(
+    ticket_id,
+    guild_id,
+    channel_id,
+    message_count,
+    *,
+    truncated=False,
+    generated_by=None,
+    trigger_type="manual",
+    log_channel_id=None,
+    log_message_id=None,
+    dm_sent=False,
+):
+    if trigger_type not in ("close", "delete", "manual"):
+        raise ValueError(f"invalid transcript trigger type: {trigger_type}")
+
+    count = int(message_count)
+
+    if count < 0:
+        raise ValueError("message_count must not be negative")
+
+    conn = db_connect()
+    cursor = conn.execute(
+        "INSERT INTO ticket_transcripts "
+        "(ticket_id, guild_id, channel_id, message_count, truncated, "
+        "generated_by, trigger_type, log_channel_id, log_message_id, "
+        "dm_sent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            ticket_id,
+            guild_id,
+            channel_id,
+            count,
+            1 if truncated else 0,
+            generated_by,
+            trigger_type,
+            log_channel_id,
+            log_message_id,
+            1 if dm_sent else 0,
+            _ticket_now(),
+        ),
+    )
+    transcript_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return int(transcript_id)
+
+
+def _ticket_transcript_from_row(row):
+    return TicketTranscript(
+        transcript_id=int(row[0]),
+        ticket_id=int(row[1]),
+        guild_id=row[2],
+        channel_id=row[3],
+        message_count=int(row[4]),
+        truncated=bool(row[5]),
+        generated_by=row[6],
+        trigger_type=row[7],
+        log_channel_id=row[8],
+        log_message_id=row[9],
+        dm_sent=bool(row[10]),
+        created_at=row[11],
+    )
+
+
+_TICKET_TRANSCRIPT_SELECT = (
+    "SELECT transcript_id, ticket_id, guild_id, channel_id, message_count, "
+    "truncated, generated_by, trigger_type, log_channel_id, log_message_id, "
+    "dm_sent, created_at FROM ticket_transcripts"
+)
+
+
+def get_ticket_transcript(transcript_id):
+    conn = db_connect()
+    row = conn.execute(
+        f"{_TICKET_TRANSCRIPT_SELECT} WHERE transcript_id = ?",
+        (transcript_id,),
+    ).fetchone()
+    conn.close()
+    return _ticket_transcript_from_row(row) if row is not None else None
+
+
+def list_ticket_transcripts(ticket_id):
+    conn = db_connect()
+    rows = conn.execute(
+        f"{_TICKET_TRANSCRIPT_SELECT} WHERE ticket_id = ? "
+        "ORDER BY created_at ASC, transcript_id ASC",
+        (ticket_id,),
+    ).fetchall()
+    conn.close()
+    return [_ticket_transcript_from_row(row) for row in rows]
+
+
+def get_latest_ticket_transcript(ticket_id):
+    conn = db_connect()
+    row = conn.execute(
+        f"{_TICKET_TRANSCRIPT_SELECT} WHERE ticket_id = ? "
+        "ORDER BY created_at DESC, transcript_id DESC LIMIT 1",
+        (ticket_id,),
+    ).fetchone()
+    conn.close()
+    return _ticket_transcript_from_row(row) if row is not None else None

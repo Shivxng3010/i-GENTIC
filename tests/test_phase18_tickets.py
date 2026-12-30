@@ -1,6 +1,8 @@
 """Phase 18 offline tests for the community.tickets module (Step 1)."""
 
 import asyncio
+import datetime
+import io
 import os
 import sqlite3
 import sys
@@ -85,12 +87,21 @@ class FakeMember:
         self.top_role = (
             self.roles[-1] if self.roles else SimpleNamespace(id=0, position=0)
         )
+        self.dm_messages = []
+        self.dm_error = None
 
     def get_role(self, role_id):
         for role in self.roles:
             if getattr(role, "id", None) == role_id:
                 return role
 
+        return None
+
+    async def send(self, content=None, **kwargs):
+        if self.dm_error is not None:
+            raise self.dm_error
+
+        self.dm_messages.append((content, kwargs))
         return None
 
 
@@ -147,6 +158,10 @@ class FakeChannel:
         self.sent = []
         self.messages = {}
         self.fetch_error = None
+        self.fetch_message_calls = []
+        self.history_messages = []
+        self.history_calls = []
+        self.history_error = None
         self.send_error = None
         self.set_permissions_calls = []
         self.set_permissions_error = None
@@ -176,7 +191,35 @@ class FakeChannel:
         )
         return message
 
+    def history(self, *, limit=None, oldest_first=None, **kwargs):
+        self.history_calls.append(
+            {
+                "limit": limit,
+                "oldest_first": oldest_first,
+                "kwargs": kwargs,
+            }
+        )
+
+        if self.history_error is not None:
+            raise self.history_error
+
+        messages = list(self.history_messages)
+
+        if oldest_first is False:
+            messages = list(reversed(messages))
+
+        if limit is not None:
+            messages = messages[: max(0, int(limit))]
+
+        async def iterator():
+            for message in messages:
+                yield message
+
+        return iterator()
+
     async def fetch_message(self, message_id):
+        self.fetch_message_calls.append(message_id)
+
         if self.fetch_error is not None:
             raise self.fetch_error
 
@@ -385,6 +428,9 @@ class FakeBot:
         self.guild = guild
         self.user = guild.me
         self.added_views = []
+        self.fetched_users = {}
+        self.fetch_user_calls = []
+        self.fetch_user_error = None
 
     def get_channel(self, channel_id):
         return self.guild.get_channel(channel_id)
@@ -392,11 +438,31 @@ class FakeBot:
     def add_view(self, view):
         self.added_views.append(view)
 
+    async def fetch_user(self, user_id):
+        self.fetch_user_calls.append(user_id)
+
+        if self.fetch_user_error is not None:
+            raise self.fetch_user_error
+
+        if user_id in self.fetched_users:
+            return self.fetched_users[user_id]
+
+        member = self.guild.get_member(user_id)
+
+        if member is not None:
+            return member
+
+        raise discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"),
+            "Unknown User",
+        )
+
 
 def reset_all():
     conn = app.db_connect()
 
     for table in (
+        "ticket_transcripts",
         "ticket_blacklist",
         "tickets",
         "ticket_panel_categories",
@@ -458,6 +524,82 @@ def embed_text(embed):
         parts.append(f"{field.name}: {field.value}")
 
     return "\n".join(parts)
+
+
+def make_discord_user(
+    user_id,
+    name,
+    *,
+    display_name=None,
+    bot=False,
+    avatar_url=None,
+):
+    avatar = SimpleNamespace(url=avatar_url) if avatar_url else None
+    return SimpleNamespace(
+        id=user_id,
+        name=name,
+        display_name=display_name or name,
+        bot=bot,
+        display_avatar=avatar,
+        avatar=avatar,
+    )
+
+
+def make_transcript_message(
+    message_id,
+    *,
+    content="",
+    author=None,
+    created_at=None,
+    embeds=None,
+    attachments=None,
+    stickers=None,
+    reference=None,
+):
+    return SimpleNamespace(
+        id=message_id,
+        content=content,
+        author=author or make_discord_user(OPENER_ID, "opener"),
+        created_at=created_at
+        or datetime.datetime(
+            2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc
+        ),
+        embeds=list(embeds or []),
+        attachments=list(attachments or []),
+        stickers=list(stickers or []),
+        reference=reference,
+    )
+
+
+def make_transcript_ticket(**overrides):
+    values = {
+        "ticket_id": 77,
+        "guild_id": GUILD_A,
+        "ticket_number": 12,
+        "channel_id": 88001,
+        "panel_id": 1,
+        "opener_id": OPENER_ID,
+        "status": "closed",
+        "created_at": "2026-01-02T03:04:05+00:00",
+        "closed_at": "2026-01-02T04:05:06+00:00",
+        "closed_by": SUPPORT_ID,
+        "claimed_by": SUPPORT_ID,
+        "claimed_at": None,
+        "category_label": "Billing",
+        "subject": "Refund request",
+        "details": "Please check invoice 42",
+        "support_role_id": SUPPORT_ROLE_ID,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def read_upload(file):
+    fp = file.fp
+    fp.seek(0)
+    data = fp.read()
+    fp.seek(0)
+    return data
 
 
 class TicketsTestCase(unittest.TestCase):
@@ -535,18 +677,23 @@ class TicketsTestCase(unittest.TestCase):
         )
         return interaction
 
-    def configure(self, *, log_channel=True, max_open_per_user=None):
+    def configure(
+        self,
+        *,
+        log_channel=True,
+        max_open_per_user=None,
+        dm_transcripts=None,
+    ):
         interaction = self.interaction(self.actor, self.panel_channel)
-        args = [
+        self.invoke(
+            "setup",
+            interaction,
             self.category,
             self.support_role,
             self.log_channel if log_channel else None,
-        ]
-
-        if max_open_per_user is not None:
-            args.append(max_open_per_user)
-
-        self.invoke("setup", interaction, *args)
+            max_open_per_user,
+            dm_transcripts,
+        )
         return interaction
 
     def post_panel(
@@ -681,6 +828,7 @@ class TestRegistryAndBindings(TicketsTestCase):
             "/ticket add",
             "/ticket remove",
             "/ticket rename",
+            "/ticket transcript",
             "/ticket category add",
             "/ticket category list",
             "/ticket category remove",
@@ -741,6 +889,7 @@ class TestRegistryAndBindings(TicketsTestCase):
                 "add",
                 "remove",
                 "rename",
+                "transcript",
                 "category",
                 "blacklist",
             },
@@ -764,6 +913,7 @@ class TestRegistryAndBindings(TicketsTestCase):
             "ticket add",
             "ticket remove",
             "ticket rename",
+            "ticket transcript",
             "ticket category add",
             "ticket category list",
             "ticket category remove",
@@ -805,6 +955,7 @@ class TestRegistryAndBindings(TicketsTestCase):
             "/ticket add",
             "/ticket remove",
             "/ticket rename",
+            "/ticket transcript",
             "/ticket category add",
             "/ticket category list",
             "/ticket category remove",
@@ -826,6 +977,7 @@ class TestTicketDatabase(TicketsTestCase):
                 "log_channel_id",
                 "ticket_counter",
                 "max_open_per_user",
+                "dm_transcripts",
                 "updated_at",
             },
             "ticket_panels": {
@@ -880,6 +1032,20 @@ class TestTicketDatabase(TicketsTestCase):
                 "reason",
                 "added_by",
                 "added_at",
+            },
+            "ticket_transcripts": {
+                "transcript_id",
+                "ticket_id",
+                "guild_id",
+                "channel_id",
+                "message_count",
+                "truncated",
+                "generated_by",
+                "trigger_type",
+                "log_channel_id",
+                "log_message_id",
+                "dm_sent",
+                "created_at",
             },
         }
         conn = app.db_connect()
@@ -1163,6 +1329,237 @@ class TestTicketDatabase(TicketsTestCase):
         self.assertEqual(ticket.claimed_by, SUPPORT_ID)
         self.assertIsNone(ticket.category_label)
         self.assertIsNone(ticket.support_role_id)
+
+    def test_step3_to_step4_migration_is_idempotent(self):
+        legacy_path = os.path.join(TMP_DIR, "legacy_step3.db")
+
+        if os.path.exists(legacy_path):
+            os.remove(legacy_path)
+
+        conn = sqlite3.connect(legacy_path)
+
+        try:
+            conn.execute(
+                "CREATE TABLE ticket_settings ("
+                "guild_id INTEGER PRIMARY KEY, category_id INTEGER, "
+                "support_role_id INTEGER, log_channel_id INTEGER, "
+                "ticket_counter INTEGER NOT NULL DEFAULT 0, "
+                "max_open_per_user INTEGER DEFAULT 1, "
+                "updated_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE tickets ("
+                "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "guild_id INTEGER NOT NULL, ticket_number INTEGER NOT NULL, "
+                "channel_id INTEGER NOT NULL UNIQUE, panel_id INTEGER, "
+                "opener_id INTEGER NOT NULL, "
+                "status TEXT NOT NULL DEFAULT 'open' "
+                "CHECK (status IN ('open', 'closed')), "
+                "created_at TEXT NOT NULL, closed_at TEXT, closed_by INTEGER, "
+                "claimed_by INTEGER, claimed_at TEXT, category_label TEXT, "
+                "subject TEXT, details TEXT, support_role_id INTEGER)"
+            )
+            conn.execute(
+                "INSERT INTO ticket_settings VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    GUILD_A,
+                    CATEGORY_ID,
+                    SUPPORT_ROLE_ID,
+                    LOG_CHANNEL_ID,
+                    4,
+                    3,
+                    "old",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO tickets (guild_id, ticket_number, channel_id, "
+                "panel_id, opener_id, status, created_at, subject) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (GUILD_A, 4, 50004, 1, OPENER_ID, "closed", "old", "Old case"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        old_path = app.db._config.DB_PATH
+        app.db._config.DB_PATH = legacy_path
+
+        try:
+            app.db._init_db_sync()
+            app.db._init_db_sync()
+            conn = sqlite3.connect(legacy_path)
+
+            try:
+                settings_columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(ticket_settings)"
+                    ).fetchall()
+                }
+                transcript_columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(ticket_transcripts)"
+                    ).fetchall()
+                }
+                indexes = conn.execute(
+                    "PRAGMA index_list(ticket_transcripts)"
+                ).fetchall()
+                transcript_index = next(
+                    row[1]
+                    for row in indexes
+                    if row[1] == "idx_ticket_transcripts_ticket_created"
+                )
+                index_columns = [
+                    row[2]
+                    for row in sorted(
+                        conn.execute(
+                            f"PRAGMA index_info({transcript_index})"
+                        ).fetchall(),
+                        key=lambda row: row[0],
+                    )
+                ]
+                settings_row = conn.execute(
+                    "SELECT ticket_counter, max_open_per_user, dm_transcripts "
+                    "FROM ticket_settings WHERE guild_id = ?",
+                    (GUILD_A,),
+                ).fetchone()
+                ticket_row = conn.execute(
+                    "SELECT ticket_number, status, subject FROM tickets"
+                ).fetchone()
+            finally:
+                conn.close()
+        finally:
+            app.db._config.DB_PATH = old_path
+
+        self.assertIn("dm_transcripts", settings_columns)
+        self.assertEqual(
+            transcript_columns,
+            {
+                "transcript_id",
+                "ticket_id",
+                "guild_id",
+                "channel_id",
+                "message_count",
+                "truncated",
+                "generated_by",
+                "trigger_type",
+                "log_channel_id",
+                "log_message_id",
+                "dm_sent",
+                "created_at",
+            },
+        )
+        self.assertEqual(index_columns, ["ticket_id", "created_at"])
+        self.assertEqual(settings_row, (4, 3, 1))
+        self.assertEqual(ticket_row, (4, "closed", "Old case"))
+
+    def test_transcript_db_helpers_and_dm_transcripts_preservation(self):
+        app.db.save_ticket_settings(
+            app.db.TicketSettings(
+                guild_id=GUILD_A,
+                category_id=CATEGORY_ID,
+                support_role_id=SUPPORT_ROLE_ID,
+                log_channel_id=LOG_CHANNEL_ID,
+                dm_transcripts=False,
+            )
+        )
+        self.assertFalse(app.db.get_ticket_settings(GUILD_A).dm_transcripts)
+
+        app.db.save_ticket_settings(
+            app.db.TicketSettings(
+                guild_id=GUILD_A,
+                category_id=CATEGORY_ID,
+                support_role_id=SUPPORT_ROLE_ID,
+                log_channel_id=LOG_CHANNEL_ID,
+            )
+        )
+        self.assertFalse(app.db.get_ticket_settings(GUILD_A).dm_transcripts)
+
+        fresh_guild = GUILD_B
+        app.db.save_ticket_settings(
+            app.db.TicketSettings(
+                guild_id=fresh_guild,
+                category_id=CATEGORY_ID,
+                support_role_id=SUPPORT_ROLE_ID,
+            )
+        )
+        self.assertTrue(app.db.get_ticket_settings(fresh_guild).dm_transcripts)
+
+        ticket_id = app.db.create_ticket(
+            GUILD_A,
+            9,
+            70009,
+            1,
+            OPENER_ID,
+            status="closed",
+            category_label="General",
+            subject="Subject",
+            details="Details",
+        )
+        with self.assertRaises(ValueError):
+            app.db.create_ticket_transcript(
+                ticket_id, GUILD_A, 70009, 1, trigger_type="bogus"
+            )
+        with self.assertRaises(ValueError):
+            app.db.create_ticket_transcript(
+                ticket_id, GUILD_A, 70009, -1, trigger_type="close"
+            )
+
+        first_id = app.db.create_ticket_transcript(
+            ticket_id,
+            GUILD_A,
+            70009,
+            5,
+            truncated=True,
+            generated_by=SUPPORT_ID,
+            trigger_type="manual",
+            log_channel_id=LOG_CHANNEL_ID,
+            log_message_id=99001,
+            dm_sent=False,
+        )
+        second_id = app.db.create_ticket_transcript(
+            ticket_id,
+            GUILD_A,
+            70009,
+            2,
+            generated_by=OPENER_ID,
+            trigger_type="close",
+            dm_sent=True,
+        )
+        first = app.db.get_ticket_transcript(first_id)
+        second = app.db.get_ticket_transcript(second_id)
+
+        self.assertEqual(first.ticket_id, ticket_id)
+        self.assertEqual(first.guild_id, GUILD_A)
+        self.assertEqual(first.channel_id, 70009)
+        self.assertEqual(first.message_count, 5)
+        self.assertTrue(first.truncated)
+        self.assertEqual(first.generated_by, SUPPORT_ID)
+        self.assertEqual(first.trigger_type, "manual")
+        self.assertEqual(first.log_channel_id, LOG_CHANNEL_ID)
+        self.assertEqual(first.log_message_id, 99001)
+        self.assertFalse(first.dm_sent)
+        self.assertTrue(first.created_at)
+        self.assertEqual(second.message_count, 2)
+        self.assertFalse(second.truncated)
+        self.assertEqual(second.trigger_type, "close")
+        self.assertIsNone(second.log_channel_id)
+        self.assertIsNone(second.log_message_id)
+        self.assertTrue(second.dm_sent)
+
+        transcripts = app.db.list_ticket_transcripts(ticket_id)
+        self.assertEqual(
+            [item.transcript_id for item in transcripts],
+            [first_id, second_id],
+        )
+        self.assertEqual(
+            app.db.get_latest_ticket_transcript(ticket_id).transcript_id,
+            second_id,
+        )
+        self.assertIsNone(app.db.get_ticket_transcript(999999))
+        self.assertEqual(app.db.list_ticket_transcripts(999999), [])
+        self.assertIsNone(app.db.get_latest_ticket_transcript(999999))
 
     def test_panel_category_crud_ordering_and_cleanup(self):
         panel_id = app.db.create_ticket_panel(
@@ -3542,6 +3939,1069 @@ class TestTicketPerTicketAuthorizationAndStartup(TicketsTestCase):
         asyncio.run(button_view.category_buttons[0].callback(click))
         self.assertEqual(len(click.response.modals), 1)
         self.assertIn("General", click.response.modals[0].title)
+
+
+class TestTicketTranscriptLifecycle(TicketsTestCase):
+    def add_history(self, channel, count=2, prefix="history"):
+        channel.history_messages = [
+            make_transcript_message(
+                90000 + index, content=f"{prefix}-{index}"
+            )
+            for index in range(1, count + 1)
+        ]
+
+    def test_setup_dm_transcripts_toggle_and_preservation(self):
+        first = self.configure()
+        self.assertTrue(app.db.get_ticket_settings(GUILD_A).dm_transcripts)
+        self.assertIn("transcript DMs: **On**", self.texts(first))
+
+        disabled = self.configure(dm_transcripts=False)
+        self.assertFalse(app.db.get_ticket_settings(GUILD_A).dm_transcripts)
+        self.assertIn("transcript DMs: **Off**", self.texts(disabled))
+
+        rerun = self.configure()
+        self.assertFalse(app.db.get_ticket_settings(GUILD_A).dm_transcripts)
+        self.assertIn("transcript DMs: **Off**", self.texts(rerun))
+
+        enabled = self.configure(dm_transcripts=True)
+        self.assertTrue(app.db.get_ticket_settings(GUILD_A).dm_transcripts)
+        self.assertIn("transcript DMs: **On**", self.texts(enabled))
+
+    def test_close_logs_transcript_dms_opener_with_fresh_bytesio(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        self.log_channel.sent.clear()
+        self.add_history(channel, 2, "close-msg")
+        _, confirm_view = self.request_close(
+            control_view, self.opener, channel
+        )
+        confirmation = self.confirm_close(
+            confirm_view, self.opener, channel
+        )
+
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).status, "closed")
+        self.assertEqual(channel.fetch_message_calls, [])
+        self.assertEqual(channel.history_calls[-1]["limit"], 1001)
+        self.assertIs(channel.history_calls[-1]["oldest_first"], True)
+        self.assertEqual(self.bot.fetch_user_calls, [])
+
+        self.assertEqual(len(self.log_channel.sent), 1)
+        log_entry = self.log_channel.sent[0]
+        log_kwargs = log_entry["kwargs"]
+        log_embed = log_kwargs["embed"]
+        log_file = log_kwargs["file"]
+        self.assertIn("Ticket closed", log_embed.title)
+        summary_text = embed_text(log_embed)
+        for expected in (
+            "#0001",
+            "Opener",
+            "Claimer",
+            "Closer",
+            "Message count",
+            "Truncated",
+            "No",
+        ):
+            self.assertIn(expected, summary_text)
+        self.assertEqual(log_file.filename, "ticket-0001-transcript.html")
+        self.assertIsInstance(log_file.fp, io.BytesIO)
+        log_bytes = read_upload(log_file)
+        log_html = log_bytes.decode("utf-8")
+        self.assertIn("<!DOCTYPE html>", log_html)
+        self.assertIn("close-msg-1", log_html)
+        self.assertIn("close-msg-2", log_html)
+        self.assertIn("i-GENTIC", log_html)
+
+        self.assertEqual(len(self.opener.dm_messages), 1)
+        dm_content, dm_kwargs = self.opener.dm_messages[0]
+        self.assertIsNone(dm_content)
+        dm_file = dm_kwargs["file"]
+        dm_embed = dm_kwargs["embed"]
+        self.assertEqual(dm_file.filename, "ticket-0001-transcript.html")
+        self.assertIsInstance(dm_file.fp, io.BytesIO)
+        self.assertIsNot(dm_file.fp, log_file.fp)
+        self.assertEqual(read_upload(dm_file), log_bytes)
+        self.assertTrue(dm_embed.title.startswith("Ticket #0001 Closed"))
+        self.assertIn("closed", dm_embed.description.lower())
+
+        log_file.fp.seek(0)
+        self.assertEqual(len(log_file.fp.read()), len(log_bytes))
+        self.assertEqual(read_upload(dm_file), log_bytes)
+
+        rows = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row.trigger_type, "close")
+        self.assertEqual(row.message_count, 2)
+        self.assertFalse(row.truncated)
+        self.assertEqual(row.generated_by, OPENER_ID)
+        self.assertEqual(row.log_channel_id, LOG_CHANNEL_ID)
+        self.assertEqual(row.log_message_id, log_entry["message"].id)
+        self.assertTrue(row.dm_sent)
+        self.assertEqual(row.channel_id, channel.id)
+
+        confirmation_text = str(confirmation.response.edits[-1][0])
+        self.assertIn("now closed", confirmation_text.lower())
+        self.assertNotIn("⚠️", confirmation_text)
+
+    def test_close_handles_forbidden_dm_and_disabled_dm(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        self.log_channel.sent.clear()
+        self.add_history(channel, 1, "forbidden-dm")
+        self.opener.dm_error = discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"),
+            "Cannot send messages to this user",
+        )
+        _, confirm_view = self.request_close(
+            control_view, self.opener, channel
+        )
+        confirmation = self.confirm_close(
+            confirm_view, self.opener, channel
+        )
+
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).status, "closed")
+        self.assertEqual(self.opener.dm_messages, [])
+        self.assertEqual(len(self.log_channel.sent), 1)
+        entry = self.log_channel.sent[0]
+        self.assertIn("Ticket closed", entry["kwargs"]["embed"].title)
+        self.assertIn("file", entry["kwargs"])
+        row = app.db.get_latest_ticket_transcript(ticket.ticket_id)
+        self.assertEqual(row.trigger_type, "close")
+        self.assertFalse(row.dm_sent)
+        self.assertEqual(row.log_channel_id, LOG_CHANNEL_ID)
+        self.assertIsNotNone(row.log_message_id)
+        confirmation_text = str(confirmation.response.edits[-1][0])
+        self.assertIn("now closed", confirmation_text.lower())
+        self.assertNotIn("⚠️", confirmation_text)
+
+        self.configure(dm_transcripts=False)
+        _, panel_view_b, _ = self.post_panel(max_open_per_user=2)
+        ticket_b, channel_b, view_b, _, _ = self.open_ticket(
+            panel_view_b
+        )
+        self.log_channel.sent.clear()
+        self.add_history(channel_b, 1, "disabled-dm")
+        self.opener.dm_error = None
+        _, confirm_b = self.request_close(view_b, self.opener, channel_b)
+        self.confirm_close(confirm_b, self.opener, channel_b)
+
+        self.assertEqual(
+            app.db.get_ticket(ticket_b.ticket_id).status, "closed"
+        )
+        self.assertEqual(self.opener.dm_messages, [])
+        row_b = app.db.get_latest_ticket_transcript(ticket_b.ticket_id)
+        self.assertEqual(row_b.trigger_type, "close")
+        self.assertFalse(row_b.dm_sent)
+        self.assertEqual(row_b.log_channel_id, LOG_CHANNEL_ID)
+
+    def test_close_fetches_uncached_opener_for_dm(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        self.add_history(channel, 1, "fetched-opener")
+        self.guild.members.pop(OPENER_ID, None)
+        fetched = FakeMember(OPENER_ID)
+        self.bot.fetched_users[OPENER_ID] = fetched
+        _, confirm_view = self.request_close(
+            control_view, self.support, channel
+        )
+        self.confirm_close(confirm_view, self.support, channel)
+
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).status, "closed")
+        self.assertEqual(self.bot.fetch_user_calls, [OPENER_ID])
+        self.assertEqual(len(fetched.dm_messages), 1)
+        dm_content, dm_kwargs = fetched.dm_messages[0]
+        self.assertIsNone(dm_content)
+        self.assertIsInstance(dm_kwargs["file"].fp, io.BytesIO)
+        self.assertEqual(
+            dm_kwargs["file"].filename, "ticket-0001-transcript.html"
+        )
+        row = app.db.get_latest_ticket_transcript(ticket.ticket_id)
+        self.assertEqual(row.trigger_type, "close")
+        self.assertEqual(row.generated_by, SUPPORT_ID)
+        self.assertTrue(row.dm_sent)
+
+    def test_close_transcript_failure_keeps_ticket_closed_with_warning(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        self.log_channel.sent.clear()
+        channel.history_error = RuntimeError("history unavailable")
+        _, confirm_view = self.request_close(
+            control_view, self.opener, channel
+        )
+        confirmation = self.confirm_close(
+            confirm_view, self.opener, channel
+        )
+
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).status, "closed")
+        self.assertIs(
+            channel.set_permissions_calls[-1]["permissions"]["send_messages"],
+            False,
+        )
+        self.assertEqual(app.db.list_ticket_transcripts(ticket.ticket_id), [])
+        self.assertEqual(self.opener.dm_messages, [])
+        self.assertEqual(len(self.log_channel.sent), 1)
+        fallback = self.log_channel.sent[-1]
+        self.assertIn("Ticket closed", fallback["kwargs"]["embed"].title)
+        self.assertIsNone(fallback["kwargs"].get("file"))
+        confirmation_text = str(confirmation.response.edits[-1][0])
+        self.assertIn("⚠️", confirmation_text)
+        self.assertIn("still closed", confirmation_text)
+
+    def test_close_log_send_failure_still_dms_and_warns(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        self.log_channel.sent.clear()
+        self.add_history(channel, 1, "log-outage")
+        self.log_channel.send_error = RuntimeError("log outage")
+        _, confirm_view = self.request_close(
+            control_view, self.opener, channel
+        )
+        confirmation = self.confirm_close(
+            confirm_view, self.opener, channel
+        )
+
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).status, "closed")
+        self.assertEqual(self.log_channel.sent, [])
+        self.assertEqual(len(self.opener.dm_messages), 1)
+        row = app.db.get_latest_ticket_transcript(ticket.ticket_id)
+        self.assertEqual(row.trigger_type, "close")
+        self.assertTrue(row.dm_sent)
+        self.assertIsNone(row.log_channel_id)
+        self.assertIsNone(row.log_message_id)
+        confirmation_text = str(confirmation.response.edits[-1][0])
+        self.assertIn("⚠️", confirmation_text)
+        self.assertIn("could not be posted", confirmation_text)
+
+    def test_delete_open_ticket_generates_transcript(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        self.log_channel.sent.clear()
+        self.add_history(channel, 2, "delete-open")
+        self.guild.events.clear()
+        interaction = self.interaction(self.support, channel)
+        asyncio.run(control_view.delete_button.callback(interaction))
+
+        self.assertTrue(channel.deleted)
+        self.assertEqual(len(channel.delete_calls), 1)
+        self.assertEqual(channel.fetch_message_calls, [])
+        self.assertEqual(self.opener.dm_messages, [])
+        rows = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row.trigger_type, "delete")
+        self.assertEqual(row.message_count, 2)
+        self.assertFalse(row.truncated)
+        self.assertEqual(row.generated_by, SUPPORT_ID)
+        self.assertEqual(row.log_channel_id, LOG_CHANNEL_ID)
+        self.assertIsNotNone(row.log_message_id)
+        self.assertFalse(row.dm_sent)
+
+        self.assertEqual(len(self.log_channel.sent), 1)
+        entry = self.log_channel.sent[0]
+        self.assertIn("Ticket deleted", entry["kwargs"]["embed"].title)
+        file = entry["kwargs"]["file"]
+        self.assertEqual(file.filename, "ticket-0001-transcript.html")
+        self.assertIsInstance(file.fp, io.BytesIO)
+        html_bytes = read_upload(file)
+        self.assertIn(b"<!DOCTYPE html>", html_bytes)
+        self.assertIn(b"delete-open-1", html_bytes)
+        self.assertIn(b"delete-open-2", html_bytes)
+        self.assertEqual(entry["message"].id, row.log_message_id)
+
+        response_index = next(
+            index
+            for index, event in enumerate(self.guild.events)
+            if event[0] == "response.send_message"
+        )
+        delete_index = next(
+            index
+            for index, event in enumerate(self.guild.events)
+            if event[0] == "channel.delete"
+        )
+        self.assertLess(response_index, delete_index)
+        self.assertIn("Ticket deletion confirmed", self.texts(interaction))
+        self.assertTrue(interaction.response.messages[0][1]["ephemeral"])
+
+
+class TestTicketTranscriptHtml(TicketsTestCase):
+    def add_history(self, channel, count=2, prefix="history"):
+        channel.history_messages = [
+            make_transcript_message(
+                90000 + index, content=f"{prefix}-{index}"
+            )
+            for index in range(1, count + 1)
+        ]
+
+    def test_html_escapes_untrusted_content_and_blocks_unsafe_urls(self):
+        ticket = make_transcript_ticket(
+            category_label="<img src=x onerror=alert(1)>",
+            subject="<script>subject()</script>",
+            details='"><svg onload=alert(1)>',
+        )
+        embed = SimpleNamespace(
+            title="<script>embed()</script>",
+            url="javascript:alert(1)",
+            description="<img src=x onerror=alert(2)>",
+            fields=[
+                SimpleNamespace(
+                    name="<script>field()</script>",
+                    value="<svg onload=alert(3)>",
+                )
+            ],
+            footer=SimpleNamespace(text="<b>footer</b>"),
+            image=SimpleNamespace(url="javascript:alert(4)"),
+            thumbnail=SimpleNamespace(url="data:image/png;base64,AAAA"),
+            author=SimpleNamespace(name="<i>author</i>"),
+            color=SimpleNamespace(value=123456),
+        )
+        attachments = [
+            SimpleNamespace(
+                filename="<script>evil()</script>.png",
+                url="javascript:alert(5)",
+                proxy_url=None,
+                content_type="image/png",
+            ),
+            SimpleNamespace(
+                filename='evil" onclick="x.png',
+                url="data:text/html;base64,PHNjcmlwdD4=",
+                proxy_url=None,
+                content_type="image/png",
+            ),
+        ]
+        reference = SimpleNamespace(
+            resolved=make_transcript_message(
+                101,
+                content="<script>reply()</script>",
+                author=make_discord_user(
+                    1, "alice", display_name="<b>Alice</b>"
+                ),
+            )
+        )
+        message = make_transcript_message(
+            201,
+            content=(
+                '<script>alert("xss")</script>\n'
+                "second line & <b>bold</b>"
+            ),
+            author=make_discord_user(
+                2,
+                "eve&name",
+                display_name="<script>evil()</script>",
+                bot=True,
+                avatar_url="javascript:alert(6)",
+            ),
+            embeds=[embed],
+            attachments=attachments,
+            stickers=[SimpleNamespace(name="<svg onload=alert(7)>", id=1)],
+            reference=reference,
+        )
+        document = app.tickets.build_ticket_transcript_html(
+            ticket,
+            guild_name="<script>guild()</script>",
+            channel_name="<b>ticket</b>",
+            messages=[message],
+            generated_at=datetime.datetime(
+                2026, 1, 2, 5, 6, 7, tzinfo=datetime.timezone.utc
+            ),
+            opener_label="<script>opener()</script>",
+            claimer_label="<b>claimer</b>",
+            closer_label="<i>closer</i>",
+            generated_by_label="<u>generator</u>",
+        )
+        html_text = document.html
+
+        for forbidden in (
+            "<script>",
+            "<svg",
+            "<img src=x",
+            '<img class="avatar"',
+            'src="javascript:',
+            'href="javascript:',
+            'src="data:',
+            'href="data:',
+            'href="ftp:',
+        ):
+            self.assertNotIn(forbidden, html_text)
+
+        self.assertIn(
+            "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;",
+            html_text,
+        )
+        self.assertIn(
+            "second line &amp; &lt;b&gt;bold&lt;/b&gt;", html_text
+        )
+        self.assertIn("&lt;script&gt;guild()&lt;/script&gt;", html_text)
+        self.assertIn("&lt;b&gt;ticket&lt;/b&gt;", html_text)
+        self.assertIn("&lt;script&gt;embed()&lt;/script&gt;", html_text)
+        self.assertIn("&lt;img src=x onerror=alert(2)&gt;", html_text)
+        self.assertIn("&lt;script&gt;field()&lt;/script&gt;", html_text)
+        self.assertIn("&lt;b&gt;footer&lt;/b&gt;", html_text)
+        self.assertIn("&lt;i&gt;author&lt;/i&gt;", html_text)
+        self.assertIn("&lt;script&gt;evil()&lt;/script&gt;.png", html_text)
+        self.assertIn("&lt;script&gt;reply()&lt;/script&gt;", html_text)
+        self.assertIn("&lt;svg onload=alert(7)&gt;", html_text)
+        self.assertIn("&lt;script&gt;subject()&lt;/script&gt;", html_text)
+        self.assertIn(
+            "&quot;&gt;&lt;svg onload=alert(1)&gt;", html_text
+        )
+        self.assertIn("&lt;script&gt;opener()&lt;/script&gt;", html_text)
+        self.assertIn("&lt;b&gt;claimer&lt;/b&gt;", html_text)
+        self.assertIn("&lt;u&gt;generator&lt;/u&gt;", html_text)
+        self.assertIn('<div class="avatar avatar-fallback"', html_text)
+        self.assertIn("<style>", html_text)
+        self.assertNotIn("<link", html_text)
+        self.assertIn("i-GENTIC", html_text)
+        self.assertIn(
+            "2026-01-02 05:06:07 UTC", html_text
+        )
+        self.assertEqual(document.filename, "ticket-0012-transcript.html")
+        self.assertEqual(document.message_count, 1)
+        self.assertFalse(document.truncated)
+        self.assertEqual(document.html_bytes, html_text.encode("utf-8"))
+
+    def test_safe_links_embeds_attachments_stickers_and_replies(self):
+        channel = FakeChannel(self.guild, 88010, "ticket-0012")
+        bot_author = make_discord_user(
+            301,
+            "helper",
+            display_name="Helper Bot",
+            bot=True,
+            avatar_url="https://cdn.example/avatar.png?size=64&v=1",
+        )
+        embed = SimpleNamespace(
+            title="Docs",
+            url="https://example.com/docs?a=1&b=2",
+            description="Read this",
+            fields=[SimpleNamespace(name="Field", value="Value")],
+            footer=SimpleNamespace(text="Footer"),
+            image=SimpleNamespace(url="https://cdn.example/embed.png"),
+            thumbnail=None,
+            author=None,
+            color=SimpleNamespace(value=0x123456),
+        )
+        first = make_transcript_message(
+            301,
+            content="hello <world>",
+            author=bot_author,
+            embeds=[embed],
+            attachments=[
+                SimpleNamespace(
+                    filename="screenshot.png",
+                    url="https://cdn.example/shot.png",
+                    proxy_url=None,
+                    content_type="image/png",
+                ),
+                SimpleNamespace(
+                    filename="photo.JPG",
+                    url="https://cdn.example/photo.jpg",
+                    proxy_url=None,
+                    content_type=None,
+                ),
+                SimpleNamespace(
+                    filename="notes.txt",
+                    url="http://cdn.example/notes.txt",
+                    proxy_url=None,
+                    content_type="text/plain",
+                ),
+                SimpleNamespace(
+                    filename="bad.png",
+                    url="ftp://cdn.example/file.png",
+                    proxy_url=None,
+                    content_type="image/png",
+                ),
+            ],
+            stickers=[SimpleNamespace(name="Wave", id=1)],
+        )
+        cached_reply = make_transcript_message(
+            302,
+            content="cached reply text",
+            author=make_discord_user(302, "alice", display_name="Alice"),
+            reference=SimpleNamespace(
+                resolved=None, cached_message=first, id=301
+            ),
+        )
+        unresolved_reply = make_transcript_message(
+            303,
+            content="unresolved reply text",
+            author=make_discord_user(303, "bob", display_name="Bob"),
+            reference=SimpleNamespace(
+                resolved=None, cached_message=None, id=999
+            ),
+        )
+        resolved_reply = make_transcript_message(
+            304,
+            content="resolved reply text",
+            author=make_discord_user(304, "carol", display_name="Carol"),
+            reference=SimpleNamespace(
+                resolved=first, cached_message=None, id=301
+            ),
+        )
+        channel.history_messages = [
+            first,
+            cached_reply,
+            unresolved_reply,
+            resolved_reply,
+        ]
+        messages, truncated = asyncio.run(
+            app.tickets.collect_ticket_messages(channel)
+        )
+
+        self.assertFalse(truncated)
+        self.assertEqual(len(messages), 4)
+        self.assertEqual(
+            channel.history_calls,
+            [{"limit": 1001, "oldest_first": True, "kwargs": {}}],
+        )
+        self.assertEqual(channel.fetch_message_calls, [])
+
+        document = app.tickets.build_ticket_transcript_html(
+            make_transcript_ticket(),
+            guild_name=self.guild.name,
+            channel_name=channel.name,
+            messages=messages,
+        )
+        html_text = document.html
+
+        self.assertEqual(channel.fetch_message_calls, [])
+        self.assertEqual(document.message_count, 4)
+        self.assertFalse(document.truncated)
+        self.assertIn(
+            '<img class="avatar" '
+            'src="https://cdn.example/avatar.png?size=64&amp;v=1"',
+            html_text,
+        )
+        self.assertEqual(
+            html_text.count('<span class="badge">BOT</span>'), 1
+        )
+        self.assertIn(">Helper Bot</span>", html_text)
+        self.assertIn("hello &lt;world&gt;", html_text)
+        self.assertIn(
+            'href="https://example.com/docs?a=1&amp;b=2"', html_text
+        )
+        self.assertIn(
+            'rel="noopener noreferrer">Docs</a>', html_text
+        )
+        self.assertIn("border-left-color:#123456", html_text)
+        self.assertIn('<div class="embed-field-name">Field</div>', html_text)
+        self.assertIn("Footer</div>", html_text)
+        self.assertIn(
+            '<img class="embed-image" '
+            'src="https://cdn.example/embed.png"',
+            html_text,
+        )
+        self.assertIn(
+            'href="https://cdn.example/shot.png"', html_text
+        )
+        self.assertIn(
+            '<img class="attachment-image" '
+            'src="https://cdn.example/shot.png" '
+            'alt="screenshot.png"',
+            html_text,
+        )
+        self.assertIn(
+            '<img class="attachment-image" '
+            'src="https://cdn.example/photo.jpg" alt="photo.JPG"',
+            html_text,
+        )
+        self.assertIn(
+            'href="http://cdn.example/notes.txt"', html_text
+        )
+        self.assertNotIn(
+            '<img class="attachment-image" '
+            'src="http://cdn.example/notes.txt"',
+            html_text,
+        )
+        self.assertNotIn("ftp://cdn.example/file.png", html_text)
+        self.assertIn(
+            '<span class="attachment-name">bad.png</span>', html_text
+        )
+        self.assertIn("Sticker: Wave", html_text)
+        self.assertEqual(html_text.count('class="reply-preview"'), 2)
+        self.assertEqual(html_text.count("Replying to"), 2)
+        self.assertIn("Replying to Helper Bot", html_text)
+        self.assertIn("cached reply text", html_text)
+        self.assertIn("resolved reply text", html_text)
+        self.assertIn("unresolved reply text", html_text)
+        self.assertIn("@alice", html_text)
+        self.assertIn("i-GENTIC", html_text)
+
+    def test_history_cap_and_truncated_flag(self):
+        channel = FakeChannel(self.guild, 88020, "ticket-0013")
+        channel.history_messages = [
+            make_transcript_message(index, content=f"message-{index}")
+            for index in range(1, 6)
+        ]
+        messages, truncated = asyncio.run(
+            app.tickets.collect_ticket_messages(channel, max_messages=3)
+        )
+
+        self.assertTrue(truncated)
+        self.assertEqual([msg.id for msg in messages], [1, 2, 3])
+        self.assertEqual(
+            channel.history_calls[-1],
+            {"limit": 4, "oldest_first": True, "kwargs": {}},
+        )
+        document = app.tickets.build_ticket_transcript_html(
+            make_transcript_ticket(ticket_number=13),
+            guild_name="Guild",
+            channel_name="ticket-0013",
+            messages=messages,
+            truncated=truncated,
+            max_messages=3,
+        )
+        self.assertTrue(document.truncated)
+        self.assertEqual(document.message_count, 3)
+        self.assertIn("History truncated", document.html)
+        self.assertIn(
+            "capped at the first 3 messages", document.html
+        )
+        self.assertIn("<dd>3</dd>", document.html)
+        self.assertIn("message-1", document.html)
+        self.assertIn("message-3", document.html)
+        self.assertNotIn("message-4", document.html)
+        self.assertNotIn("message-5", document.html)
+
+        exact_channel = FakeChannel(self.guild, 88021, "ticket-0014")
+        exact_channel.history_messages = [
+            make_transcript_message(index, content=f"exact-{index}")
+            for index in range(1, 4)
+        ]
+        exact_messages, exact_truncated = asyncio.run(
+            app.tickets.collect_ticket_messages(
+                exact_channel, max_messages=3
+            )
+        )
+        self.assertFalse(exact_truncated)
+        self.assertEqual(len(exact_messages), 3)
+        self.assertEqual(exact_channel.history_calls[-1]["limit"], 4)
+        full_document = app.tickets.build_ticket_transcript_html(
+            make_transcript_ticket(ticket_number=14),
+            guild_name="Guild",
+            channel_name="ticket-0014",
+            messages=exact_messages,
+            truncated=exact_truncated,
+            max_messages=3,
+        )
+        self.assertFalse(full_document.truncated)
+        self.assertNotIn("History truncated", full_document.html)
+
+    def test_payload_size_guard_trims_oldest_and_falls_back(self):
+        limit = int(7.5 * 1024 * 1024)
+        self.assertEqual(app.tickets.TRANSCRIPT_MAX_BYTES, limit)
+
+        messages = [
+            make_transcript_message(1, content="A" * 4_000_000),
+            make_transcript_message(2, content="B" * 4_000_000),
+            make_transcript_message(3, content="C" * 4_000_000),
+            make_transcript_message(4, content="newest-message"),
+        ]
+        document = app.tickets.build_ticket_transcript_html(
+            make_transcript_ticket(ticket_number=15),
+            guild_name="Guild",
+            channel_name="ticket-0015",
+            messages=messages,
+        )
+
+        self.assertTrue(document.truncated)
+        self.assertLessEqual(len(document.html_bytes), limit)
+        self.assertEqual(document.message_count, 2)
+        self.assertIn("newest-message", document.html)
+        self.assertIn("C" * 1000, document.html)
+        self.assertNotIn("A" * 1000, document.html)
+        self.assertNotIn("B" * 1000, document.html)
+        self.assertIn("History truncated", document.html)
+        self.assertIn(
+            "oldest 2 message(s) were omitted", document.html
+        )
+        self.assertEqual(document.html_bytes, document.html.encode("utf-8"))
+
+        fallback = app.tickets.build_ticket_transcript_html(
+            make_transcript_ticket(
+                ticket_number=16,
+                details="D" * 5000,
+            ),
+            guild_name="Guild",
+            channel_name="ticket-0016",
+            messages=[make_transcript_message(1, content="ignored")],
+            max_bytes=2000,
+        )
+
+        self.assertTrue(fallback.truncated)
+        self.assertEqual(fallback.message_count, 0)
+        self.assertLessEqual(len(fallback.html_bytes), 2000)
+        self.assertIn(
+            "could not include the message history", fallback.html
+        )
+        self.assertIn("metadata is preserved", fallback.html)
+        self.assertIn("D" * 400, fallback.html)
+        self.assertNotIn("D" * 401, fallback.html)
+        self.assertIn("i-GENTIC", fallback.html)
+        self.assertNotIn("ignored", fallback.html)
+
+        unknown = app.tickets.build_ticket_transcript_html(
+            make_transcript_ticket(ticket_number=None),
+            guild_name="Guild",
+            channel_name="ticket-unknown",
+            messages=[],
+        )
+        self.assertEqual(unknown.filename, "ticket-unknown-transcript.html")
+        self.assertIn("No messages were included", unknown.html)
+
+
+    def test_delete_closed_ticket_skips_duplicate_when_transcript_exists(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        self.add_history(channel, 1, "closed-delete")
+        _, confirm_view = self.request_close(
+            control_view, self.opener, channel
+        )
+        self.confirm_close(confirm_view, self.opener, channel)
+        closed_view = channel.sent[0]["message"].edits[-1]["view"]
+        rows_before = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual([row.trigger_type for row in rows_before], ["close"])
+        dm_count = len(self.opener.dm_messages)
+        self.log_channel.sent.clear()
+        self.guild.events.clear()
+        interaction = self.interaction(self.support, channel)
+        asyncio.run(closed_view.delete_button.callback(interaction))
+
+        self.assertTrue(channel.deleted)
+        rows_after = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual(len(rows_after), 1)
+        self.assertEqual(len(self.log_channel.sent), 1)
+        entry = self.log_channel.sent[-1]
+        self.assertIn("Ticket deleted", entry["kwargs"]["embed"].title)
+        self.assertIsNone(entry["kwargs"].get("file"))
+        self.assertEqual(len(self.opener.dm_messages), dm_count)
+        response_index = next(
+            index
+            for index, event in enumerate(self.guild.events)
+            if event[0] == "response.send_message"
+        )
+        delete_index = next(
+            index
+            for index, event in enumerate(self.guild.events)
+            if event[0] == "channel.delete"
+        )
+        self.assertLess(response_index, delete_index)
+        self.assertIn("Ticket deletion confirmed", self.texts(interaction))
+        self.assertTrue(interaction.response.messages[0][1]["ephemeral"])
+
+    def test_delete_closed_ticket_without_transcript_generates_one(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        self.add_history(channel, 2, "closed-no-row")
+        self.assertTrue(app.db.close_ticket(ticket.ticket_id, SUPPORT_ID))
+        self.assertEqual(app.db.list_ticket_transcripts(ticket.ticket_id), [])
+        self.log_channel.sent.clear()
+        interaction = self.interaction(self.support, channel)
+        asyncio.run(control_view.delete_button.callback(interaction))
+
+        self.assertTrue(channel.deleted)
+        rows = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row.trigger_type, "delete")
+        self.assertEqual(row.message_count, 2)
+        self.assertEqual(row.generated_by, SUPPORT_ID)
+        self.assertIsNotNone(row.log_message_id)
+        entry = self.log_channel.sent[-1]
+        self.assertIn("Ticket deleted", entry["kwargs"]["embed"].title)
+        file = entry["kwargs"]["file"]
+        self.assertEqual(file.filename, "ticket-0001-transcript.html")
+        html_bytes = read_upload(file)
+        self.assertIn(b"closed-no-row-1", html_bytes)
+        self.assertIn(b"closed-no-row-2", html_bytes)
+
+    def test_reopen_then_delete_generates_delete_transcript(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        self.add_history(channel, 1, "reopen-delete")
+        _, confirm_view = self.request_close(
+            control_view, self.opener, channel
+        )
+        self.confirm_close(confirm_view, self.opener, channel)
+        closed_view = channel.sent[0]["message"].edits[-1]["view"]
+        reopen = self.interaction(
+            self.support, channel, message=channel.sent[0]["message"]
+        )
+        asyncio.run(closed_view.close_button.callback(reopen))
+        reopened_view = reopen.response.edits[-1][1]["view"]
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).status, "open")
+        self.assertEqual(
+            [row.trigger_type for row in app.db.list_ticket_transcripts(ticket.ticket_id)],
+            ["close"],
+        )
+        log_count = len(self.log_channel.sent)
+        delete = self.interaction(self.support, channel)
+        asyncio.run(reopened_view.delete_button.callback(delete))
+
+        self.assertTrue(channel.deleted)
+        rows = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual([row.trigger_type for row in rows], ["close", "delete"])
+        self.assertEqual(len(self.log_channel.sent), log_count + 1)
+        entry = self.log_channel.sent[-1]
+        self.assertIn("Ticket deleted", entry["kwargs"]["embed"].title)
+        file = entry["kwargs"]["file"]
+        self.assertEqual(file.filename, "ticket-0001-transcript.html")
+        self.assertIn(b"reopen-delete-1", read_upload(file))
+        self.assertIn("Ticket deletion confirmed", self.texts(delete))
+
+    def test_delete_transcript_failure_still_confirms_and_deletes(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        channel.history_error = RuntimeError("history down")
+        self.log_channel.sent.clear()
+        self.guild.events.clear()
+        interaction = self.interaction(self.support, channel)
+        asyncio.run(control_view.delete_button.callback(interaction))
+
+        self.assertTrue(channel.deleted)
+        self.assertEqual(len(channel.delete_calls), 1)
+        self.assertEqual(app.db.list_ticket_transcripts(ticket.ticket_id), [])
+        self.assertEqual(len(self.log_channel.sent), 1)
+        entry = self.log_channel.sent[-1]
+        self.assertIn("Ticket deleted", entry["kwargs"]["embed"].title)
+        self.assertIsNone(entry["kwargs"].get("file"))
+        response_index = next(
+            index
+            for index, event in enumerate(self.guild.events)
+            if event[0] == "response.send_message"
+        )
+        delete_index = next(
+            index
+            for index, event in enumerate(self.guild.events)
+            if event[0] == "channel.delete"
+        )
+        self.assertLess(response_index, delete_index)
+        self.assertIn("Ticket deletion confirmed", self.texts(interaction))
+        self.assertTrue(interaction.response.messages[0][1]["ephemeral"])
+
+
+class TestTicketTranscriptCommand(TicketsTestCase):
+    def add_history(self, channel, count=2, prefix="manual"):
+        channel.history_messages = [
+            make_transcript_message(
+                95000 + index, content=f"{prefix}-{index}"
+            )
+            for index in range(1, count + 1)
+        ]
+
+    def test_transcript_requires_tracked_channel_and_staff(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, _, _, _ = self.open_ticket(panel_view)
+
+        outside = self.interaction(self.staff, self.panel_channel)
+        self.invoke("transcript", outside)
+        self.assertIn("tracked ticket channel", self.texts(outside))
+        self.assertFalse(outside.response.deferred)
+        self.assertEqual(outside.followup.messages, [])
+
+        denied = self.interaction(self.outsider, channel)
+        self.invoke("transcript", denied)
+        self.assertIn("support role", self.texts(denied))
+        self.assertFalse(denied.response.deferred)
+        self.assertEqual(denied.followup.messages, [])
+        self.assertEqual(app.db.list_ticket_transcripts(ticket.ticket_id), [])
+        self.assertEqual(self.log_channel.sent[-1]["kwargs"]["embed"].title, "🎫 Ticket created")
+
+    def test_transcript_manual_ephemeral_and_optional_log_copy(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, _, _, _ = self.open_ticket(panel_view)
+        self.add_history(channel, 2, "manual-msg")
+        self.log_channel.sent.clear()
+
+        interaction = self.interaction(self.support, channel)
+        self.invoke("transcript", interaction, True)
+
+        self.assertTrue(interaction.response.deferred)
+        self.assertEqual(interaction.response.messages, [])
+        self.assertEqual(len(interaction.followup.messages), 1)
+        content, kwargs = interaction.followup.messages[0]
+        self.assertTrue(kwargs["ephemeral"])
+        self.assertIn("Transcript for ticket #0001 generated", content)
+        self.assertIn("2 message(s)", content)
+        self.assertIn("copy was also posted", content)
+        file = kwargs["file"]
+        self.assertEqual(file.filename, "ticket-0001-transcript.html")
+        self.assertIsInstance(file.fp, io.BytesIO)
+        self.assertEqual(kwargs["embed"].title, "📄 Ticket Transcript")
+        manual_bytes = read_upload(file)
+        self.assertIn(b"<!DOCTYPE html>", manual_bytes)
+        self.assertIn(b"manual-msg-1", manual_bytes)
+        self.assertIn(b"manual-msg-2", manual_bytes)
+        self.assertEqual(channel.fetch_message_calls, [])
+        self.assertEqual(channel.history_calls[-1]["limit"], 1001)
+        self.assertEqual(channel.history_calls[-1]["oldest_first"], True)
+
+        self.assertEqual(len(self.log_channel.sent), 1)
+        log_entry = self.log_channel.sent[0]
+        log_kwargs = log_entry["kwargs"]
+        log_file = log_kwargs["file"]
+        self.assertIn("Ticket Transcript", log_kwargs["embed"].title)
+        self.assertIsInstance(log_file.fp, io.BytesIO)
+        self.assertIsNot(log_file.fp, file.fp)
+        self.assertEqual(read_upload(log_file), manual_bytes)
+        file.fp.seek(0)
+        file.fp.read()
+        self.assertEqual(read_upload(log_file), manual_bytes)
+
+        rows = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row.trigger_type, "manual")
+        self.assertEqual(row.message_count, 2)
+        self.assertFalse(row.truncated)
+        self.assertEqual(row.generated_by, SUPPORT_ID)
+        self.assertEqual(row.log_channel_id, LOG_CHANNEL_ID)
+        self.assertEqual(row.log_message_id, log_entry["message"].id)
+        self.assertFalse(row.dm_sent)
+
+        log_count = len(self.log_channel.sent)
+        second = self.interaction(self.staff, channel)
+        self.invoke("transcript", second)
+        self.assertEqual(len(self.log_channel.sent), log_count)
+        self.assertTrue(second.response.deferred)
+        content_2, kwargs_2 = second.followup.messages[0]
+        self.assertTrue(kwargs_2["ephemeral"])
+        self.assertNotIn("copy was also posted", content_2)
+        self.assertIsInstance(kwargs_2["file"].fp, io.BytesIO)
+        self.assertIsNot(kwargs_2["file"].fp, kwargs["file"].fp)
+        rows = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1].trigger_type, "manual")
+        self.assertEqual(rows[-1].generated_by, STAFF_ID)
+        self.assertIsNone(rows[-1].log_channel_id)
+        self.assertIsNone(rows[-1].log_message_id)
+        self.assertFalse(rows[-1].dm_sent)
+
+    def test_transcript_log_channel_missing_or_inaccessible(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, _, _, _ = self.open_ticket(panel_view)
+        self.add_history(channel, 1, "no-log")
+        self.log_channel.sent.clear()
+
+        self.configure(log_channel=False)
+        missing = self.interaction(self.support, channel)
+        self.invoke("transcript", missing, True)
+        content, kwargs = missing.followup.messages[0]
+        self.assertTrue(kwargs["ephemeral"])
+        self.assertIn("No ticket log channel is configured", content)
+        self.assertIn("file", kwargs)
+        self.assertEqual(self.log_channel.sent, [])
+        row = app.db.get_latest_ticket_transcript(ticket.ticket_id)
+        self.assertEqual(row.trigger_type, "manual")
+        self.assertIsNone(row.log_channel_id)
+        self.assertIsNone(row.log_message_id)
+
+        self.configure(log_channel=True)
+        self.assertIsNotNone(
+            app.db.get_ticket_settings(GUILD_A).log_channel_id
+        )
+        self.guild.channels.pop(LOG_CHANNEL_ID, None)
+        inaccessible = self.interaction(self.support, channel)
+        self.invoke("transcript", inaccessible, True)
+        content_b, kwargs_b = inaccessible.followup.messages[0]
+        self.assertTrue(kwargs_b["ephemeral"])
+        self.assertIn("is not accessible", content_b)
+        self.assertIn("file", kwargs_b)
+        rows = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual(len(rows), 2)
+        self.assertIsNone(rows[-1].log_channel_id)
+        self.assertIsNone(rows[-1].log_message_id)
+
+    def test_transcript_per_ticket_support_role_and_permission_auth(self):
+        custom_role = self.guild.add_role(
+            FakeRole(CUSTOM_SUPPORT_ROLE_ID, "Billing")
+        )
+        custom_support = self.guild.add_member(
+            FakeMember(CUSTOM_SUPPORT_ID, roles=[custom_role])
+        )
+        admin = self.guild.add_member(
+            FakeMember(
+                18999,
+                permissions=FakePermissions(administrator=True),
+            )
+        )
+        panel, _, _ = self.post_panel(style="button")
+        entry, _ = self.add_category(
+            panel.panel_id,
+            "Billing",
+            support_role=custom_role,
+            ask_form=False,
+            prefix="billing",
+        )
+        self.open_from_category(panel, entry)
+        ticket = app.db.list_tickets(GUILD_A)[-1]
+        channel = self.guild.get_channel(ticket.channel_id)
+        self.add_history(channel, 1, "auth-msg")
+
+        denied = self.interaction(self.support, channel)
+        self.invoke("transcript", denied)
+        self.assertIn("support role", self.texts(denied).lower())
+        self.assertEqual(app.db.list_ticket_transcripts(ticket.ticket_id), [])
+
+        custom = self.interaction(custom_support, channel)
+        self.invoke("transcript", custom)
+        self.assertEqual(len(custom.followup.messages), 1)
+        self.assertIn("file", custom.followup.messages[0][1])
+
+        staff = self.interaction(self.staff, channel)
+        self.invoke("transcript", staff)
+        self.assertEqual(len(staff.followup.messages), 1)
+        self.assertIn("file", staff.followup.messages[0][1])
+
+        administrator = self.interaction(admin, channel)
+        self.invoke("transcript", administrator)
+        self.assertEqual(len(administrator.followup.messages), 1)
+        self.assertIn("file", administrator.followup.messages[0][1])
+
+        rows = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(
+            [row.trigger_type for row in rows],
+            ["manual", "manual", "manual"],
+        )
+        self.assertEqual(
+            [row.generated_by for row in rows],
+            [CUSTOM_SUPPORT_ID, STAFF_ID, 18999],
+        )
+
+    def test_transcript_generation_and_log_failure_report_cleanly(self):
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, _, _, _ = self.open_ticket(panel_view)
+        self.log_channel.sent.clear()
+        channel.history_error = RuntimeError("history boom")
+        failed = self.interaction(self.support, channel)
+        self.invoke("transcript", failed)
+
+        self.assertTrue(failed.response.deferred)
+        self.assertEqual(len(failed.followup.messages), 1)
+        content, kwargs = failed.followup.messages[0]
+        self.assertIn("Could not generate the transcript", content)
+        self.assertTrue(kwargs["ephemeral"])
+        self.assertIsNone(kwargs.get("file"))
+        self.assertEqual(app.db.list_ticket_transcripts(ticket.ticket_id), [])
+        self.assertEqual(self.log_channel.sent, [])
+
+        channel.history_error = None
+        self.add_history(channel, 1, "log-fail")
+        self.log_channel.send_error = discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"),
+            "Missing Permissions",
+        )
+        log_failed = self.interaction(self.support, channel)
+        self.invoke("transcript", log_failed, True)
+        content_b, kwargs_b = log_failed.followup.messages[0]
+        self.assertIn("could not be posted", content_b)
+        self.assertTrue(kwargs_b["ephemeral"])
+        self.assertIn("file", kwargs_b)
+        self.assertEqual(self.log_channel.sent, [])
+        rows = app.db.list_ticket_transcripts(ticket.ticket_id)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].trigger_type, "manual")
+        self.assertIsNone(rows[0].log_channel_id)
+        self.assertIsNone(rows[0].log_message_id)
 
 
 if __name__ == "__main__":

@@ -3,8 +3,12 @@
 import asyncio
 import datetime
 import functools
+import html
+import io
 import logging
 import re
+import urllib.parse
+from dataclasses import dataclass
 from typing import Literal, Optional
 
 import discord
@@ -28,6 +32,12 @@ CATEGORY_DROPDOWN_LIMIT = 25
 MODAL_LABEL_MAX_LENGTH = 45
 SUBJECT_MAX_LENGTH = 100
 DETAILS_MAX_LENGTH = 1000
+TRANSCRIPT_MAX_MESSAGES = 1000
+TRANSCRIPT_MAX_BYTES = int(7.5 * 1024 * 1024)
+TRANSCRIPT_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+TRANSCRIPT_TRIGGER_CLOSE = "close"
+TRANSCRIPT_TRIGGER_DELETE = "delete"
+TRANSCRIPT_TRIGGER_MANUAL = "manual"
 CATEGORY_PERMISSIONS = (
     "view_channel",
     "manage_channels",
@@ -196,6 +206,897 @@ def _clean_emoji_text(value):
         raise ValueError("invalid emoji")
 
     return text
+
+
+_TRANSCRIPT_CSS = """
+:root {
+  color-scheme: dark;
+  --bg: #1e1f22;
+  --bg-elevated: #2b2d31;
+  --bg-message: #313338;
+  --border: #3f4147;
+  --text: #dbdee1;
+  --muted: #949ba4;
+  --accent: #5865f2;
+  --link: #00a8fc;
+  --warning-bg: #3b2f1a;
+  --warning-border: #f0b232;
+  --code-bg: #232428;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  line-height: 1.45;
+}
+.transcript { max-width: 1040px; margin: 0 auto; padding: 28px 18px 48px; }
+.ticket-header {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+  margin-bottom: 20px;
+}
+.header-top h1 { margin: 0 0 4px; font-size: 1.55rem; color: #fff; }
+.guild-name { margin: 0; color: var(--muted); font-size: 0.95rem; }
+.truncation-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 14px 0;
+  padding: 11px 13px;
+  border: 1px solid var(--warning-border);
+  border-radius: 7px;
+  background: var(--warning-bg);
+  color: #f8e3b0;
+}
+.metadata {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 10px 18px;
+  margin: 16px 0 0;
+}
+.meta-item { min-width: 0; }
+.metadata dt {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.metadata dd { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.messages { display: flex; flex-direction: column; gap: 12px; }
+.message {
+  display: flex;
+  gap: 12px;
+  padding: 14px;
+  background: var(--bg-message);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  flex: 0 0 40px;
+  object-fit: cover;
+  background: var(--accent);
+}
+.avatar-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-weight: 700;
+}
+.message-body { min-width: 0; flex: 1 1 auto; }
+.message-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.author { font-weight: 700; color: #fff; }
+.username { color: var(--muted); font-size: 0.86rem; }
+.badge {
+  border-radius: 4px;
+  padding: 1px 5px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.timestamp { color: var(--muted); font-size: 0.78rem; }
+.content { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.muted { color: var(--muted); font-style: italic; }
+.reply-preview {
+  margin: 8px 0 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--accent);
+  background: var(--code-bg);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+.reply-label { font-weight: 600; margin-right: 6px; }
+.reply-content { white-space: pre-wrap; overflow-wrap: anywhere; }
+.embed {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-left: 4px solid var(--accent);
+  border-radius: 5px;
+  background: var(--code-bg);
+}
+.embed-author { color: var(--muted); font-size: 0.85rem; margin-bottom: 3px; }
+.embed-title { font-weight: 700; color: #fff; margin-bottom: 4px; }
+.embed-title a { color: #fff; }
+.embed-description { white-space: pre-wrap; overflow-wrap: anywhere; }
+.embed-fields { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; }
+.embed-field-name { font-weight: 700; font-size: 0.9rem; }
+.embed-field-value { white-space: pre-wrap; overflow-wrap: anywhere; }
+.embed-footer { margin-top: 8px; color: var(--muted); font-size: 0.8rem; }
+.embed-image { max-width: 100%; max-height: 420px; border-radius: 5px; margin-top: 8px; display: block; }
+.attachments { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.attachment a { color: var(--link); overflow-wrap: anywhere; }
+.attachment-image { display: block; max-width: 100%; max-height: 420px; border-radius: 6px; margin-top: 6px; }
+.stickers { margin-top: 8px; color: var(--muted); font-size: 0.88rem; }
+.sticker { display: inline-block; margin-right: 8px; }
+.empty-state { color: var(--muted); font-style: italic; padding: 18px 0; }
+.transcript-footer {
+  margin-top: 24px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.82rem;
+  text-align: center;
+}
+"""
+
+
+@dataclass(frozen=True)
+class TicketTranscriptDocument:
+    html: str
+    html_bytes: bytes
+    filename: str
+    message_count: int
+    truncated: bool
+
+
+def _obj_value(obj, name, default=None):
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+
+    return getattr(obj, name, default)
+
+
+def _escape_html(value):
+    if value is None:
+        return ""
+
+    return html.escape(str(value), quote=True)
+
+
+def _safe_http_url(value):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+
+    if not text or any(ord(char) < 0x20 or ord(char) == 0x7F for char in text):
+        return None
+
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return None
+
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+
+    return text
+
+
+def _format_utc_datetime(value):
+    if value is None:
+        return "Unknown"
+
+    if isinstance(value, str):
+        text = value.strip()
+
+        if not text:
+            return "Unknown"
+
+        try:
+            value = datetime.datetime.fromisoformat(
+                text[:-1] + "+00:00" if text.endswith("Z") else text
+            )
+        except ValueError:
+            return text
+
+    if isinstance(value, datetime.datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=datetime.timezone.utc)
+
+        value = value.astimezone(datetime.timezone.utc)
+        return value.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    return str(value)
+
+
+def _ticket_number_value(ticket):
+    try:
+        number = int(getattr(ticket, "ticket_number", None))
+    except (TypeError, ValueError):
+        return None
+
+    return number if number >= 0 else None
+
+
+def _transcript_filename(ticket):
+    number = _ticket_number_value(ticket)
+
+    if number is None:
+        return "ticket-unknown-transcript.html"
+
+    return f"ticket-{number:04d}-transcript.html"
+
+
+def _avatar_url(author):
+    for attribute in ("display_avatar", "avatar"):
+        avatar = getattr(author, attribute, None)
+        url = _safe_http_url(_obj_value(avatar, "url"))
+
+        if url:
+            return url
+
+    return None
+
+
+def _render_reply_preview(message):
+    reference = getattr(message, "reference", None)
+
+    if reference is None:
+        return ""
+
+    resolved = getattr(reference, "resolved", None)
+
+    if resolved is None:
+        resolved = getattr(reference, "cached_message", None)
+
+    if resolved is None:
+        return ""
+
+    author = getattr(resolved, "author", None)
+    author_name = (
+        getattr(author, "display_name", None)
+        or getattr(author, "name", None)
+        or "Unknown"
+    )
+    content = str(getattr(resolved, "content", None) or "").strip()
+
+    if not content:
+        attachments = getattr(resolved, "attachments", None) or []
+        content = (
+            f"[{len(attachments)} attachment(s)]" if attachments else "[no content]"
+        )
+
+    if len(content) > 200:
+        content = content[:197] + "..."
+
+    return (
+        '<blockquote class="reply-preview">'
+        f'<span class="reply-label">Replying to '
+        f"{_escape_html(author_name)}</span>"
+        f'<span class="reply-content">{_escape_html(content)}</span>'
+        "</blockquote>"
+    )
+
+
+def _safe_embed_color(embed):
+    color = _obj_value(embed, "color")
+    raw = _obj_value(color, "value")
+
+    if isinstance(raw, int) and 0 <= raw <= 0xFFFFFF:
+        return f"#{raw:06x}"
+
+    return "#5865f2"
+
+
+def _render_embed_html(embed):
+    color = _safe_embed_color(embed)
+    parts = []
+    author = _obj_value(embed, "author")
+    author_name = _obj_value(author, "name")
+
+    if author_name:
+        parts.append(
+            f'<div class="embed-author">{_escape_html(author_name)}</div>'
+        )
+
+    title = _obj_value(embed, "title")
+    url = _safe_http_url(_obj_value(embed, "url"))
+
+    if title:
+        escaped_title = _escape_html(title)
+
+        if url:
+            parts.append(
+                '<div class="embed-title">'
+                f'<a href="{_escape_html(url)}" target="_blank" '
+                f'rel="noopener noreferrer">{escaped_title}</a></div>'
+            )
+        else:
+            parts.append(f'<div class="embed-title">{escaped_title}</div>')
+    elif url:
+        parts.append(
+            '<div class="embed-title">'
+            f'<a href="{_escape_html(url)}" target="_blank" '
+            f'rel="noopener noreferrer">{_escape_html(url)}</a></div>'
+        )
+
+    description = _obj_value(embed, "description")
+
+    if description:
+        parts.append(
+            '<div class="embed-description">'
+            f"{_escape_html(description)}</div>"
+        )
+
+    fields = _obj_value(embed, "fields") or []
+
+    if fields:
+        field_parts = []
+
+        for field in fields:
+            name = _obj_value(field, "name") or ""
+            value = _obj_value(field, "value") or ""
+            field_parts.append(
+                '<div class="embed-field">'
+                f'<div class="embed-field-name">{_escape_html(name)}</div>'
+                f'<div class="embed-field-value">{_escape_html(value)}</div>'
+                "</div>"
+            )
+
+        parts.append(
+            '<div class="embed-fields">' + "".join(field_parts) + "</div>"
+        )
+
+    for attribute in ("image", "thumbnail"):
+        media = _obj_value(embed, attribute)
+        media_url = _safe_http_url(_obj_value(media, "url"))
+
+        if media_url:
+            parts.append(
+                f'<img class="embed-image" src="{_escape_html(media_url)}" '
+                'alt="Embed image" loading="lazy">'
+            )
+
+    footer = _obj_value(embed, "footer")
+    footer_text = _obj_value(footer, "text")
+
+    if footer_text:
+        parts.append(
+            f'<div class="embed-footer">{_escape_html(footer_text)}</div>'
+        )
+
+    if not parts:
+        return ""
+
+    return (
+        f'<div class="embed" style="border-left-color:{color}">'
+        + "".join(parts)
+        + "</div>"
+    )
+
+
+def _render_attachments_html(message):
+    attachments = getattr(message, "attachments", None) or []
+
+    if not attachments:
+        return ""
+
+    items = []
+
+    for attachment in attachments:
+        filename = (
+            getattr(attachment, "filename", None)
+            or getattr(attachment, "name", None)
+            or "attachment"
+        )
+        filename = str(filename)
+        url = _safe_http_url(getattr(attachment, "url", None)) or _safe_http_url(
+            getattr(attachment, "proxy_url", None)
+        )
+
+        if url is None:
+            items.append(
+                '<div class="attachment">'
+                f'<span class="attachment-name">{_escape_html(filename)}</span>'
+                "</div>"
+            )
+            continue
+
+        content_type = str(getattr(attachment, "content_type", None) or "").lower()
+        is_image = content_type.startswith("image/") or filename.lower().endswith(
+            TRANSCRIPT_IMAGE_EXTENSIONS
+        )
+        preview = ""
+
+        if is_image:
+            preview = (
+                f'<img class="attachment-image" src="{_escape_html(url)}" '
+                f'alt="{_escape_html(filename)}" loading="lazy">'
+            )
+
+        items.append(
+            '<div class="attachment">'
+            f'<a href="{_escape_html(url)}" target="_blank" '
+            f'rel="noopener noreferrer">{_escape_html(filename)}</a>'
+            f"{preview}</div>"
+        )
+
+    return '<div class="attachments">' + "".join(items) + "</div>"
+
+
+def _render_stickers_html(message):
+    stickers = getattr(message, "stickers", None) or []
+
+    if not stickers:
+        return ""
+
+    items = []
+
+    for sticker in stickers:
+        name = getattr(sticker, "name", None) or (
+            f"sticker-{getattr(sticker, 'id', 'unknown')}"
+        )
+        items.append(
+            f'<span class="sticker">Sticker: {_escape_html(name)}</span>'
+        )
+
+    return '<div class="stickers">' + "".join(items) + "</div>"
+
+
+def _render_message_html(message):
+    author = getattr(message, "author", None)
+    display_name = (
+        getattr(author, "display_name", None)
+        or getattr(author, "name", None)
+        or "Unknown"
+    )
+    username = getattr(author, "name", None)
+    is_bot = bool(getattr(author, "bot", False))
+    avatar_url = _avatar_url(author)
+    message_id = getattr(message, "id", None)
+
+    try:
+        element_id = f' id="message-{int(message_id)}"'
+    except (TypeError, ValueError):
+        element_id = ""
+
+    if avatar_url:
+        avatar = (
+            f'<img class="avatar" src="{_escape_html(avatar_url)}" '
+            f'alt="{_escape_html(display_name)} avatar" loading="lazy">'
+        )
+    else:
+        avatar = (
+            '<div class="avatar avatar-fallback" aria-hidden="true">'
+            f"{_escape_html(str(display_name)[:1].upper() or '?')}</div>"
+        )
+
+    meta_parts = [f'<span class="author">{_escape_html(display_name)}</span>']
+
+    if username and username != display_name:
+        meta_parts.append(
+            f'<span class="username">@{_escape_html(username)}</span>'
+        )
+
+    if is_bot:
+        meta_parts.append('<span class="badge">BOT</span>')
+
+    meta_parts.append(
+        f'<time class="timestamp">{_escape_html(_format_utc_datetime(getattr(message, "created_at", None)))}</time>'
+    )
+
+    parts = [
+        f"<article class=\"message\"{element_id}>",
+        avatar,
+        '<div class="message-body">',
+        '<div class="message-meta">' + "".join(meta_parts) + "</div>",
+    ]
+    reply_html = _render_reply_preview(message)
+
+    if reply_html:
+        parts.append(reply_html)
+
+    content = getattr(message, "content", None)
+
+    if content:
+        parts.append(f'<div class="content">{_escape_html(content)}</div>')
+
+    embeds = getattr(message, "embeds", None) or []
+
+    for embed in embeds:
+        if embed is not None:
+            parts.append(_render_embed_html(embed))
+
+    attachments_html = _render_attachments_html(message)
+
+    if attachments_html:
+        parts.append(attachments_html)
+
+    stickers_html = _render_stickers_html(message)
+
+    if stickers_html:
+        parts.append(stickers_html)
+
+    if not content and not embeds and not attachments_html and not stickers_html:
+        parts.append('<div class="content muted">(no content)</div>')
+
+    parts.append("</div></article>")
+    return "".join(parts)
+
+
+def _transcript_metadata_items(
+    ticket,
+    *,
+    guild_name,
+    channel_name,
+    opener_label,
+    claimer_label,
+    closer_label,
+    generated_at_text,
+    generated_by_label,
+    message_count,
+):
+    number = _ticket_number_value(ticket)
+    ticket_text = f"#{number:04d}" if number is not None else "Unknown"
+    items = [
+        ("Guild", guild_name or "Unknown Guild"),
+        ("Channel", channel_name or "Unknown Channel"),
+        ("Ticket", ticket_text),
+        ("Status", getattr(ticket, "status", None) or "unknown"),
+    ]
+    category_label = getattr(ticket, "category_label", None)
+
+    if category_label:
+        items.append(("Category", category_label))
+
+    opener_id = getattr(ticket, "opener_id", None)
+    items.append(
+        (
+            "Opener",
+            opener_label
+            or (f"User ID {opener_id}" if opener_id is not None else "Unknown"),
+        )
+    )
+
+    if getattr(ticket, "claimed_by", None) is not None:
+        items.append(
+            (
+                "Claimer",
+                claimer_label or f"User ID {ticket.claimed_by}",
+            )
+        )
+
+    if getattr(ticket, "closed_by", None) is not None:
+        items.append(
+            (
+                "Closer",
+                closer_label or f"User ID {ticket.closed_by}",
+            )
+        )
+
+    subject = getattr(ticket, "subject", None)
+
+    if subject:
+        items.append(("Subject", subject))
+
+    details = getattr(ticket, "details", None)
+
+    if details:
+        items.append(("Details", details))
+
+    items.append(
+        ("Created", _format_utc_datetime(getattr(ticket, "created_at", None)))
+    )
+    items.append(("Generated", generated_at_text))
+    items.append(("Messages", str(message_count)))
+
+    if generated_by_label:
+        items.append(("Generated by", generated_by_label))
+
+    return items
+
+
+def _render_transcript_document_html(
+    ticket,
+    *,
+    blocks,
+    guild_name,
+    channel_name,
+    opener_label,
+    claimer_label,
+    closer_label,
+    generated_at_text,
+    generated_by_label,
+    message_count,
+    truncated,
+    omitted_count,
+    history_capped,
+    max_messages,
+):
+    number = _ticket_number_value(ticket)
+    ticket_text = f"#{number:04d}" if number is not None else "Unknown"
+    heading = f"Ticket {ticket_text} Transcript"
+    page_title = f"Ticket {ticket_text} Transcript - {guild_name or 'Unknown Guild'}"
+    banner = ""
+
+    if truncated:
+        notes = []
+
+        if history_capped:
+            notes.append(
+                f"Message history was capped at the first {int(max_messages)} messages."
+            )
+
+        if omitted_count > 0:
+            notes.append(
+                f"The oldest {int(omitted_count)} message(s) were omitted to "
+                "keep this file within the upload size limit."
+            )
+
+        if not notes:
+            notes.append("Message history was truncated.")
+
+        banner = (
+            '<div class="truncation-banner" role="alert">'
+            "<strong>History truncated</strong>"
+            f"<span>{_escape_html(' '.join(notes))}</span>"
+            "</div>"
+        )
+
+    metadata_items = _transcript_metadata_items(
+        ticket,
+        guild_name=guild_name,
+        channel_name=channel_name,
+        opener_label=opener_label,
+        claimer_label=claimer_label,
+        closer_label=closer_label,
+        generated_at_text=generated_at_text,
+        generated_by_label=generated_by_label,
+        message_count=message_count,
+    )
+    metadata_html = (
+        '<dl class="metadata">'
+        + "".join(
+            '<div class="meta-item">'
+            f"<dt>{_escape_html(label)}</dt>"
+            f"<dd>{_escape_html(value)}</dd>"
+            "</div>"
+            for label, value in metadata_items
+        )
+        + "</dl>"
+    )
+    messages_html = "".join(blocks) or (
+        '<p class="empty-state">No messages were included in this transcript.</p>'
+    )
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{_escape_html(page_title)}</title>\n"
+        f"<style>{_TRANSCRIPT_CSS}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '<main class="transcript">\n'
+        '<header class="ticket-header">\n'
+        '<div class="header-top">'
+        f"<h1>{_escape_html(heading)}</h1>"
+        f'<p class="guild-name">{_escape_html(guild_name or "Unknown Guild")}</p>'
+        "</div>\n"
+        f"{banner}\n"
+        f"{metadata_html}\n"
+        "</header>\n"
+        f'<section class="messages" aria-label="Messages">\n{messages_html}\n</section>\n'
+        '<footer class="transcript-footer">'
+        f"Exported by <strong>i-GENTIC</strong> &middot; "
+        f"{_escape_html(generated_at_text)}"
+        "</footer>\n"
+        "</main>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+
+def _render_fallback_transcript_html(
+    ticket,
+    *,
+    guild_name,
+    channel_name,
+    generated_at_text,
+    max_bytes,
+):
+    number = _ticket_number_value(ticket)
+    ticket_text = f"#{number:04d}" if number is not None else "Unknown"
+    clip_length = 400
+
+    while True:
+        def clip(value):
+            return str(value or "")[:clip_length]
+
+        notice = (
+            "This transcript could not include the message history because the "
+            "generated document exceeded the safe upload size limit. The ticket "
+            "metadata is preserved below."
+        )
+        html_text = (
+            '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+            f"<title>{_escape_html(ticket_text)} Transcript</title>"
+            "<style>body{background:#1e1f22;color:#dbdee1;font-family:sans-serif;"
+            "padding:24px;line-height:1.45}.notice{border:1px solid #f0b232;"
+            "background:#3b2f1a;padding:12px;border-radius:6px}"
+            "dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 16px}"
+            "dt{color:#949ba4}dd{margin:0;white-space:pre-wrap}</style></head><body>"
+            f"<h1>Ticket {_escape_html(ticket_text)} Transcript</h1>"
+            f'<p class="notice">{_escape_html(notice)}</p><dl>'
+            f"<dt>Guild</dt><dd>{_escape_html(clip(guild_name))}</dd>"
+            f"<dt>Channel</dt><dd>{_escape_html(clip(channel_name))}</dd>"
+            f"<dt>Status</dt><dd>{_escape_html(clip(getattr(ticket, 'status', 'unknown')))}</dd>"
+            f"<dt>Subject</dt><dd>{_escape_html(clip(getattr(ticket, 'subject', '')))}</dd>"
+            f"<dt>Details</dt><dd>{_escape_html(clip(getattr(ticket, 'details', '')))}</dd>"
+            f"<dt>Generated</dt><dd>{_escape_html(generated_at_text)}</dd>"
+            "</dl><footer>Exported by i-GENTIC</footer></body></html>"
+        )
+
+        if len(html_text.encode("utf-8")) <= max_bytes or clip_length <= 40:
+            return html_text
+
+        clip_length //= 2
+
+
+def build_ticket_transcript_html(
+    ticket,
+    *,
+    guild_name,
+    channel_name,
+    messages,
+    truncated=False,
+    generated_at=None,
+    opener_label=None,
+    claimer_label=None,
+    closer_label=None,
+    generated_by_label=None,
+    max_bytes=TRANSCRIPT_MAX_BYTES,
+    max_messages=TRANSCRIPT_MAX_MESSAGES,
+):
+    message_list = list(messages or [])
+    generated_at_text = _format_utc_datetime(
+        generated_at
+        if generated_at is not None
+        else datetime.datetime.now(datetime.timezone.utc)
+    )
+    filename = _transcript_filename(ticket)
+    history_capped = bool(truncated)
+    max_bytes = int(max_bytes)
+    blocks = [_render_message_html(message) for message in message_list]
+
+    def render(kept_blocks, *, kept_count, truncated_flag, omitted_count):
+        return _render_transcript_document_html(
+            ticket,
+            blocks=kept_blocks,
+            guild_name=guild_name,
+            channel_name=channel_name,
+            opener_label=opener_label,
+            claimer_label=claimer_label,
+            closer_label=closer_label,
+            generated_at_text=generated_at_text,
+            generated_by_label=generated_by_label,
+            message_count=kept_count,
+            truncated=truncated_flag,
+            omitted_count=omitted_count,
+            history_capped=history_capped,
+            max_messages=max_messages,
+        )
+
+    total_blocks = len(blocks)
+    initial_html = render(
+        blocks,
+        kept_count=total_blocks,
+        truncated_flag=history_capped,
+        omitted_count=0,
+    )
+    initial_bytes = initial_html.encode("utf-8")
+
+    if len(initial_bytes) <= max_bytes:
+        return TicketTranscriptDocument(
+            html=initial_html,
+            html_bytes=initial_bytes,
+            filename=filename,
+            message_count=total_blocks,
+            truncated=history_capped,
+        )
+
+    low, high = 0, total_blocks
+    best = None
+
+    while low <= high:
+        drop_count = (low + high) // 2
+        candidate_html = render(
+            blocks[drop_count:],
+            kept_count=total_blocks - drop_count,
+            truncated_flag=True,
+            omitted_count=drop_count,
+        )
+        candidate_bytes = candidate_html.encode("utf-8")
+
+        if len(candidate_bytes) <= max_bytes:
+            best = (
+                candidate_html,
+                candidate_bytes,
+                total_blocks - drop_count,
+                drop_count,
+            )
+            high = drop_count - 1
+        else:
+            low = drop_count + 1
+
+    if best is None:
+        fallback_html = _render_fallback_transcript_html(
+            ticket,
+            guild_name=guild_name,
+            channel_name=channel_name,
+            generated_at_text=generated_at_text,
+            max_bytes=max_bytes,
+        )
+        return TicketTranscriptDocument(
+            html=fallback_html,
+            html_bytes=fallback_html.encode("utf-8"),
+            filename=filename,
+            message_count=0,
+            truncated=True,
+        )
+
+    html_text, html_bytes, kept_count, _ = best
+    return TicketTranscriptDocument(
+        html=html_text,
+        html_bytes=html_bytes,
+        filename=filename,
+        message_count=kept_count,
+        truncated=True,
+    )
+
+
+async def collect_ticket_messages(
+    channel, *, max_messages=TRANSCRIPT_MAX_MESSAGES
+):
+    if max_messages < 0:
+        raise ValueError("max_messages must not be negative")
+
+    history_method = getattr(channel, "history", None)
+
+    if not callable(history_method):
+        raise AttributeError("ticket channel does not support history")
+
+    history = history_method(
+        limit=max_messages + 1, oldest_first=True
+    )
+
+    if hasattr(history, "__await__"):
+        history = await history
+
+    messages = []
+
+    async for message in history:
+        messages.append(message)
+
+    truncated = len(messages) > max_messages
+
+    if truncated:
+        messages = messages[:max_messages]
+
+    return messages, truncated
 
 
 def _embed_from_message(message):
@@ -646,6 +1547,446 @@ async def _send_ticket_log(
         return False
 
     return True
+
+
+def _make_transcript_file(document):
+    return discord.File(
+        io.BytesIO(document.html_bytes), filename=document.filename
+    )
+
+
+def _transcript_user_label(guild, user_id):
+    if user_id is None:
+        return None
+
+    member = _get_guild_member(guild, user_id)
+
+    if member is not None:
+        name = (
+            getattr(member, "display_name", None)
+            or getattr(member, "name", None)
+            or f"User {user_id}"
+        )
+        return f"{name} (ID: {user_id})"
+
+    return f"User ID {user_id}"
+
+
+def _ticket_log_channel(guild, bot, settings):
+    channel_id = (
+        getattr(settings, "log_channel_id", None)
+        if settings is not None
+        else None
+    )
+
+    if channel_id is None:
+        return None, None
+
+    channel = _get_guild_channel(guild, channel_id)
+
+    if channel is None and bot is not None:
+        getter = getattr(bot, "get_channel", None)
+
+        if callable(getter):
+            channel = getter(channel_id)
+
+    return channel_id, channel
+
+
+def _transcript_summary_embed(ticket, document, *, title):
+    number = _ticket_number_value(ticket)
+    ticket_text = f"#{number:04d}" if number is not None else "Unknown"
+    embed = discord.Embed(
+        title=str(title)[:256],
+        color=discord.Color.blurple(),
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.add_field(name="Ticket", value=ticket_text[:1024], inline=True)
+    embed.add_field(
+        name="Category",
+        value=str(getattr(ticket, "category_label", None) or "None")[:1024],
+        inline=True,
+    )
+    embed.add_field(
+        name="Status",
+        value=str(getattr(ticket, "status", None) or "unknown")[:1024],
+        inline=True,
+    )
+    embed.add_field(
+        name="Subject",
+        value=str(getattr(ticket, "subject", None) or "Not provided")[:1024],
+        inline=False,
+    )
+    opener_id = getattr(ticket, "opener_id", None)
+    embed.add_field(
+        name="Opener",
+        value=f"<@{int(opener_id)}>" if opener_id is not None else "Unknown",
+        inline=True,
+    )
+    claimed_by = getattr(ticket, "claimed_by", None)
+    embed.add_field(
+        name="Claimer",
+        value=f"<@{int(claimed_by)}>" if claimed_by is not None else "Unclaimed",
+        inline=True,
+    )
+    closed_by = getattr(ticket, "closed_by", None)
+    embed.add_field(
+        name="Closer",
+        value=f"<@{int(closed_by)}>" if closed_by is not None else "Not closed",
+        inline=True,
+    )
+    message_text = str(int(document.message_count))
+
+    if document.truncated:
+        message_text += " (truncated)"
+
+    embed.add_field(
+        name="Message count", value=message_text[:1024], inline=True
+    )
+    embed.add_field(
+        name="Truncated",
+        value="Yes" if document.truncated else "No",
+        inline=True,
+    )
+    return embed
+
+
+def _transcript_dm_embed(ticket, document):
+    number = _ticket_number_value(ticket)
+    title = (
+        f"Ticket #{number:04d} Closed"
+        if number is not None
+        else "Ticket Closed"
+    )
+    embed = discord.Embed(
+        title=title[:256],
+        description=(
+            "Your ticket has been closed. An HTML copy of the conversation "
+            "is attached."
+        ),
+        color=discord.Color.blurple(),
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    category_label = getattr(ticket, "category_label", None)
+
+    if category_label:
+        embed.add_field(
+            name="Category",
+            value=str(category_label)[:1024],
+            inline=True,
+        )
+
+    subject = getattr(ticket, "subject", None)
+
+    if subject:
+        embed.add_field(
+            name="Subject", value=str(subject)[:1024], inline=False
+        )
+
+    message_text = str(int(document.message_count))
+
+    if document.truncated:
+        message_text += " (truncated)"
+
+    embed.add_field(
+        name="Message count", value=message_text[:1024], inline=True
+    )
+    embed.add_field(name="Status", value="Closed", inline=True)
+    return embed
+
+
+async def _send_transcript_file(channel, document, embed):
+    if channel is None:
+        return False, None
+
+    sender = getattr(channel, "send", None)
+
+    if not callable(sender):
+        return False, None
+
+    file = _make_transcript_file(document)
+
+    try:
+        message = await sender(
+            embed=embed,
+            file=file,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except (
+        discord.Forbidden,
+        discord.NotFound,
+        discord.HTTPException,
+        AttributeError,
+    ) as error:
+        logger.warning(
+            "Could not send ticket transcript to channel %s: %s",
+            getattr(channel, "id", None),
+            type(error).__name__,
+        )
+        return False, None
+
+    return True, getattr(message, "id", None)
+
+
+async def _fetch_opener_user(guild, bot, user_id):
+    member = _get_guild_member(guild, user_id)
+
+    if member is not None:
+        return member
+
+    fetcher = getattr(bot, "fetch_user", None)
+
+    if not callable(fetcher):
+        return None
+
+    try:
+        return await fetcher(user_id)
+    except (
+        discord.Forbidden,
+        discord.NotFound,
+        discord.HTTPException,
+        AttributeError,
+    ) as error:
+        logger.info(
+            "Could not fetch ticket opener %s for transcript DM: %s",
+            user_id,
+            type(error).__name__,
+        )
+        return None
+    except Exception as error:
+        logger.warning(
+            "Unexpected error fetching ticket opener %s: %s",
+            user_id,
+            type(error).__name__,
+        )
+        return None
+
+
+async def _generate_ticket_transcript_document(
+    ticket, guild, channel, *, generated_by=None
+):
+    if channel is None:
+        messages, truncated = [], False
+        channel_name = f"channel-{ticket.channel_id}"
+    else:
+        messages, truncated = await collect_ticket_messages(channel)
+        channel_name = (
+            getattr(channel, "name", None) or f"channel-{ticket.channel_id}"
+        )
+
+    guild_name = (
+        getattr(guild, "name", None)
+        or f"Guild {getattr(guild, 'id', 'unknown')}"
+    )
+    return build_ticket_transcript_html(
+        ticket,
+        guild_name=guild_name,
+        channel_name=channel_name,
+        messages=messages,
+        truncated=truncated,
+        generated_at=datetime.datetime.now(datetime.timezone.utc),
+        opener_label=_transcript_user_label(guild, ticket.opener_id),
+        claimer_label=_transcript_user_label(guild, ticket.claimed_by),
+        closer_label=_transcript_user_label(guild, ticket.closed_by),
+        generated_by_label=_transcript_user_label(guild, generated_by),
+    )
+
+
+async def _record_ticket_transcript(
+    ticket,
+    document,
+    *,
+    trigger_type,
+    generated_by=None,
+    log_channel_id=None,
+    log_message_id=None,
+    dm_sent=False,
+):
+    return await asyncio.to_thread(
+        db.create_ticket_transcript,
+        ticket.ticket_id,
+        ticket.guild_id,
+        ticket.channel_id,
+        document.message_count,
+        truncated=document.truncated,
+        generated_by=generated_by,
+        trigger_type=trigger_type,
+        log_channel_id=log_channel_id,
+        log_message_id=log_message_id,
+        dm_sent=dm_sent,
+    )
+
+
+async def _deliver_close_transcript(
+    guild, bot, ticket, channel, settings, *, actor
+):
+    log_channel_id, log_channel = _ticket_log_channel(guild, bot, settings)
+
+    try:
+        document = await _generate_ticket_transcript_document(
+            ticket,
+            guild,
+            channel,
+            generated_by=getattr(actor, "id", None),
+        )
+    except Exception as error:
+        logger.warning(
+            "Could not generate close transcript for ticket %s: %s",
+            ticket.ticket_id,
+            type(error).__name__,
+        )
+        return (
+            False,
+            "The HTML transcript could not be generated; the ticket was still closed.",
+        )
+
+    log_sent = False
+    log_message_id = None
+    warning = None
+
+    if log_channel is not None and callable(getattr(log_channel, "send", None)):
+        summary = _transcript_summary_embed(
+            ticket, document, title="📄 Ticket closed"
+        )
+
+        try:
+            log_sent, log_message_id = await _send_transcript_file(
+                log_channel, document, summary
+            )
+        except Exception as error:
+            logger.warning(
+                "Could not post close transcript for ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+            log_sent, log_message_id = False, None
+
+        if not log_sent:
+            warning = (
+                "The transcript could not be posted to the ticket log "
+                "channel; the ticket was still closed."
+            )
+
+    dm_sent = False
+    dm_enabled = (
+        True
+        if settings is None
+        else bool(getattr(settings, "dm_transcripts", True))
+    )
+
+    if dm_enabled:
+        opener = await _fetch_opener_user(guild, bot, ticket.opener_id)
+
+        if opener is not None:
+            dm_embed = _transcript_dm_embed(ticket, document)
+            file = _make_transcript_file(document)
+            sender = getattr(opener, "send", None)
+
+            if callable(sender):
+                try:
+                    await sender(embed=dm_embed, file=file)
+                    dm_sent = True
+                except (
+                    discord.Forbidden,
+                    discord.NotFound,
+                    discord.HTTPException,
+                    AttributeError,
+                ) as error:
+                    logger.info(
+                        "Could not DM close transcript for ticket %s: %s",
+                        ticket.ticket_id,
+                        type(error).__name__,
+                    )
+                    dm_sent = False
+                except Exception as error:
+                    logger.warning(
+                        "Unexpected error DMing close transcript for ticket "
+                        "%s: %s",
+                        ticket.ticket_id,
+                        type(error).__name__,
+                    )
+                    dm_sent = False
+
+    try:
+        await _record_ticket_transcript(
+            ticket,
+            document,
+            trigger_type=TRANSCRIPT_TRIGGER_CLOSE,
+            generated_by=getattr(actor, "id", None),
+            log_channel_id=log_channel_id if log_sent else None,
+            log_message_id=log_message_id if log_sent else None,
+            dm_sent=dm_sent,
+        )
+    except Exception as error:
+        logger.warning(
+            "Could not save close transcript record for ticket %s: %s",
+            ticket.ticket_id,
+            type(error).__name__,
+        )
+        record_warning = "The transcript record could not be saved."
+        warning = f"{warning} {record_warning}" if warning else record_warning
+
+    return log_sent, warning
+
+
+async def _deliver_delete_transcript(
+    guild, bot, ticket, channel, settings, *, actor
+):
+    log_channel_id, log_channel = _ticket_log_channel(guild, bot, settings)
+
+    try:
+        document = await _generate_ticket_transcript_document(
+            ticket,
+            guild,
+            channel,
+            generated_by=getattr(actor, "id", None),
+        )
+    except Exception as error:
+        logger.warning(
+            "Could not generate delete transcript for ticket %s: %s",
+            ticket.ticket_id,
+            type(error).__name__,
+        )
+        return False
+
+    log_sent = False
+    log_message_id = None
+
+    if log_channel is not None and callable(getattr(log_channel, "send", None)):
+        summary = _transcript_summary_embed(
+            ticket, document, title="🗑️ Ticket deleted"
+        )
+
+        try:
+            log_sent, log_message_id = await _send_transcript_file(
+                log_channel, document, summary
+            )
+        except Exception as error:
+            logger.warning(
+                "Could not post delete transcript for ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+            log_sent, log_message_id = False, None
+
+    try:
+        await _record_ticket_transcript(
+            ticket,
+            document,
+            trigger_type=TRANSCRIPT_TRIGGER_DELETE,
+            generated_by=getattr(actor, "id", None),
+            log_channel_id=log_channel_id if log_sent else None,
+            log_message_id=log_message_id if log_sent else None,
+            dm_sent=False,
+        )
+    except Exception as error:
+        logger.warning(
+            "Could not save delete transcript record for ticket %s: %s",
+            ticket.ticket_id,
+            type(error).__name__,
+        )
+
+    return log_sent
 
 
 class TicketPanelView(discord.ui.View):
@@ -1554,20 +2895,50 @@ class TicketCloseConfirmView(discord.ui.View):
                 "original control message could not be updated."
             )
 
-        await _edit_ephemeral(interaction, message)
+        log_handled = False
+        transcript_warning = None
 
-        opener = _get_guild_member(guild, ticket.opener_id)
-        await _send_ticket_log(
-            guild,
-            bot,
-            settings.log_channel_id if settings is not None else None,
-            "Ticket closed",
-            actor=actor,
-            target=opener,
-            ticket_number=ticket.ticket_number,
-            channel=channel,
-            details=f"Closed by {getattr(actor, 'display_name', actor)}",
-        )
+        try:
+            log_handled, transcript_warning = await _deliver_close_transcript(
+                guild, bot, ticket, channel, settings, actor=actor
+            )
+        except Exception as error:
+            logger.warning(
+                "Could not deliver close transcript for ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+            transcript_warning = (
+                "The HTML transcript could not be delivered; the ticket was "
+                "still closed."
+            )
+
+        if not log_handled:
+            opener = _get_guild_member(guild, ticket.opener_id)
+
+            try:
+                await _send_ticket_log(
+                    guild,
+                    bot,
+                    settings.log_channel_id if settings is not None else None,
+                    "Ticket closed",
+                    actor=actor,
+                    target=opener,
+                    ticket_number=ticket.ticket_number,
+                    channel=channel,
+                    details=f"Closed by {getattr(actor, 'display_name', actor)}",
+                )
+            except Exception as error:
+                logger.warning(
+                    "Could not write fallback close log for ticket %s: %s",
+                    ticket.ticket_id,
+                    type(error).__name__,
+                )
+
+        if transcript_warning:
+            message += f"\n\n⚠️ {transcript_warning}"
+
+        await _edit_ephemeral(interaction, message)
 
     async def _cancel_callback(self, interaction):
         await _edit_ephemeral(
@@ -1957,17 +3328,47 @@ class TicketControlView(discord.ui.View):
             )
             return
 
-        await _send_ticket_log(
-            guild,
-            bot,
-            settings.log_channel_id if settings is not None else None,
-            "Ticket deleted",
-            actor=actor,
-            target=_get_guild_member(guild, ticket.opener_id),
-            ticket_number=ticket.ticket_number,
-            channel=channel,
-            details=f"Deleted by {getattr(actor, 'display_name', actor)}",
-        )
+        deletion_log_sent = False
+
+        try:
+            latest_transcript = await asyncio.to_thread(
+                db.get_latest_ticket_transcript, ticket.ticket_id
+            )
+            needs_transcript = (
+                ticket.status == "open" or latest_transcript is None
+            )
+
+            if needs_transcript:
+                deletion_log_sent = await _deliver_delete_transcript(
+                    guild, bot, ticket, channel, settings, actor=actor
+                )
+        except Exception as error:
+            logger.warning(
+                "Could not prepare delete transcript for ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+            deletion_log_sent = False
+
+        if not deletion_log_sent:
+            try:
+                await _send_ticket_log(
+                    guild,
+                    bot,
+                    settings.log_channel_id if settings is not None else None,
+                    "Ticket deleted",
+                    actor=actor,
+                    target=_get_guild_member(guild, ticket.opener_id),
+                    ticket_number=ticket.ticket_number,
+                    channel=channel,
+                    details=f"Deleted by {getattr(actor, 'display_name', actor)}",
+                )
+            except Exception as error:
+                logger.warning(
+                    "Could not write fallback delete log for ticket %s: %s",
+                    ticket.ticket_id,
+                    type(error).__name__,
+                )
 
         # Respond before deleting the channel; a removed channel turns a late
         # interaction response into NotFound.
@@ -2312,6 +3713,7 @@ class TicketsCog(commands.Cog):
         support_role="Role that can see and manage every ticket.",
         log_channel="Optional channel for ticket creation and deletion logs.",
         max_open_per_user="Maximum open tickets per user (1-10, default 1).",
+        dm_transcripts="DM a transcript copy to the opener when a ticket closes.",
     )
     async def setup(
         self,
@@ -2320,6 +3722,7 @@ class TicketsCog(commands.Cog):
         support_role: discord.Role,
         log_channel: Optional[discord.TextChannel] = None,
         max_open_per_user: Optional[app_commands.Range[int, 1, 10]] = None,
+        dm_transcripts: Optional[bool] = None,
     ):
         guild = interaction.guild
         me = getattr(guild, "me", None)
@@ -2376,12 +3779,22 @@ class TicketsCog(commands.Cog):
         else:
             resolved_max_open = int(max_open_per_user)
 
+        if dm_transcripts is None:
+            resolved_dm_transcripts = (
+                bool(existing.dm_transcripts)
+                if existing is not None
+                else True
+            )
+        else:
+            resolved_dm_transcripts = bool(dm_transcripts)
+
         settings = db.TicketSettings(
             guild_id=guild.id,
             category_id=category.id,
             support_role_id=support_role.id,
             log_channel_id=getattr(log_channel, "id", None),
             max_open_per_user=resolved_max_open,
+            dm_transcripts=resolved_dm_transcripts,
         )
         await asyncio.to_thread(db.save_ticket_settings, settings)
         log_text = (
@@ -2389,12 +3802,14 @@ class TicketsCog(commands.Cog):
             if log_channel is not None
             else ""
         )
+        dm_text = "On" if resolved_dm_transcripts else "Off"
         await _reply(
             interaction,
             f"✅ Ticket settings saved. Category: "
             f"**{getattr(category, 'name', category.id)}**; support role: "
             f"{getattr(support_role, 'mention', support_role)}; max open "
-            f"tickets per user: **{resolved_max_open}**.{log_text}",
+            f"tickets per user: **{resolved_max_open}**; transcript DMs: "
+            f"**{dm_text}**.{log_text}",
         )
 
     @ticket_group.command(
@@ -2788,6 +4203,142 @@ class TicketsCog(commands.Cog):
             channel=channel,
             details=f"Renamed {old_name or 'channel'} to {slug}",
         )
+
+    @ticket_group.command(
+        name="transcript",
+        description="Export this ticket channel as an HTML transcript.",
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @app_commands.describe(
+        post_to_log="Also post a copy to the configured ticket log channel."
+    )
+    async def transcript(
+        self,
+        interaction: discord.Interaction,
+        post_to_log: bool = False,
+    ):
+        context = await self._ticket_command_context(interaction)
+
+        if context is None:
+            return
+
+        channel, ticket, settings = context
+        guild = interaction.guild
+        actor = interaction.user
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            document = await _generate_ticket_transcript_document(
+                ticket, guild, channel, generated_by=getattr(actor, "id", None)
+            )
+        except Exception as error:
+            logger.warning(
+                "Could not generate manual transcript for ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+            await _reply(
+                interaction,
+                "❌ Could not generate the transcript for this ticket. Please "
+                "try again later.",
+            )
+            return
+
+        number = _ticket_number_value(ticket)
+        ticket_text = f"#{number:04d}" if number is not None else "Unknown"
+        summary = _transcript_summary_embed(
+            ticket, document, title="📄 Ticket Transcript"
+        )
+        text = (
+            f"📄 Transcript for ticket {ticket_text} generated "
+            f"({document.message_count} message(s)"
+            f"{', truncated' if document.truncated else ''})."
+        )
+        log_channel_id = None
+        log_message_id = None
+
+        if post_to_log:
+            configured_log_id, log_channel = _ticket_log_channel(
+                guild, self.bot, settings
+            )
+
+            if configured_log_id is None:
+                text += (
+                    " No ticket log channel is configured, so no copy was "
+                    "posted there."
+                )
+            elif log_channel is None or not callable(
+                getattr(log_channel, "send", None)
+            ):
+                text += (
+                    " The configured ticket log channel is not accessible, "
+                    "so no copy was posted there."
+                )
+            else:
+                log_sent = False
+
+                try:
+                    log_sent, log_message_id = await _send_transcript_file(
+                        log_channel, document, summary
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "Could not post manual transcript for ticket %s: %s",
+                        ticket.ticket_id,
+                        type(error).__name__,
+                    )
+                    log_sent, log_message_id = False, None
+
+                if log_sent:
+                    log_channel_id = configured_log_id
+                    log_mention = getattr(
+                        log_channel,
+                        "mention",
+                        f"<#{configured_log_id}>",
+                    )
+                    text += f" A copy was also posted to {log_mention}."
+                else:
+                    text += (
+                        " The transcript could not be posted to the ticket "
+                        "log channel."
+                    )
+
+        try:
+            await _record_ticket_transcript(
+                ticket,
+                document,
+                trigger_type=TRANSCRIPT_TRIGGER_MANUAL,
+                generated_by=getattr(actor, "id", None),
+                log_channel_id=log_channel_id,
+                log_message_id=log_message_id,
+                dm_sent=False,
+            )
+        except Exception as error:
+            logger.warning(
+                "Could not save manual transcript record for ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+            text += " The transcript record could not be saved."
+
+        try:
+            await interaction.followup.send(
+                text,
+                embed=summary,
+                file=_make_transcript_file(document),
+                ephemeral=True,
+            )
+        except (
+            discord.Forbidden,
+            discord.NotFound,
+            discord.HTTPException,
+            AttributeError,
+        ) as error:
+            logger.warning(
+                "Could not send manual transcript for ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
 
     @category_group.command(
         name="add", description="Add a ticket category to a panel."

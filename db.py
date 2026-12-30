@@ -1307,6 +1307,24 @@ def _init_db_sync():
             "dm_transcripts INTEGER DEFAULT 1"
         )
 
+    # Step 5: Pro customization, ratings, auto-close, and AI triage settings.
+    ticket_settings_migrations = (
+        ("embed_color", "INTEGER"),
+        ("welcome_message", "TEXT"),
+        ("footer_text", "TEXT"),
+        ("auto_close_hours", "INTEGER DEFAULT 0"),
+        ("auto_close_warn_hours", "INTEGER DEFAULT 0"),
+        ("enable_ratings", "INTEGER DEFAULT 1"),
+        ("auto_triage_enabled", "INTEGER DEFAULT 0"),
+    )
+
+    for column_name, column_definition in ticket_settings_migrations:
+        if column_name not in ticket_settings_columns:
+            cursor.execute(
+                f"ALTER TABLE ticket_settings ADD COLUMN "
+                f"{column_name} {column_definition}"
+            )
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS ticket_panels (
             panel_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1413,9 +1431,41 @@ def _init_db_sync():
             "ALTER TABLE tickets ADD COLUMN support_role_id INTEGER"
         )
 
+    # Step 5: activity tracking, auto-close warnings, and close ratings.
+    ticket_column_migrations = (
+        ("last_activity_at", "TEXT"),
+        ("inactivity_warned_at", "TEXT"),
+        ("rating", "INTEGER"),
+        ("rating_feedback", "TEXT"),
+        ("rated_at", "TEXT"),
+    )
+
+    for column_name, column_definition in ticket_column_migrations:
+        if column_name not in ticket_columns:
+            cursor.execute(
+                f"ALTER TABLE tickets ADD COLUMN "
+                f"{column_name} {column_definition}"
+            )
+
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_tickets_guild_status "
         "ON tickets(guild_id, status)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS ticket_snippets (
+            snippet_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_by INTEGER,
+            created_at TEXT NOT NULL,
+            UNIQUE (guild_id, name)
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ticket_snippets_guild "
+        "ON ticket_snippets(guild_id, name)"
     )
 
     cursor.execute("""
@@ -3201,6 +3251,13 @@ class TicketSettings:
     max_open_per_user: int = 1
     updated_at: str = None
     dm_transcripts: bool = None
+    embed_color: int = None
+    welcome_message: str = None
+    footer_text: str = None
+    auto_close_hours: int = 0
+    auto_close_warn_hours: int = 0
+    enable_ratings: bool = True
+    auto_triage_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -3253,6 +3310,31 @@ class Ticket:
     subject: str = None
     details: str = None
     support_role_id: int = None
+    last_activity_at: str = None
+    inactivity_warned_at: str = None
+    rating: int = None
+    rating_feedback: str = None
+    rated_at: str = None
+
+
+@dataclass(frozen=True)
+class TicketStaffStats:
+    user_id: int
+    claimed: int = 0
+    closed: int = 0
+    open: int = 0
+    avg_rating: float = None
+    rating_count: int = 0
+
+
+@dataclass(frozen=True)
+class TicketSnippet:
+    snippet_id: int
+    guild_id: int
+    name: str
+    content: str
+    created_by: int = None
+    created_at: str = None
 
 
 @dataclass(frozen=True)
@@ -3288,7 +3370,9 @@ def get_ticket_settings(guild_id):
     conn = db_connect()
     row = conn.execute(
         "SELECT category_id, support_role_id, log_channel_id, ticket_counter, "
-        "max_open_per_user, updated_at, dm_transcripts "
+        "max_open_per_user, updated_at, dm_transcripts, embed_color, "
+        "welcome_message, footer_text, auto_close_hours, "
+        "auto_close_warn_hours, enable_ratings, auto_triage_enabled "
         "FROM ticket_settings WHERE guild_id = ?",
         (guild_id,),
     ).fetchone()
@@ -3297,6 +3381,11 @@ def get_ticket_settings(guild_id):
     if row is None:
         return None
 
+    def _column(index, default=None):
+        return row[index] if len(row) > index else default
+
+    embed_color = _column(7)
+    enable_ratings = _column(12)
     return TicketSettings(
         guild_id=guild_id,
         category_id=row[0],
@@ -3306,6 +3395,13 @@ def get_ticket_settings(guild_id):
         max_open_per_user=int(row[4] or 1),
         updated_at=row[5],
         dm_transcripts=bool(row[6]) if row[6] is not None else True,
+        embed_color=int(embed_color) if embed_color is not None else None,
+        welcome_message=_column(8),
+        footer_text=_column(9),
+        auto_close_hours=int(_column(10, 0) or 0),
+        auto_close_warn_hours=int(_column(11, 0) or 0),
+        enable_ratings=bool(enable_ratings) if enable_ratings is not None else True,
+        auto_triage_enabled=bool(_column(13, 0)),
     )
 
 
@@ -3727,14 +3823,20 @@ def _ticket_from_row(row):
         subject=row[13] if len(row) > 13 else None,
         details=row[14] if len(row) > 14 else None,
         support_role_id=row[15] if len(row) > 15 else None,
+        last_activity_at=row[16] if len(row) > 16 else None,
+        inactivity_warned_at=row[17] if len(row) > 17 else None,
+        rating=int(row[18]) if len(row) > 18 and row[18] is not None else None,
+        rating_feedback=row[19] if len(row) > 19 else None,
+        rated_at=row[20] if len(row) > 20 else None,
     )
 
 
 _TICKET_SELECT = (
     "SELECT ticket_id, guild_id, ticket_number, channel_id, panel_id, "
     "opener_id, status, created_at, closed_at, closed_by, claimed_by, "
-    "claimed_at, category_label, subject, details, support_role_id "
-    "FROM tickets"
+    "claimed_at, category_label, subject, details, support_role_id, "
+    "last_activity_at, inactivity_warned_at, rating, rating_feedback, "
+    "rated_at FROM tickets"
 )
 
 
@@ -3949,7 +4051,7 @@ def create_ticket_transcript(
     log_message_id=None,
     dm_sent=False,
 ):
-    if trigger_type not in ("close", "delete", "manual"):
+    if trigger_type not in ("close", "delete", "manual", "auto_close"):
         raise ValueError(f"invalid transcript trigger type: {trigger_type}")
 
     count = int(message_count)
@@ -4037,3 +4139,368 @@ def get_latest_ticket_transcript(ticket_id):
     ).fetchone()
     conn.close()
     return _ticket_transcript_from_row(row) if row is not None else None
+
+
+# --- COMMUNITY TICKETS STEP 5: CUSTOMIZATION, RATINGS, AUTO-CLOSE, SNIPPETS ---
+def _ticket_settings_update(guild_id, fields):
+    """Update only the supplied ticket_settings columns for a guild."""
+    if not fields:
+        return False
+
+    assignments = ", ".join(f"{column} = ?" for column in fields)
+    params = list(fields.values()) + [_ticket_now(), guild_id]
+    conn = db_connect()
+    try:
+        cursor = conn.execute(
+            f"UPDATE ticket_settings SET {assignments}, updated_at = ? "
+            "WHERE guild_id = ?",
+            tuple(params),
+        )
+        conn.commit()
+        updated = cursor.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return updated
+
+
+def update_ticket_customization(
+    guild_id,
+    *,
+    embed_color=_UNSET_CAP,
+    welcome_message=_UNSET_CAP,
+    footer_text=_UNSET_CAP,
+    enable_ratings=_UNSET_CAP,
+):
+    """Persist customization fields; omitted kwargs stay untouched."""
+    fields = {}
+
+    if embed_color is not _UNSET_CAP:
+        if embed_color is not None:
+            embed_color = int(embed_color)
+
+            if embed_color < 0 or embed_color > 0xFFFFFF:
+                raise ValueError("embed_color must be a 24-bit integer")
+
+        fields["embed_color"] = embed_color
+
+    if welcome_message is not _UNSET_CAP:
+        if welcome_message is not None:
+            welcome_message = str(welcome_message).strip() or None
+
+            if len(welcome_message) > 1000:
+                raise ValueError("welcome_message must be 1000 characters or fewer")
+
+        fields["welcome_message"] = welcome_message
+
+    if footer_text is not _UNSET_CAP:
+        if footer_text is not None:
+            footer_text = str(footer_text).strip() or None
+
+            if len(footer_text) > 200:
+                raise ValueError("footer_text must be 200 characters or fewer")
+
+        fields["footer_text"] = footer_text
+
+    if enable_ratings is not _UNSET_CAP:
+        fields["enable_ratings"] = 1 if enable_ratings else 0
+
+    return _ticket_settings_update(guild_id, fields)
+
+
+def update_ticket_autoclose(guild_id, hours, warn_hours=_UNSET_CAP):
+    """Set inactivity auto-close hours (0 disables) and optional warn window."""
+    hours = int(hours)
+
+    if hours < 0 or hours > 720:
+        raise ValueError("auto_close_hours must be between 0 and 720")
+
+    fields = {"auto_close_hours": hours}
+
+    if warn_hours is not _UNSET_CAP:
+        warn_hours = int(warn_hours or 0)
+
+        if warn_hours < 0 or warn_hours > 168:
+            raise ValueError("auto_close_warn_hours must be between 0 and 168")
+
+        fields["auto_close_warn_hours"] = warn_hours
+
+    return _ticket_settings_update(guild_id, fields)
+
+
+def set_ticket_ratings_enabled(guild_id, enabled):
+    return _ticket_settings_update(
+        guild_id, {"enable_ratings": 1 if enabled else 0}
+    )
+
+
+def set_ticket_triage_enabled(guild_id, enabled):
+    return _ticket_settings_update(
+        guild_id, {"auto_triage_enabled": 1 if enabled else 0}
+    )
+
+
+def touch_ticket_activity(ticket_id, activity_at=None):
+    """Record activity on an open ticket and clear any warning marker."""
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE tickets SET last_activity_at = ?, inactivity_warned_at = NULL "
+        "WHERE ticket_id = ? AND status = 'open'",
+        (activity_at or _ticket_now(), ticket_id),
+    )
+    conn.commit()
+    updated = cursor.rowcount == 1
+    conn.close()
+    return updated
+
+
+def mark_ticket_inactivity_warned(ticket_id, warned_at=None):
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE tickets SET inactivity_warned_at = ? "
+        "WHERE ticket_id = ? AND status = 'open'",
+        (warned_at or _ticket_now(), ticket_id),
+    )
+    conn.commit()
+    updated = cursor.rowcount == 1
+    conn.close()
+    return updated
+
+
+def list_open_tickets_for_autoclose():
+    """Open tickets whose guild has an auto-close window configured."""
+    conn = db_connect()
+    rows = conn.execute(
+        f"{_TICKET_SELECT} WHERE status = 'open' AND guild_id IN ("
+        "SELECT guild_id FROM ticket_settings WHERE auto_close_hours > 0) "
+        "ORDER BY ticket_id ASC"
+    ).fetchall()
+    conn.close()
+    return [_ticket_from_row(row) for row in rows]
+
+
+def save_ticket_rating(ticket_id, rating, rated_at=None):
+    """Store a 1..5 star rating once; False if invalid or already rated."""
+    try:
+        rating = int(rating)
+    except (TypeError, ValueError):
+        return False
+
+    if rating < 1 or rating > 5:
+        return False
+
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE tickets SET rating = ?, rated_at = ? "
+        "WHERE ticket_id = ? AND rating IS NULL",
+        (rating, rated_at or _ticket_now(), ticket_id),
+    )
+    conn.commit()
+    saved = cursor.rowcount == 1
+    conn.close()
+    return saved
+
+
+def save_ticket_rating_feedback(ticket_id, feedback):
+    feedback = str(feedback or "").strip()[:500] or None
+    conn = db_connect()
+    cursor = conn.execute(
+        "UPDATE tickets SET rating_feedback = ? WHERE ticket_id = ?",
+        (feedback, ticket_id),
+    )
+    conn.commit()
+    saved = cursor.rowcount == 1
+    conn.close()
+    return saved
+
+
+def list_closed_unrated_tickets(guild_id=None):
+    """Closed tickets still awaiting an opener rating (startup restore)."""
+    query = (
+        f"{_TICKET_SELECT} WHERE status = 'closed' AND rating IS NULL"
+    )
+    params = []
+
+    if guild_id is not None:
+        query += " AND guild_id = ?"
+        params.append(guild_id)
+
+    query += " ORDER BY ticket_id ASC"
+    conn = db_connect()
+    rows = conn.execute(query, tuple(params)).fetchall()
+    conn.close()
+    return [_ticket_from_row(row) for row in rows]
+
+
+def get_ticket_guild_stats(guild_id):
+    """Aggregate ticket counts and rating averages for one guild."""
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT "
+        "COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END), 0), "
+        "COUNT(*), AVG(CASE WHEN rating IS NOT NULL THEN rating END), "
+        "COALESCE(SUM(CASE WHEN rating IS NOT NULL THEN 1 ELSE 0 END), 0) "
+        "FROM tickets WHERE guild_id = ?",
+        (guild_id,),
+    ).fetchone()
+    conn.close()
+    open_count = int(row[0] or 0)
+    closed_count = int(row[1] or 0)
+    return {
+        "open": open_count,
+        "closed": closed_count,
+        "total": int(row[2] or 0),
+        "avg_rating": float(row[3]) if row[3] is not None else None,
+        "rating_count": int(row[4] or 0),
+    }
+
+
+def get_ticket_staff_stats(guild_id):
+    """Per-staff claimed/closed/open counts and rating averages."""
+    conn = db_connect()
+    rows = conn.execute(
+        "SELECT user_id, "
+        "SUM(claimed) AS claimed, SUM(closed) AS closed, "
+        "SUM(open_claimed) AS open_count, "
+        "AVG(CASE WHEN rating IS NOT NULL THEN rating END), "
+        "SUM(CASE WHEN rating IS NOT NULL THEN 1 ELSE 0 END) "
+        "FROM ("
+        "SELECT claimed_by AS user_id, 1 AS claimed, 0 AS closed, "
+        "0 AS open_claimed, NULL AS rating "
+        "FROM tickets WHERE guild_id = ? AND claimed_by IS NOT NULL "
+        "UNION ALL "
+        "SELECT closed_by AS user_id, 0, 1, 0, rating "
+        "FROM tickets WHERE guild_id = ? AND closed_by IS NOT NULL "
+        "UNION ALL "
+        "SELECT claimed_by AS user_id, 0, 0, 1, NULL "
+        "FROM tickets WHERE guild_id = ? AND claimed_by IS NOT NULL "
+        "AND status = 'open'"
+        ") GROUP BY user_id ORDER BY claimed DESC, closed DESC, user_id ASC",
+        (guild_id, guild_id, guild_id),
+    ).fetchall()
+    conn.close()
+    stats = []
+
+    for row in rows:
+        stats.append(
+            TicketStaffStats(
+                user_id=row[0],
+                claimed=int(row[1] or 0),
+                closed=int(row[2] or 0),
+                open=int(row[3] or 0),
+                avg_rating=float(row[4]) if row[4] is not None else None,
+                rating_count=int(row[5] or 0),
+            )
+        )
+
+    return stats
+
+
+def _ticket_snippet_slug(name):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")
+    return slug[:50].strip("-")
+
+
+def _ticket_snippet_from_row(row):
+    return TicketSnippet(
+        snippet_id=int(row[0]),
+        guild_id=row[1],
+        name=row[2],
+        content=row[3],
+        created_by=row[4],
+        created_at=row[5],
+    )
+
+
+_TICKET_SNIPPET_SELECT = (
+    "SELECT snippet_id, guild_id, name, content, created_by, created_at "
+    "FROM ticket_snippets"
+)
+
+
+def save_ticket_snippet(guild_id, name, content, created_by=None):
+    """Upsert a saved snippet by lowercase slug name; returns snippet_id."""
+    slug = _ticket_snippet_slug(name)
+
+    if not slug:
+        raise ValueError("snippet name is required")
+
+    content = str(content or "").strip()
+
+    if not content:
+        raise ValueError("snippet content is required")
+
+    if len(content) > 1500:
+        raise ValueError("snippet content must be 1500 characters or fewer")
+
+    conn = db_connect()
+    conn.execute(
+        "INSERT INTO ticket_snippets "
+        "(guild_id, name, content, created_by, created_at) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(guild_id, name) DO UPDATE SET "
+        "content = excluded.content, created_by = excluded.created_by",
+        (guild_id, slug, content, created_by, _ticket_now()),
+    )
+    row = conn.execute(
+        f"{_TICKET_SNIPPET_SELECT} WHERE guild_id = ? AND name = ?",
+        (guild_id, slug),
+    ).fetchone()
+    conn.commit()
+    conn.close()
+    return int(row[0])
+
+
+def get_ticket_snippet(guild_id, name):
+    slug = _ticket_snippet_slug(name)
+
+    if not slug:
+        return None
+
+    conn = db_connect()
+    row = conn.execute(
+        f"{_TICKET_SNIPPET_SELECT} WHERE guild_id = ? AND name = ?",
+        (guild_id, slug),
+    ).fetchone()
+    conn.close()
+    return _ticket_snippet_from_row(row) if row is not None else None
+
+
+def list_ticket_snippets(guild_id):
+    conn = db_connect()
+    rows = conn.execute(
+        f"{_TICKET_SNIPPET_SELECT} WHERE guild_id = ? ORDER BY name ASC",
+        (guild_id,),
+    ).fetchall()
+    conn.close()
+    return [_ticket_snippet_from_row(row) for row in rows]
+
+
+def delete_ticket_snippet(guild_id, name):
+    slug = _ticket_snippet_slug(name)
+
+    if not slug:
+        return False
+
+    conn = db_connect()
+    cursor = conn.execute(
+        "DELETE FROM ticket_snippets WHERE guild_id = ? AND name = ?",
+        (guild_id, slug),
+    )
+    conn.commit()
+    deleted = cursor.rowcount == 1
+    conn.close()
+    return deleted
+
+
+def count_ticket_snippets(guild_id):
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT COUNT(*) FROM ticket_snippets WHERE guild_id = ?", (guild_id,)
+    ).fetchone()
+    conn.close()
+    return int(row[0] or 0) if row is not None else 0

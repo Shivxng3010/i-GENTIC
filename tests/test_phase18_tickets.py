@@ -465,9 +465,15 @@ def reset_all():
         "ticket_transcripts",
         "ticket_blacklist",
         "tickets",
+        "ticket_snippets",
         "ticket_panel_categories",
         "ticket_panels",
         "ticket_settings",
+        "kb_query_log",
+        "kb_chunks",
+        "kb_documents",
+        "kb_embedding_cache",
+        "guild_usage_monthly",
         "guild_module_state",
         "guild_modules",
         "guild_configs",
@@ -653,10 +659,12 @@ class TicketsTestCase(unittest.TestCase):
             data=data,
         )
 
-    def invoke(self, name, interaction, *args):
+    def invoke(self, name, interaction, *args, **kwargs):
         command = self.group.get_command(name)
         self.assertIsNotNone(command, name)
-        asyncio.run(command.callback(self.cog, interaction, *args))
+        asyncio.run(
+            command.callback(self.cog, interaction, *args, **kwargs)
+        )
         return interaction
 
     def invoke_blacklist(self, name, interaction, *args):
@@ -670,6 +678,16 @@ class TicketsTestCase(unittest.TestCase):
     def invoke_category(self, name, interaction, *args, **kwargs):
         subgroup = self.group.get_command("category")
         self.assertIsNotNone(subgroup, "category")
+        command = subgroup.get_command(name)
+        self.assertIsNotNone(command, name)
+        asyncio.run(
+            command.callback(self.cog, interaction, *args, **kwargs)
+        )
+        return interaction
+
+    def invoke_snippet(self, name, interaction, *args, **kwargs):
+        subgroup = self.group.get_command("snippet")
+        self.assertIsNotNone(subgroup, "snippet")
         command = subgroup.get_command(name)
         self.assertIsNotNone(command, name)
         asyncio.run(
@@ -836,13 +854,42 @@ class TestRegistryAndBindings(TicketsTestCase):
             "/ticket blacklist add",
             "/ticket blacklist remove",
             "/ticket blacklist list",
+            "/ticket customize",
+            "/ticket autoclose",
+            "/ticket stats",
+            "/ticket triage",
+            "/ticket snippet add",
+            "/ticket snippet remove",
+            "/ticket snippet list",
+            "/ticket snippet send",
         }
+        admin_expected = {
+            "/ticket setup",
+            "/ticket panel",
+            "/ticket add",
+            "/ticket remove",
+            "/ticket rename",
+            "/ticket transcript",
+            "/ticket category add",
+            "/ticket category list",
+            "/ticket category remove",
+            "/ticket category style",
+            "/ticket blacklist add",
+            "/ticket blacklist remove",
+            "/ticket blacklist list",
+            "/ticket customize",
+            "/ticket autoclose",
+            "/ticket triage",
+            "/ticket snippet add",
+            "/ticket snippet remove",
+        }
+        staff_expected = expected - admin_expected
 
         self.assertTrue(spec.implemented)
         self.assertFalse(spec.pro_only)
         self.assertEqual(set(spec.commands), expected)
-        self.assertEqual(set(spec.admin_commands), expected)
-        self.assertEqual(spec.member_commands, ())
+        self.assertEqual(set(spec.admin_commands), admin_expected)
+        self.assertEqual(set(spec.member_commands), staff_expected)
         self.assertTrue(spec.emoji.strip())
         self.assertTrue(spec.tagline.isascii())
         self.assertTrue(spec.tagline.strip())
@@ -868,12 +915,19 @@ class TestRegistryAndBindings(TicketsTestCase):
             "community.tickets",
             registry.enabled_modules_for_legacy_seed(),
         )
-        self.assertEqual(app.modules_cog._help_lines(spec, False), [])
+        member_lines = app.modules_cog._help_lines(spec, False)
+        self.assertEqual(len(member_lines), len(staff_expected))
+
+        for line in member_lines:
+            self.assertFalse(line.startswith("🔒 "), line)
+            self.assertTrue(line.endswith("."), line)
+
         admin_lines = app.modules_cog._help_lines(spec, True)
         self.assertEqual(len(admin_lines), len(expected))
+        locked = [line for line in admin_lines if line.startswith("🔒 ")]
+        self.assertEqual(len(locked), len(admin_expected))
 
         for line in admin_lines:
-            self.assertTrue(line.startswith("🔒 "), line)
             self.assertTrue(line.endswith("."), line)
 
     def test_ticket_group_leaves_bound_and_depth_three(self):
@@ -892,8 +946,14 @@ class TestRegistryAndBindings(TicketsTestCase):
                 "transcript",
                 "category",
                 "blacklist",
+                "customize",
+                "autoclose",
+                "stats",
+                "triage",
+                "snippet",
             },
         )
+        self.assertLessEqual(len(self.group.commands), 25)
         blacklist = self.group.get_command("blacklist")
         self.assertIsNotNone(blacklist)
         self.assertEqual(
@@ -905,6 +965,12 @@ class TestRegistryAndBindings(TicketsTestCase):
         self.assertEqual(
             {command.name for command in category.commands},
             {"add", "list", "remove", "style"},
+        )
+        snippet = self.group.get_command("snippet")
+        self.assertIsNotNone(snippet)
+        self.assertEqual(
+            {command.name for command in snippet.commands},
+            {"add", "remove", "list", "send"},
         )
 
         expected = {
@@ -921,6 +987,14 @@ class TestRegistryAndBindings(TicketsTestCase):
             "ticket blacklist add",
             "ticket blacklist remove",
             "ticket blacklist list",
+            "ticket customize",
+            "ticket autoclose",
+            "ticket stats",
+            "ticket triage",
+            "ticket snippet add",
+            "ticket snippet remove",
+            "ticket snippet list",
+            "ticket snippet send",
         }
         actual = set()
 
@@ -963,6 +1037,14 @@ class TestRegistryAndBindings(TicketsTestCase):
             "/ticket blacklist add",
             "/ticket blacklist remove",
             "/ticket blacklist list",
+            "/ticket customize",
+            "/ticket autoclose",
+            "/ticket stats",
+            "/ticket triage",
+            "/ticket snippet add",
+            "/ticket snippet remove",
+            "/ticket snippet list",
+            "/ticket snippet send",
         ):
             self.assertIn(command, combined)
 
@@ -979,6 +1061,13 @@ class TestTicketDatabase(TicketsTestCase):
                 "max_open_per_user",
                 "dm_transcripts",
                 "updated_at",
+                "embed_color",
+                "welcome_message",
+                "footer_text",
+                "auto_close_hours",
+                "auto_close_warn_hours",
+                "enable_ratings",
+                "auto_triage_enabled",
             },
             "ticket_panels": {
                 "panel_id",
@@ -1025,6 +1114,19 @@ class TestTicketDatabase(TicketsTestCase):
                 "subject",
                 "details",
                 "support_role_id",
+                "last_activity_at",
+                "inactivity_warned_at",
+                "rating",
+                "rating_feedback",
+                "rated_at",
+            },
+            "ticket_snippets": {
+                "snippet_id",
+                "guild_id",
+                "name",
+                "content",
+                "created_by",
+                "created_at",
             },
             "ticket_blacklist": {
                 "guild_id",
@@ -1453,6 +1555,180 @@ class TestTicketDatabase(TicketsTestCase):
         self.assertEqual(index_columns, ["ticket_id", "created_at"])
         self.assertEqual(settings_row, (4, 3, 1))
         self.assertEqual(ticket_row, (4, "closed", "Old case"))
+
+    def test_step4_to_step5_migration_is_idempotent(self):
+        legacy_path = os.path.join(TMP_DIR, "legacy_step4.db")
+
+        if os.path.exists(legacy_path):
+            os.remove(legacy_path)
+
+        conn = sqlite3.connect(legacy_path)
+
+        try:
+            conn.execute(
+                "CREATE TABLE ticket_settings ("
+                "guild_id INTEGER PRIMARY KEY, category_id INTEGER, "
+                "support_role_id INTEGER, log_channel_id INTEGER, "
+                "ticket_counter INTEGER NOT NULL DEFAULT 0, "
+                "max_open_per_user INTEGER DEFAULT 1, "
+                "dm_transcripts INTEGER DEFAULT 1, "
+                "updated_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE tickets ("
+                "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "guild_id INTEGER NOT NULL, ticket_number INTEGER NOT NULL, "
+                "channel_id INTEGER NOT NULL UNIQUE, panel_id INTEGER, "
+                "opener_id INTEGER NOT NULL, "
+                "status TEXT NOT NULL DEFAULT 'open' "
+                "CHECK (status IN ('open', 'closed')), "
+                "created_at TEXT NOT NULL, closed_at TEXT, closed_by INTEGER, "
+                "claimed_by INTEGER, claimed_at TEXT, category_label TEXT, "
+                "subject TEXT, details TEXT, support_role_id INTEGER)"
+            )
+            conn.execute(
+                "CREATE TABLE ticket_transcripts ("
+                "transcript_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "ticket_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, "
+                "channel_id INTEGER NOT NULL, message_count INTEGER NOT NULL, "
+                "truncated INTEGER NOT NULL DEFAULT 0, generated_by INTEGER, "
+                "trigger_type TEXT NOT NULL DEFAULT 'close', "
+                "log_channel_id INTEGER, log_message_id INTEGER, "
+                "dm_sent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO ticket_settings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    GUILD_A,
+                    CATEGORY_ID,
+                    SUPPORT_ROLE_ID,
+                    LOG_CHANNEL_ID,
+                    4,
+                    3,
+                    1,
+                    "old",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO tickets (guild_id, ticket_number, channel_id, "
+                "panel_id, opener_id, status, created_at, closed_by, subject) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (GUILD_A, 4, 50004, 1, OPENER_ID, "closed", "old", STAFF_ID, "Old case"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        old_path = app.db._config.DB_PATH
+        app.db._config.DB_PATH = legacy_path
+
+        try:
+            app.db._init_db_sync()
+            app.db._init_db_sync()
+            conn = sqlite3.connect(legacy_path)
+
+            try:
+                settings_columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(ticket_settings)"
+                    ).fetchall()
+                }
+                ticket_columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(tickets)"
+                    ).fetchall()
+                }
+                snippet_columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(ticket_snippets)"
+                    ).fetchall()
+                }
+                snippet_indexes = conn.execute(
+                    "PRAGMA index_list(ticket_snippets)"
+                ).fetchall()
+                settings_row = conn.execute(
+                    "SELECT dm_transcripts, embed_color, welcome_message, "
+                    "footer_text, auto_close_hours, auto_close_warn_hours, "
+                    "enable_ratings, auto_triage_enabled "
+                    "FROM ticket_settings WHERE guild_id = ?",
+                    (GUILD_A,),
+                ).fetchone()
+                ticket_row = conn.execute(
+                    "SELECT status, last_activity_at, inactivity_warned_at, "
+                    "rating, rating_feedback, rated_at FROM tickets"
+                ).fetchone()
+            finally:
+                conn.close()
+
+            settings = app.db.get_ticket_settings(GUILD_A)
+            ticket = app.db.get_ticket_by_channel(50004)
+            snippet_id = app.db.save_ticket_snippet(
+                GUILD_A, "Welcome Msg", "Hello there", ACTOR_ID
+            )
+            snippet = app.db.get_ticket_snippet(GUILD_A, "welcome-msg")
+            upserted_id = app.db.save_ticket_snippet(
+                GUILD_A, "welcome-msg", "Updated body", ACTOR_ID
+            )
+            upserted = app.db.get_ticket_snippet(GUILD_A, "welcome-msg")
+        finally:
+            app.db._config.DB_PATH = old_path
+
+        self.assertTrue(
+            {
+                "embed_color",
+                "welcome_message",
+                "footer_text",
+                "auto_close_hours",
+                "auto_close_warn_hours",
+                "enable_ratings",
+                "auto_triage_enabled",
+            }.issubset(settings_columns)
+        )
+        self.assertTrue(
+            {
+                "last_activity_at",
+                "inactivity_warned_at",
+                "rating",
+                "rating_feedback",
+                "rated_at",
+            }.issubset(ticket_columns)
+        )
+        self.assertEqual(
+            snippet_columns,
+            {
+                "snippet_id",
+                "guild_id",
+                "name",
+                "content",
+                "created_by",
+                "created_at",
+            },
+        )
+        self.assertTrue(
+            any(row[2] == 1 for row in snippet_indexes), snippet_indexes
+        )
+        self.assertEqual(
+            settings_row, (1, None, None, None, 0, 0, 1, 0)
+        )
+        self.assertEqual(
+            ticket_row, ("closed", None, None, None, None, None)
+        )
+        self.assertIsNotNone(settings)
+        self.assertTrue(settings.enable_ratings)
+        self.assertFalse(settings.auto_triage_enabled)
+        self.assertEqual(settings.auto_close_hours, 0)
+        self.assertIsNone(settings.embed_color)
+        self.assertIsNotNone(ticket)
+        self.assertIsNone(ticket.rating)
+        self.assertIsNone(ticket.last_activity_at)
+        self.assertEqual(snippet.name, "welcome-msg")
+        self.assertEqual(snippet.content, "Hello there")
+        self.assertEqual(snippet.created_by, ACTOR_ID)
+        self.assertEqual(snippet_id, upserted_id)
+        self.assertEqual(upserted.content, "Updated body")
 
     def test_transcript_db_helpers_and_dm_transcripts_preservation(self):
         app.db.save_ticket_settings(
@@ -5002,6 +5278,1501 @@ class TestTicketTranscriptCommand(TicketsTestCase):
         self.assertEqual(rows[0].trigger_type, "manual")
         self.assertIsNone(rows[0].log_channel_id)
         self.assertIsNone(rows[0].log_message_id)
+
+
+class TestTicketStep5Database(TicketsTestCase):
+    def test_customization_and_autoclose_helpers_preserve_omitted_fields(self):
+        self.configure()
+        app.db.update_ticket_customization(
+            GUILD_A,
+            embed_color=0x123456,
+            welcome_message="  Hi there  ",
+            footer_text="  Footer  ",
+            enable_ratings=False,
+        )
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertEqual(settings.embed_color, 0x123456)
+        self.assertEqual(settings.welcome_message, "Hi there")
+        self.assertEqual(settings.footer_text, "Footer")
+        self.assertFalse(settings.enable_ratings)
+
+        app.db.update_ticket_customization(GUILD_A, footer_text="New footer")
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertEqual(settings.embed_color, 0x123456)
+        self.assertEqual(settings.welcome_message, "Hi there")
+        self.assertEqual(settings.footer_text, "New footer")
+        self.assertFalse(settings.enable_ratings)
+
+        app.db.update_ticket_customization(GUILD_A, embed_color=None)
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertIsNone(settings.embed_color)
+        self.assertEqual(settings.footer_text, "New footer")
+
+        with self.assertRaises(ValueError):
+            app.db.update_ticket_customization(GUILD_A, embed_color=0x1000000)
+        with self.assertRaises(ValueError):
+            app.db.update_ticket_customization(GUILD_A, welcome_message="x" * 1001)
+        with self.assertRaises(ValueError):
+            app.db.update_ticket_customization(GUILD_A, footer_text="x" * 201)
+
+        app.db.update_ticket_autoclose(GUILD_A, 5, 2)
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertEqual(settings.auto_close_hours, 5)
+        self.assertEqual(settings.auto_close_warn_hours, 2)
+
+        app.db.update_ticket_autoclose(GUILD_A, 8)
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertEqual(settings.auto_close_hours, 8)
+        self.assertEqual(settings.auto_close_warn_hours, 2)
+
+        with self.assertRaises(ValueError):
+            app.db.update_ticket_autoclose(GUILD_A, 721)
+        with self.assertRaises(ValueError):
+            app.db.update_ticket_autoclose(GUILD_A, 5, 169)
+
+        app.db.set_ticket_triage_enabled(GUILD_A, True)
+        self.assertTrue(app.db.get_ticket_settings(GUILD_A).auto_triage_enabled)
+        app.db.set_ticket_triage_enabled(GUILD_A, False)
+        self.assertFalse(app.db.get_ticket_settings(GUILD_A).auto_triage_enabled)
+        app.db.set_ticket_ratings_enabled(GUILD_A, True)
+        self.assertTrue(app.db.get_ticket_settings(GUILD_A).enable_ratings)
+
+    def test_activity_rating_and_snippet_db_helpers(self):
+        self.configure()
+        ticket_id = app.db.create_ticket(GUILD_A, 1, 81001, 1, OPENER_ID)
+        self.assertTrue(
+            app.db.touch_ticket_activity(ticket_id, "2026-01-01T00:00:00+00:00")
+        )
+        ticket = app.db.get_ticket(ticket_id)
+        self.assertEqual(
+            ticket.last_activity_at, "2026-01-01T00:00:00+00:00"
+        )
+        self.assertIsNone(ticket.inactivity_warned_at)
+        self.assertTrue(
+            app.db.mark_ticket_inactivity_warned(
+                ticket_id, "2026-01-01T01:00:00+00:00"
+            )
+        )
+        ticket = app.db.get_ticket(ticket_id)
+        self.assertEqual(
+            ticket.inactivity_warned_at, "2026-01-01T01:00:00+00:00"
+        )
+        self.assertTrue(
+            app.db.touch_ticket_activity(ticket_id, "2026-01-01T02:00:00+00:00")
+        )
+        ticket = app.db.get_ticket(ticket_id)
+        self.assertEqual(
+            ticket.last_activity_at, "2026-01-01T02:00:00+00:00"
+        )
+        self.assertIsNone(ticket.inactivity_warned_at)
+
+        app.db.close_ticket(ticket_id, STAFF_ID)
+        self.assertFalse(app.db.touch_ticket_activity(ticket_id))
+        self.assertFalse(app.db.mark_ticket_inactivity_warned(ticket_id))
+
+        self.assertFalse(app.db.save_ticket_rating(ticket_id, 0))
+        self.assertFalse(app.db.save_ticket_rating(ticket_id, 6))
+        self.assertFalse(app.db.save_ticket_rating(ticket_id, "bad"))
+        self.assertTrue(
+            app.db.save_ticket_rating(
+                ticket_id, 4, "2026-01-02T00:00:00+00:00"
+            )
+        )
+        self.assertFalse(app.db.save_ticket_rating(ticket_id, 5))
+        rated = app.db.get_ticket(ticket_id)
+        self.assertEqual(rated.rating, 4)
+        self.assertEqual(rated.rated_at, "2026-01-02T00:00:00+00:00")
+
+        self.assertTrue(app.db.save_ticket_rating_feedback(ticket_id, "  Nice  "))
+        self.assertEqual(app.db.get_ticket(ticket_id).rating_feedback, "Nice")
+        self.assertTrue(
+            app.db.save_ticket_rating_feedback(ticket_id, "x" * 600)
+        )
+        self.assertEqual(
+            len(app.db.get_ticket(ticket_id).rating_feedback), 500
+        )
+
+        unrated_id = app.db.create_ticket(
+            GUILD_A, 2, 81002, 1, OPENER_ID, status="closed"
+        )
+        open_id = app.db.create_ticket(GUILD_A, 3, 81003, 1, OPENER_ID)
+        unrated = app.db.list_closed_unrated_tickets()
+        self.assertEqual([item.ticket_id for item in unrated], [unrated_id])
+        self.assertEqual(app.db.list_closed_unrated_tickets(GUILD_B), [])
+
+        self.assertEqual(app.db.list_open_tickets_for_autoclose(), [])
+        app.db.update_ticket_autoclose(GUILD_A, 3, 1)
+        eligible = app.db.list_open_tickets_for_autoclose()
+        self.assertEqual([item.ticket_id for item in eligible], [open_id])
+
+        snippet_id = app.db.save_ticket_snippet(
+            GUILD_A, "FAQ!", "Body text", ACTOR_ID
+        )
+        self.assertEqual(app.db.count_ticket_snippets(GUILD_A), 1)
+        snippet = app.db.get_ticket_snippet(GUILD_A, "faq")
+        self.assertEqual(snippet.snippet_id, snippet_id)
+        self.assertEqual(snippet.name, "faq")
+        self.assertEqual(snippet.content, "Body text")
+        self.assertEqual(snippet.created_by, ACTOR_ID)
+        self.assertEqual(
+            [item.name for item in app.db.list_ticket_snippets(GUILD_A)],
+            ["faq"],
+        )
+        self.assertFalse(app.db.delete_ticket_snippet(GUILD_A, "missing"))
+        self.assertTrue(app.db.delete_ticket_snippet(GUILD_A, "FAQ!"))
+        self.assertEqual(app.db.count_ticket_snippets(GUILD_A), 0)
+
+        with self.assertRaises(ValueError):
+            app.db.save_ticket_snippet(GUILD_A, "!!!", "Body")
+        with self.assertRaises(ValueError):
+            app.db.save_ticket_snippet(GUILD_A, "ok", "   ")
+        with self.assertRaises(ValueError):
+            app.db.save_ticket_snippet(GUILD_A, "ok", "x" * 1501)
+
+
+class TestTicketProGatingAndCustomization(TicketsTestCase):
+    def test_free_tier_blocks_all_step5_commands_with_pro_notice(self):
+        calls = (
+            ("customize", self.actor, (), {"embed_color": "#123456"}),
+            ("autoclose", self.actor, (2,), {}),
+            ("stats", self.support, (), {}),
+            ("triage", self.actor, (True,), {}),
+        )
+
+        for name, user, args, kwargs in calls:
+            interaction = self.interaction(user, self.panel_channel)
+            self.invoke(name, interaction, *args, **kwargs)
+            text = self.texts(interaction)
+            self.assertIn("Pro plan", text, name)
+            self.assertTrue(
+                interaction.response.messages[-1][1]["ephemeral"], name
+            )
+
+        snippet_calls = (
+            ("add", ("faq", "Body")),
+            ("remove", ("faq",)),
+            ("list", ()),
+            ("send", ("faq",)),
+        )
+
+        for name, args in snippet_calls:
+            interaction = self.interaction(self.actor, self.panel_channel)
+            self.invoke_snippet(name, interaction, *args)
+            self.assertIn("Pro plan", self.texts(interaction), name)
+
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertIsNone(settings)
+        self.assertEqual(app.db.list_ticket_snippets(GUILD_A), [])
+
+    def test_customize_validation_reset_and_if_ratings_toggle(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure()
+
+        updated = self.interaction(self.actor, self.panel_channel)
+        self.invoke(
+            "customize",
+            updated,
+            embed_color="ABCDEF",
+            welcome_message="  Custom welcome  ",
+            footer_text="  Custom footer  ",
+            enable_ratings=False,
+        )
+        self.assertIn("embed color set to `#ABCDEF`", self.texts(updated))
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertEqual(settings.embed_color, 0xABCDEF)
+        self.assertEqual(settings.welcome_message, "Custom welcome")
+        self.assertEqual(settings.footer_text, "Custom footer")
+        self.assertFalse(settings.enable_ratings)
+        self.assertTrue(updated.response.messages[-1][1]["ephemeral"])
+
+        status = self.interaction(self.actor, self.panel_channel)
+        self.invoke("customize", status)
+        self.assertIn("#ABCDEF", self.texts(status))
+        self.assertIn("close ratings **Off**", self.texts(status))
+
+        for bad_color in ("#12345", "12345G", "#GGGGGG", "1234567"):
+            invalid = self.interaction(self.actor, self.panel_channel)
+            self.invoke("customize", invalid, embed_color=bad_color)
+            self.assertIn("hex color", self.texts(invalid).lower())
+            self.assertEqual(
+                app.db.get_ticket_settings(GUILD_A).embed_color, 0xABCDEF
+            )
+
+        long_welcome = self.interaction(self.actor, self.panel_channel)
+        self.invoke("customize", long_welcome, welcome_message="x" * 1001)
+        self.assertIn("1000", self.texts(long_welcome))
+        self.assertEqual(
+            app.db.get_ticket_settings(GUILD_A).welcome_message,
+            "Custom welcome",
+        )
+
+        long_footer = self.interaction(self.actor, self.panel_channel)
+        self.invoke("customize", long_footer, footer_text="x" * 201)
+        self.assertIn("200", self.texts(long_footer))
+        self.assertEqual(
+            app.db.get_ticket_settings(GUILD_A).footer_text,
+            "Custom footer",
+        )
+
+        support_denied = self.interaction(self.support, self.panel_channel)
+        self.invoke("customize", support_denied, embed_color="#111111")
+        self.assertIn("Manage Server", self.texts(support_denied))
+
+        reset = self.interaction(self.actor, self.panel_channel)
+        self.invoke(
+            "customize",
+            reset,
+            reset_color=True,
+            reset_welcome=True,
+            reset_footer=True,
+        )
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertIsNone(settings.embed_color)
+        self.assertIsNone(settings.welcome_message)
+        self.assertIsNone(settings.footer_text)
+        self.assertFalse(settings.enable_ratings)
+        self.assertIn("embed color reset", self.texts(reset))
+
+        enabled = self.interaction(self.actor, self.panel_channel)
+        self.invoke("customize", enabled, enable_ratings=True)
+        self.assertTrue(app.db.get_ticket_settings(GUILD_A).enable_ratings)
+
+    def test_customization_applies_to_panels_and_welcome_with_downgrade_fallback(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure(max_open_per_user=2)
+        customized = self.interaction(self.actor, self.panel_channel)
+        self.invoke(
+            "customize",
+            customized,
+            embed_color="#12AB34",
+            welcome_message="Custom welcome!",
+            footer_text="Custom footer",
+        )
+        panel, panel_view, _ = self.post_panel(max_open_per_user=2)
+        panel_message = self.panel_channel.messages[panel.message_id]
+        panel_embed = panel_message.embeds[0]
+        self.assertEqual(panel_embed.color.value, 0x12AB34)
+        self.assertEqual(panel_embed.footer.text, "Custom footer")
+
+        ticket, channel, _, _, _ = self.open_ticket(panel_view)
+        welcome_embed = channel.sent[0]["kwargs"]["embed"]
+        self.assertEqual(welcome_embed.color.value, 0x12AB34)
+        self.assertEqual(welcome_embed.description, "Custom welcome!")
+        self.assertEqual(welcome_embed.footer.text, "Custom footer")
+        self.assertEqual(ticket.ticket_number, 1)
+
+        app.db.set_guild_entitlement(GUILD_A, "free")
+        refreshed = asyncio.run(
+            app.tickets._refresh_live_panel_message(
+                self.guild, self.bot, panel.panel_id
+            )
+        )
+        self.assertTrue(refreshed)
+        refreshed_message = self.panel_channel.messages[panel.message_id]
+        refreshed_embed = refreshed_message.embeds[0]
+        self.assertEqual(
+            refreshed_embed.color.value, discord.Color.blurple().value
+        )
+        self.assertFalse(refreshed_embed.footer.text or "")
+
+        _, second_channel, _, _, _ = self.open_ticket(panel_view)
+        second_welcome = second_channel.sent[0]["kwargs"]["embed"]
+        self.assertEqual(
+            second_welcome.color.value, discord.Color.blurple().value
+        )
+        self.assertIn(f"<@{OPENER_ID}>", second_welcome.description)
+        self.assertNotEqual(second_welcome.description, "Custom welcome!")
+        self.assertFalse(second_welcome.footer.text or "")
+        downgraded = self.interaction(self.actor, self.panel_channel)
+        self.invoke("customize", downgraded, embed_color="#111111")
+        self.assertIn("Pro plan", self.texts(downgraded))
+
+
+class TestTicketRatings(TicketsTestCase):
+    def close_ticket(self, *, user=None, dm_transcripts=None):
+        self.configure(dm_transcripts=dm_transcripts)
+        panel, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        self.log_channel.sent.clear()
+        channel.history_messages = [
+            make_transcript_message(92001, content="rating history")
+        ]
+        closer = user or self.opener
+        _, confirm_view = self.request_close(control_view, closer, channel)
+        confirmation = self.confirm_close(confirm_view, closer, channel)
+        return ticket, channel, confirmation, panel
+
+    def test_close_attaches_rating_view_and_star_comment_flow(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        ticket, channel, confirmation, _ = self.close_ticket()
+        self.assertIn("now closed", str(confirmation.response.edits[-1][0]))
+        self.assertEqual(len(self.opener.dm_messages), 1)
+        dm_content, dm_kwargs = self.opener.dm_messages[-1]
+        self.assertIsNone(dm_content)
+        rating_view = dm_kwargs.get("view")
+        self.assertIsInstance(rating_view, app.tickets.TicketRatingView)
+        self.assertIn("file", dm_kwargs)
+        self.assertIn("embed", dm_kwargs)
+        self.assertEqual(rating_view.ticket_id, ticket.ticket_id)
+        self.assertEqual(
+            [child.custom_id for child in rating_view.children],
+            [
+                f"ticket_rate:{ticket.ticket_id}:{score}"
+                for score in range(1, 6)
+            ],
+        )
+        self.assertEqual(
+            [child.label for child in rating_view.children],
+            ["1", "2", "3", "4", "5"],
+        )
+        self.assertTrue(
+            any(view is rating_view for view in self.bot.added_views)
+        )
+
+        # Comment before rating is rejected.
+        early_view = app.tickets.TicketRatingView(ticket.ticket_id, bot=self.bot)
+        early_comment = early_view.add_comment_button()
+        early_interaction = self.interaction(self.opener, channel)
+        asyncio.run(early_comment.callback(early_interaction))
+        self.assertIn("rate this ticket first", self.texts(early_interaction))
+
+        # Outsiders cannot rate.
+        star4 = button_for(
+            rating_view, f"ticket_rate:{ticket.ticket_id}:4"
+        )
+        outsider_interaction = self.interaction(self.outsider, channel)
+        asyncio.run(star4.callback(outsider_interaction))
+        self.assertIn(
+            "Only the ticket opener", self.texts(outsider_interaction)
+        )
+        self.assertIsNone(app.db.get_ticket(ticket.ticket_id).rating)
+
+        self.log_channel.sent.clear()
+        rate_interaction = self.interaction(self.opener, channel)
+        asyncio.run(star4.callback(rate_interaction))
+        rated = app.db.get_ticket(ticket.ticket_id)
+        self.assertEqual(rated.rating, 4)
+        self.assertIsNotNone(rated.rated_at)
+        self.assertTrue(
+            all(button.disabled for button in rating_view.rating_buttons)
+        )
+        comment_button = button_for(
+            rating_view, f"ticket_rate_note:{ticket.ticket_id}"
+        )
+        self.assertEqual(comment_button.label, "Add Comment")
+        self.assertTrue(rate_interaction.response.edits)
+        logged = [entry["kwargs"]["embed"] for entry in self.log_channel.sent]
+        self.assertTrue(
+            any("Ticket rated" in (embed.title or "") for embed in logged)
+        )
+
+        # Double-rate guard using a fresh stale view.
+        stale_view = app.tickets.TicketRatingView(
+            ticket.ticket_id, bot=self.bot
+        )
+        stale_star = button_for(
+            stale_view, f"ticket_rate:{ticket.ticket_id}:5"
+        )
+        stale_interaction = self.interaction(self.opener, channel)
+        asyncio.run(stale_star.callback(stale_interaction))
+        self.assertIn("already been rated", self.texts(stale_interaction))
+        self.assertEqual(app.db.get_ticket(ticket.ticket_id).rating, 4)
+
+        # Only the opener can open the comment modal.
+        outsider_note = self.interaction(self.outsider, channel)
+        asyncio.run(comment_button.callback(outsider_note))
+        self.assertIn("Only the ticket opener", self.texts(outsider_note))
+        self.assertEqual(outsider_note.response.modals, [])
+
+        modal_interaction = self.interaction(self.opener, channel)
+        asyncio.run(comment_button.callback(modal_interaction))
+        self.assertEqual(len(modal_interaction.response.modals), 1)
+        modal = modal_interaction.response.modals[0]
+        self.assertIsInstance(modal, app.tickets.TicketRatingCommentModal)
+        self.assertLessEqual(len(modal.title), 45)
+        self.assertLessEqual(len(modal.comment.label), 45)
+        self.assertEqual(modal.comment.max_length, 500)
+
+        self.log_channel.sent.clear()
+        modal.comment._value = "  " + ("x" * 600)
+        submit_interaction = self.interaction(self.opener, channel)
+        asyncio.run(modal.on_submit(submit_interaction))
+        saved = app.db.get_ticket(ticket.ticket_id)
+        self.assertEqual(len(saved.rating_feedback), 500)
+        self.assertIn("comment was saved", self.texts(submit_interaction))
+        logged = [entry["kwargs"]["embed"] for entry in self.log_channel.sent]
+        self.assertTrue(
+            any(
+                "Ticket rating comment" in (embed.title or "")
+                for embed in logged
+            )
+        )
+
+    def test_dm_transcripts_off_still_sends_rating_only_dm(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        ticket, _, _, _ = self.close_ticket(dm_transcripts=False)
+        self.assertEqual(len(self.opener.dm_messages), 1)
+        dm_content, dm_kwargs = self.opener.dm_messages[-1]
+        self.assertIsNone(dm_content)
+        self.assertNotIn("file", dm_kwargs)
+        self.assertIsInstance(
+            dm_kwargs.get("view"), app.tickets.TicketRatingView
+        )
+        self.assertIn(
+            f"Rate Ticket #{ticket.ticket_number:04d}",
+            dm_kwargs["embed"].title,
+        )
+        row = app.db.get_latest_ticket_transcript(ticket.ticket_id)
+        self.assertFalse(row.dm_sent)
+
+    def test_ratings_skipped_when_free_disabled_or_downgraded(self):
+        # Free tier: transcript DM only, no rating view.
+        self.close_ticket()
+        self.assertNotIn("view", self.opener.dm_messages[-1][1])
+        self.assertFalse(
+            any(
+                isinstance(view, app.tickets.TicketRatingView)
+                for view in self.bot.added_views
+            )
+        )
+
+        # Pro with ratings disabled.
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        app.db.set_ticket_ratings_enabled(GUILD_A, False)
+        self.opener.dm_messages.clear()
+        self.close_ticket()
+        self.assertNotIn("view", self.opener.dm_messages[-1][1])
+        self.assertFalse(
+            any(
+                isinstance(view, app.tickets.TicketRatingView)
+                for view in self.bot.added_views
+            )
+        )
+
+        # Pro re-enabled, then downgraded before close.
+        app.db.set_ticket_ratings_enabled(GUILD_A, True)
+        app.db.set_guild_entitlement(GUILD_A, "free")
+        self.opener.dm_messages.clear()
+        self.close_ticket()
+        self.assertNotIn("view", self.opener.dm_messages[-1][1])
+
+    def test_startup_restores_rating_views_for_pro_closed_unrated_only(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure()
+        panel_id = app.db.create_ticket_panel(
+            GUILD_A,
+            PANEL_CHANNEL_ID,
+            9101,
+            "Support",
+            "Need help?",
+            "Open",
+            ACTOR_ID,
+        )
+        unrated_channel = self.guild.add_channel(
+            FakeChannel(self.guild, 52001, "ticket-0001")
+        )
+        rated_channel = self.guild.add_channel(
+            FakeChannel(self.guild, 52002, "ticket-0002")
+        )
+        open_channel = self.guild.add_channel(
+            FakeChannel(self.guild, 52003, "ticket-0003")
+        )
+        unrated_id = app.db.create_ticket(
+            GUILD_A, 1, unrated_channel.id, panel_id, OPENER_ID
+        )
+        rated_id = app.db.create_ticket(
+            GUILD_A, 2, rated_channel.id, panel_id, OPENER_ID
+        )
+        open_id = app.db.create_ticket(
+            GUILD_A, 3, open_channel.id, panel_id, OPENER_ID
+        )
+        app.db.close_ticket(unrated_id, STAFF_ID)
+        app.db.close_ticket(rated_id, STAFF_ID)
+        app.db.save_ticket_rating(rated_id, 5)
+
+        # Free guild with a closed unrated ticket is not restored.
+        app.db.save_ticket_settings(
+            app.db.TicketSettings(
+                guild_id=GUILD_B,
+                category_id=CATEGORY_ID,
+                support_role_id=SUPPORT_ROLE_ID,
+            )
+        )
+        free_ticket_id = app.db.create_ticket(
+            GUILD_B, 1, 52999, None, OPENER_ID, status="closed"
+        )
+
+        bot = FakeBot(self.guild)
+        registered = asyncio.run(app.tickets.register_ticket_views(bot))
+        rating_views = [
+            view
+            for view in bot.added_views
+            if isinstance(view, app.tickets.TicketRatingView)
+        ]
+        self.assertEqual([view.ticket_id for view in rating_views], [unrated_id])
+        self.assertEqual(registered, 5)
+        self.assertNotIn(rated_id, [view.ticket_id for view in rating_views])
+        self.assertNotIn(open_id, [view.ticket_id for view in rating_views])
+        self.assertNotIn(
+            free_ticket_id, [view.ticket_id for view in rating_views]
+        )
+
+        # Re-running registration is idempotent.
+        added_before = len(bot.added_views)
+        again = asyncio.run(app.tickets.register_ticket_views(bot))
+        self.assertEqual(again, 5)
+        self.assertEqual(len(bot.added_views), added_before)
+
+
+class TestTicketStats(TicketsTestCase):
+    def _seed_stats(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure()
+        panel_id = app.db.create_ticket_panel(
+            GUILD_A,
+            PANEL_CHANNEL_ID,
+            9201,
+            "Support",
+            "Need help?",
+            "Open",
+            ACTOR_ID,
+        )
+        open_id = app.db.create_ticket(
+            GUILD_A, 1, 53001, panel_id, OPENER_ID
+        )
+        app.db.claim_ticket(open_id, SUPPORT_ID)
+        closed_a = app.db.create_ticket(
+            GUILD_A, 2, 53002, panel_id, OPENER_ID
+        )
+        app.db.claim_ticket(closed_a, SUPPORT_ID)
+        app.db.close_ticket(closed_a, STAFF_ID)
+        closed_b = app.db.create_ticket(
+            GUILD_A, 3, 53003, panel_id, OPENER_ID
+        )
+        app.db.claim_ticket(closed_b, SUPPORT_ID)
+        app.db.close_ticket(closed_b, SUPPORT_ID)
+        app.db.save_ticket_rating(closed_b, 4)
+        closed_c = app.db.create_ticket(
+            GUILD_A, 4, 53004, panel_id, OPENER_ID
+        )
+        app.db.close_ticket(closed_c, SUPPORT_ID)
+        app.db.save_ticket_rating(closed_c, 2)
+
+    def test_stats_totals_leaderboard_and_single_staff_summary(self):
+        self._seed_stats()
+        interaction = self.interaction(self.support, self.panel_channel)
+        self.invoke("stats", interaction)
+        self.assertEqual(len(interaction.response.messages), 1)
+        content, kwargs = interaction.response.messages[-1]
+        self.assertIsNone(content)
+        self.assertTrue(kwargs["ephemeral"])
+        embed = kwargs["embed"]
+        self.assertEqual(embed.title, "Ticket Statistics")
+        fields = {field.name: field.value for field in embed.fields}
+        self.assertEqual(fields["Open"], "1")
+        self.assertEqual(fields["Closed"], "3")
+        self.assertEqual(fields["Total"], "4")
+        self.assertEqual(fields["Average Rating"], "3.00/5 (2 rating(s))")
+        leaderboard = fields["Top Staff"]
+        self.assertLessEqual(len(leaderboard.splitlines()), 10)
+        self.assertIn("user-18203", leaderboard)
+        self.assertIn("claimed 3, closed 2, open 1", leaderboard)
+        self.assertIn("3.00/5 (2 rating(s))", leaderboard)
+        self.assertIn("user-18204", leaderboard)
+        self.assertIn("claimed 0, closed 1, open 0", leaderboard)
+        self.assertLess(leaderboard.index("user-18203"), leaderboard.index("user-18204"))
+        self.assertLessEqual(embed_total_chars(embed), 3600)
+
+        single = self.interaction(self.actor, self.panel_channel)
+        self.invoke("stats", single, self.support)
+        single_embed = single.response.messages[-1][1]["embed"]
+        self.assertEqual(single_embed.title, "Ticket Statistics - user-18203")
+        single_fields = {
+            field.name: field.value for field in single_embed.fields
+        }
+        self.assertEqual(single_fields["Claimed"], "3")
+        self.assertEqual(single_fields["Closed"], "2")
+        self.assertEqual(single_fields["Open Claimed"], "1")
+        self.assertEqual(
+            single_fields["Staff Rating"], "3.00/5 (2 rating(s))"
+        )
+
+        missing = self.interaction(self.actor, self.panel_channel)
+        self.invoke("stats", missing, self.outsider)
+        missing_fields = {
+            field.name: field.value
+            for field in missing.response.messages[-1][1]["embed"].fields
+        }
+        self.assertEqual(missing_fields["Claimed"], "0")
+        self.assertEqual(missing_fields["Staff Rating"], "No ratings")
+
+    def test_stats_staff_only_gate_and_leaderboard_budget(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure()
+        denied = self.interaction(self.outsider, self.panel_channel)
+        self.invoke("stats", denied)
+        self.assertIn("Only ticket staff", self.texts(denied))
+
+        for index in range(12):
+            self.guild.add_member(FakeMember(70000 + index))
+            member = self.guild.get_member(70000 + index)
+            member.display_name = f"staff-{index}-" + ("z" * 30)
+
+        stats = [
+            app.db.TicketStaffStats(
+                user_id=70000 + index,
+                claimed=20 - index,
+                closed=10,
+                open=1,
+                avg_rating=3.5,
+                rating_count=2,
+            )
+            for index in range(12)
+        ]
+        embed = app.tickets._ticket_stats_embed(
+            self.guild,
+            {
+                "open": 1,
+                "closed": 3,
+                "total": 4,
+                "avg_rating": 3.0,
+                "rating_count": 2,
+            },
+            stats,
+        )
+        leaderboard = next(
+            field.value for field in embed.fields if field.name == "Top Staff"
+        )
+        self.assertEqual(len(leaderboard.splitlines()), 10)
+        self.assertLessEqual(embed_total_chars(embed), 3600)
+        self.assertNotIn("staff-10-", leaderboard)
+        self.assertNotIn("staff-11-", leaderboard)
+
+
+class TestTicketInactivityAutoClose(TicketsTestCase):
+    def _message(self, channel, user, *, guild=True, webhook=False):
+        author = SimpleNamespace(
+            id=user.id, bot=getattr(user, "bot", False), mention=user.mention
+        )
+        return SimpleNamespace(
+            author=author,
+            channel=channel,
+            guild=self.guild if guild else None,
+            webhook_id=123 if webhook else None,
+            content="hello",
+        )
+
+    def test_autoclose_command_validation_persistence_and_admin_gate(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        before_setup = self.interaction(self.actor, self.panel_channel)
+        self.invoke("autoclose", before_setup, 2)
+        self.assertIn("Configure tickets first", self.texts(before_setup))
+
+        self.configure()
+        denied = self.interaction(self.support, self.panel_channel)
+        self.invoke("autoclose", denied, 2)
+        self.assertIn("Manage Server", self.texts(denied))
+
+        too_many = self.interaction(self.actor, self.panel_channel)
+        self.invoke("autoclose", too_many, 721)
+        self.assertIn("between 0 and 720", self.texts(too_many))
+
+        too_many_warn = self.interaction(self.actor, self.panel_channel)
+        self.invoke("autoclose", too_many_warn, 5, 169)
+        self.assertIn("between 0 and 168", self.texts(too_many_warn))
+
+        warn_without_close = self.interaction(self.actor, self.panel_channel)
+        self.invoke("autoclose", warn_without_close, 0, 1)
+        self.assertIn("hours=0", self.texts(warn_without_close))
+
+        warn_not_less = self.interaction(self.actor, self.panel_channel)
+        self.invoke("autoclose", warn_not_less, 5, 5)
+        self.assertIn(
+            "Warning hours must be less than", self.texts(warn_not_less)
+        )
+
+        set_both = self.interaction(self.actor, self.panel_channel)
+        self.invoke("autoclose", set_both, 5, 2)
+        self.assertIn("5 hour(s)", self.texts(set_both))
+        self.assertIn("2 hour(s)", self.texts(set_both))
+        self.assertTrue(set_both.response.messages[-1][1]["ephemeral"])
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertEqual(settings.auto_close_hours, 5)
+        self.assertEqual(settings.auto_close_warn_hours, 2)
+
+        omitted_warn = self.interaction(self.actor, self.panel_channel)
+        self.invoke("autoclose", omitted_warn, 8)
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertEqual(settings.auto_close_hours, 8)
+        self.assertEqual(settings.auto_close_warn_hours, 2)
+
+        shrink = self.interaction(self.actor, self.panel_channel)
+        self.invoke("autoclose", shrink, 1)
+        settings = app.db.get_ticket_settings(GUILD_A)
+        self.assertEqual(settings.auto_close_hours, 1)
+        self.assertEqual(settings.auto_close_warn_hours, 0)
+        self.assertIn("No warning", self.texts(shrink))
+
+        disabled = self.interaction(self.actor, self.panel_channel)
+        self.invoke("autoclose", disabled, 0)
+        self.assertIn("disabled", self.texts(disabled))
+        self.assertEqual(
+            app.db.get_ticket_settings(GUILD_A).auto_close_hours, 0
+        )
+
+    def test_on_message_updates_only_open_tracked_ticket_channels(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, _, _, _ = self.open_ticket(panel_view)
+        old_activity = "2026-01-01T00:00:00+00:00"
+        old_warning = "2026-01-01T01:00:00+00:00"
+        app.db.touch_ticket_activity(ticket.ticket_id, old_activity)
+        app.db.mark_ticket_inactivity_warned(ticket.ticket_id, old_warning)
+
+        bot_message = self._message(channel, self.guild.me)
+        bot_message.author.bot = True
+        asyncio.run(self.cog.on_message(bot_message))
+        asyncio.run(
+            self.cog.on_message(
+                self._message(channel, self.opener, guild=False)
+            )
+        )
+        asyncio.run(
+            self.cog.on_message(
+                self._message(channel, self.opener, webhook=True)
+            )
+        )
+        asyncio.run(
+            self.cog.on_message(self._message(self.panel_channel, self.opener))
+        )
+        unchanged = app.db.get_ticket(ticket.ticket_id)
+        self.assertEqual(unchanged.last_activity_at, old_activity)
+        self.assertEqual(unchanged.inactivity_warned_at, old_warning)
+
+        asyncio.run(self.cog.on_message(self._message(channel, self.opener)))
+        updated = app.db.get_ticket(ticket.ticket_id)
+        self.assertNotEqual(updated.last_activity_at, old_activity)
+        self.assertIsNone(updated.inactivity_warned_at)
+
+        app.set_guild_mode(GUILD_A, "custom", {"core"})
+        app.db.touch_ticket_activity(ticket.ticket_id, old_activity)
+        asyncio.run(self.cog.on_message(self._message(channel, self.opener)))
+        self.assertEqual(
+            app.db.get_ticket(ticket.ticket_id).last_activity_at, old_activity
+        )
+
+        enable_tickets()
+        closed_channel = self.guild.add_channel(
+            FakeChannel(self.guild, 54009, "ticket-closed")
+        )
+        app.db.create_ticket(
+            GUILD_A, 9, closed_channel.id, None, OPENER_ID, status="closed"
+        )
+        asyncio.run(
+            self.cog.on_message(self._message(closed_channel, self.opener))
+        )
+        closed_ticket = app.db.get_ticket_by_channel(closed_channel.id)
+        self.assertIsNone(closed_ticket.last_activity_at)
+
+    def test_process_inactivity_warns_then_auto_closes_with_transcript(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, _, _, _ = self.open_ticket(panel_view)
+        app.db.update_ticket_autoclose(GUILD_A, 5, 2)
+        welcome_message = channel.sent[0]["message"]
+        channel.history_messages = [welcome_message]
+        now = datetime.datetime(2026, 2, 1, 12, 0, tzinfo=datetime.timezone.utc)
+        baseline = now - datetime.timedelta(hours=3, minutes=30)
+        app.db.touch_ticket_activity(ticket.ticket_id, baseline.isoformat())
+
+        summary = asyncio.run(self.cog.process_inactivity(now=now))
+        self.assertEqual(summary, {"warned": 1, "closed": 0, "failed": 0})
+        warned_ticket = app.db.get_ticket(ticket.ticket_id)
+        self.assertEqual(warned_ticket.status, "open")
+        self.assertIsNotNone(warned_ticket.inactivity_warned_at)
+        warning_entry = channel.sent[-1]
+        self.assertIn(f"<@{OPENER_ID}>", warning_entry["content"])
+        self.assertIn("inactive", warning_entry["content"])
+        self.assertIn("automatically", warning_entry["content"])
+        self.assertEqual(
+            warning_entry["kwargs"]["allowed_mentions"].users, [self.opener]
+        )
+
+        repeat = asyncio.run(self.cog.process_inactivity(now=now))
+        self.assertEqual(repeat, {"warned": 0, "closed": 0, "failed": 0})
+        self.assertEqual(warning_entry, channel.sent[-1])
+
+        later = baseline + datetime.timedelta(hours=6)
+        self.log_channel.sent.clear()
+        self.opener.dm_messages.clear()
+        closed_summary = asyncio.run(
+            self.cog.process_inactivity(now=later)
+        )
+        self.assertEqual(
+            closed_summary, {"warned": 0, "closed": 1, "failed": 0}
+        )
+        closed = app.db.get_ticket(ticket.ticket_id)
+        self.assertEqual(closed.status, "closed")
+        self.assertIsNone(closed.closed_by)
+        self.assertIsNotNone(closed.closed_at)
+        permission_call = channel.set_permissions_calls[-1]
+        self.assertIs(permission_call["target"], self.opener)
+        self.assertFalse(permission_call["permissions"]["send_messages"])
+        self.assertIn("automatically", permission_call["reason"])
+        self.assertTrue(welcome_message.edits)
+        closed_view = welcome_message.edits[-1]["view"]
+        self.assertIsInstance(closed_view, app.tickets.TicketControlView)
+        self.assertEqual(closed_view.status, "closed")
+        row = app.db.get_latest_ticket_transcript(ticket.ticket_id)
+        self.assertEqual(row.trigger_type, "auto_close")
+        self.assertTrue(row.dm_sent)
+        self.assertEqual(len(self.log_channel.sent), 1)
+        self.assertIn("file", self.log_channel.sent[0]["kwargs"])
+        self.assertEqual(len(self.opener.dm_messages), 1)
+        dm_kwargs = self.opener.dm_messages[-1][1]
+        self.assertIsInstance(
+            dm_kwargs.get("view"), app.tickets.TicketRatingView
+        )
+
+    def test_process_inactivity_skips_deleted_channel_and_isolates_errors(self):
+        import unittest.mock as mock
+
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure()
+        app.db.update_ticket_autoclose(GUILD_A, 1, 0)
+        panel_id = app.db.create_ticket_panel(
+            GUILD_A,
+            PANEL_CHANNEL_ID,
+            9301,
+            "Support",
+            "Need help?",
+            "Open",
+            ACTOR_ID,
+        )
+        deleted_channel = self.guild.add_channel(
+            FakeChannel(self.guild, 54001, "ticket-deleted")
+        )
+        deleted_channel.deleted = True
+        failing_channel = self.guild.add_channel(
+            FakeChannel(self.guild, 54002, "ticket-failing")
+        )
+        healthy_channel = self.guild.add_channel(
+            FakeChannel(self.guild, 54003, "ticket-healthy")
+        )
+        deleted_id = app.db.create_ticket(
+            GUILD_A, 1, deleted_channel.id, panel_id, OPENER_ID
+        )
+        failing_id = app.db.create_ticket(
+            GUILD_A, 2, failing_channel.id, panel_id, OPENER_ID
+        )
+        healthy_id = app.db.create_ticket(
+            GUILD_A, 3, healthy_channel.id, panel_id, OPENER_ID
+        )
+        now = datetime.datetime(2026, 2, 2, 12, 0, tzinfo=datetime.timezone.utc)
+        old = (now - datetime.timedelta(hours=2)).isoformat()
+
+        for ticket_id in (deleted_id, failing_id, healthy_id):
+            app.db.touch_ticket_activity(ticket_id, old)
+
+        original_close = app.tickets._perform_ticket_close
+
+        async def flaky_close(guild, bot, ticket, *args, **kwargs):
+            if ticket.ticket_id == failing_id:
+                raise RuntimeError("ticket boom")
+
+            return await original_close(guild, bot, ticket, *args, **kwargs)
+
+        with mock.patch.object(
+            app.tickets, "_perform_ticket_close", side_effect=flaky_close
+        ):
+            summary = asyncio.run(self.cog.process_inactivity(now=now))
+
+        self.assertEqual(summary, {"warned": 0, "closed": 1, "failed": 1})
+        self.assertEqual(app.db.get_ticket(deleted_id).status, "open")
+        self.assertEqual(app.db.get_ticket(failing_id).status, "open")
+        self.assertEqual(app.db.get_ticket(healthy_id).status, "closed")
+        row = app.db.get_latest_ticket_transcript(healthy_id)
+        self.assertEqual(row.trigger_type, "auto_close")
+
+    def test_process_inactivity_noop_on_downgrade_disabled_module_or_zero(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure()
+        app.db.update_ticket_autoclose(GUILD_A, 1, 0)
+        panel_id = app.db.create_ticket_panel(
+            GUILD_A,
+            PANEL_CHANNEL_ID,
+            9302,
+            "Support",
+            "Need help?",
+            "Open",
+            ACTOR_ID,
+        )
+        channel = self.guild.add_channel(
+            FakeChannel(self.guild, 54010, "ticket-idle")
+        )
+        ticket_id = app.db.create_ticket(
+            GUILD_A, 1, channel.id, panel_id, OPENER_ID
+        )
+        now = datetime.datetime(2026, 2, 3, 12, 0, tzinfo=datetime.timezone.utc)
+        app.db.touch_ticket_activity(
+            ticket_id, (now - datetime.timedelta(hours=3)).isoformat()
+        )
+
+        app.db.set_guild_entitlement(GUILD_A, "free")
+        summary = asyncio.run(self.cog.process_inactivity(now=now))
+        self.assertEqual(summary, {"warned": 0, "closed": 0, "failed": 0})
+        self.assertEqual(app.db.get_ticket(ticket_id).status, "open")
+
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        app.set_guild_mode(GUILD_A, "custom", {"core"})
+        summary = asyncio.run(self.cog.process_inactivity(now=now))
+        self.assertEqual(summary, {"warned": 0, "closed": 0, "failed": 0})
+        self.assertEqual(app.db.get_ticket(ticket_id).status, "open")
+
+        enable_tickets()
+        app.db.update_ticket_autoclose(GUILD_A, 0, 0)
+        summary = asyncio.run(self.cog.process_inactivity(now=now))
+        self.assertEqual(summary, {"warned": 0, "closed": 0, "failed": 0})
+        self.assertEqual(app.db.get_ticket(ticket_id).status, "open")
+        self.assertEqual(channel.sent, [])
+
+    def test_auto_close_loop_lifecycle_is_duplicate_safe_and_cancels(self):
+        async def lifecycle():
+            cog = app.tickets.TicketsCog(self.bot)
+            await cog.cog_load()
+            self.assertTrue(cog.auto_close_loop.is_running())
+            self.assertFalse(cog._start_auto_close_loop())
+            await asyncio.sleep(0)
+            await cog.cog_unload()
+            await asyncio.sleep(0)
+            self.assertFalse(cog.auto_close_loop.is_running())
+
+        asyncio.run(lifecycle())
+
+        async def offline_preload():
+            bot = FakeBot(self.guild)
+
+            async def not_ready():
+                raise RuntimeError("Client has not been properly initialised.")
+
+            bot.wait_until_ready = not_ready
+            cog = app.tickets.TicketsCog(bot)
+            await cog.cog_load()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            self.assertFalse(cog.auto_close_loop.is_running())
+            await cog.cog_unload()
+
+        asyncio.run(offline_preload())
+
+
+class TestTicketSnippets(TicketsTestCase):
+    def test_snippet_add_remove_validation_upsert_and_cap(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure()
+
+        denied = self.interaction(self.support, self.panel_channel)
+        self.invoke_snippet("add", denied, "faq", "Body")
+        self.assertIn("Manage Server", self.texts(denied))
+
+        bad_name = self.interaction(self.actor, self.panel_channel)
+        self.invoke_snippet("add", bad_name, "!!!", "Body")
+        self.assertIn("letters or numbers", self.texts(bad_name))
+
+        empty_body = self.interaction(self.actor, self.panel_channel)
+        self.invoke_snippet("add", empty_body, "faq", "   ")
+        self.assertIn("content is required", self.texts(empty_body))
+
+        too_long = self.interaction(self.actor, self.panel_channel)
+        self.invoke_snippet("add", too_long, "faq", "x" * 1501)
+        self.assertIn("1500 characters or fewer", self.texts(too_long))
+        self.assertEqual(app.db.list_ticket_snippets(GUILD_A), [])
+
+        created = self.interaction(self.actor, self.panel_channel)
+        self.invoke_snippet(
+            "add", created, " Refund Steps! ", "  First line  "
+        )
+        self.assertIn("Snippet `refund-steps` saved", self.texts(created))
+        self.assertTrue(created.response.messages[-1][1]["ephemeral"])
+        snippet = app.db.get_ticket_snippet(GUILD_A, "refund-steps")
+        self.assertEqual(snippet.content, "First line")
+        self.assertEqual(snippet.created_by, ACTOR_ID)
+        self.assertEqual(snippet.name, "refund-steps")
+
+        upserted = self.interaction(self.actor, self.panel_channel)
+        self.invoke_snippet(
+            "add", upserted, "refund-steps", "Updated line"
+        )
+        self.assertIn("Snippet `refund-steps` updated", self.texts(upserted))
+        self.assertEqual(app.db.count_ticket_snippets(GUILD_A), 1)
+        self.assertEqual(
+            app.db.get_ticket_snippet(GUILD_A, "refund-steps").content,
+            "Updated line",
+        )
+
+        remove_denied = self.interaction(self.support, self.panel_channel)
+        self.invoke_snippet("remove", remove_denied, "refund-steps")
+        self.assertIn("Manage Server", self.texts(remove_denied))
+
+        missing = self.interaction(self.actor, self.panel_channel)
+        self.invoke_snippet("remove", missing, "missing")
+        self.assertIn("not found", self.texts(missing))
+
+        removed = self.interaction(self.actor, self.panel_channel)
+        self.invoke_snippet("remove", removed, "Refund Steps!")
+        self.assertIn("removed", self.texts(removed))
+        self.assertEqual(app.db.count_ticket_snippets(GUILD_A), 0)
+
+        for index in range(25):
+            app.db.save_ticket_snippet(
+                GUILD_A, f"snippet-{index:02d}", f"Body {index}"
+            )
+
+        cap_blocked = self.interaction(self.actor, self.panel_channel)
+        self.invoke_snippet("add", cap_blocked, "overflow", "Body")
+        self.assertIn("maximum of 25", self.texts(cap_blocked))
+        self.assertEqual(app.db.count_ticket_snippets(GUILD_A), 25)
+
+        cap_upsert = self.interaction(self.actor, self.panel_channel)
+        self.invoke_snippet("add", cap_upsert, "snippet-00", "Replaced")
+        self.assertIn("updated", self.texts(cap_upsert))
+        self.assertEqual(app.db.count_ticket_snippets(GUILD_A), 25)
+        self.assertEqual(
+            app.db.get_ticket_snippet(GUILD_A, "snippet-00").content,
+            "Replaced",
+        )
+
+    def test_snippet_list_paginates_and_autocomplete_filters(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure()
+
+        empty = self.interaction(self.support, self.panel_channel)
+        self.invoke_snippet("list", empty)
+        self.assertIn("No saved snippets yet", self.texts(empty))
+
+        denied = self.interaction(self.outsider, self.panel_channel)
+        self.invoke_snippet("list", denied)
+        self.assertIn("Only ticket staff", self.texts(denied))
+
+        long_body = " ".join(f"word{index}" for index in range(60))
+        for index in range(25):
+            app.db.save_ticket_snippet(
+                GUILD_A, f"snippet-{index:02d}", f"{long_body} {index}"
+            )
+
+        listed = self.interaction(self.support, self.panel_channel)
+        self.invoke_snippet("list", listed)
+        first_content, first_kwargs = listed.response.messages[-1]
+        self.assertIsNone(first_content)
+        self.assertTrue(first_kwargs["ephemeral"])
+        embeds = [first_kwargs["embed"]]
+
+        for content, kwargs in listed.followup.messages:
+            self.assertIsNone(content)
+            self.assertTrue(kwargs["ephemeral"])
+            embeds.append(kwargs["embed"])
+
+        self.assertGreaterEqual(len(embeds), 2)
+        self.assertEqual(embeds[0].title, "Ticket Snippets")
+        combined = ""
+        named = set()
+
+        for page_number, embed in enumerate(embeds, start=1):
+            self.assertEqual(embed.footer.text, f"Page {page_number}/{len(embeds)}")
+            self.assertLessEqual(embed_total_chars(embed), 3600)
+            combined += "\n" + (embed.description or "")
+            for name in app.db.list_ticket_snippets(GUILD_A):
+                if f"`{name.name}`" in (embed.description or ""):
+                    named.add(name.name)
+
+        self.assertEqual(named, {f"snippet-{index:02d}" for index in range(25)})
+        self.assertIn("snippet-00", combined)
+        self.assertIn("snippet-24", combined)
+
+        autocomplete = app.tickets._ticket_snippet_autocomplete
+        all_choices = asyncio.run(
+            autocomplete(SimpleNamespace(guild=self.guild), "")
+        )
+        self.assertEqual(len(all_choices), 25)
+        filtered = asyncio.run(
+            autocomplete(SimpleNamespace(guild=self.guild), "snippet-1")
+        )
+        self.assertEqual(
+            {choice.value for choice in filtered},
+            {f"snippet-{index:02d}" for index in range(10, 20)},
+        )
+        app.db.set_guild_entitlement(GUILD_A, "free")
+        self.assertEqual(
+            asyncio.run(autocomplete(SimpleNamespace(guild=self.guild), "")),
+            [],
+        )
+
+    def test_snippet_send_is_staff_only_inside_open_tracked_ticket(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        _, panel_view, _ = self.post_panel()
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        add = self.interaction(self.actor, self.panel_channel)
+        self.invoke_snippet(
+            "add", add, "Refund Steps", "Visit the billing portal to refund."
+        )
+
+        outside = self.interaction(self.support, self.panel_channel)
+        self.invoke_snippet("send", outside, "refund-steps")
+        self.assertIn("tracked ticket channel", self.texts(outside))
+
+        outsider = self.interaction(self.outsider, channel)
+        self.invoke_snippet("send", outsider, "refund-steps")
+        self.assertIn("Only ticket staff", self.texts(outsider))
+
+        missing = self.interaction(self.support, channel)
+        self.invoke_snippet("send", missing, "missing")
+        self.assertIn("not found", self.texts(missing))
+
+        sent = self.interaction(self.support, channel)
+        self.invoke_snippet("send", sent, "Refund Steps!")
+        self.assertIn("sent to this ticket", self.texts(sent))
+        self.assertTrue(sent.response.messages[-1][1]["ephemeral"])
+        published = channel.sent[-1]
+        embed = published["kwargs"]["embed"]
+        self.assertEqual(embed.title, "Snippet: refund-steps")
+        self.assertEqual(
+            embed.description, "Visit the billing portal to refund."
+        )
+        self.assertEqual(embed.footer.text, "Sent by user-18203")
+        self.assertEqual(
+            published["kwargs"]["allowed_mentions"].to_dict(),
+            {"parse": []},
+        )
+
+        customized = self.interaction(self.actor, self.panel_channel)
+        self.invoke(
+            "customize",
+            customized,
+            embed_color="#123ABC",
+            footer_text="Support Team",
+        )
+        custom_sent = self.interaction(self.support, channel)
+        self.invoke_snippet("send", custom_sent, "refund-steps")
+        custom_embed = channel.sent[-1]["kwargs"]["embed"]
+        self.assertEqual(custom_embed.color.value, 0x123ABC)
+        self.assertEqual(custom_embed.footer.text, "Support Team")
+
+        channel.send_error = discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"),
+            "Missing Permissions",
+        )
+        failed = self.interaction(self.support, channel)
+        self.invoke_snippet("send", failed, "refund-steps")
+        self.assertIn("could not send that snippet", self.texts(failed).lower())
+        channel.send_error = None
+
+        _, confirm_view = self.request_close(
+            control_view, self.opener, channel
+        )
+        self.confirm_close(confirm_view, self.opener, channel)
+        closed = self.interaction(self.support, channel)
+        self.invoke_snippet("send", closed, "refund-steps")
+        self.assertIn("closed", self.texts(closed))
+
+        app.db.set_guild_entitlement(GUILD_A, "free")
+        downgraded = self.interaction(self.support, channel)
+        self.invoke_snippet("send", downgraded, "refund-steps")
+        self.assertIn("Pro plan", self.texts(downgraded))
+
+
+class TestTicketAutoTriage(TicketsTestCase):
+    def _setup_modal_panel(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        panel, _, _ = self.post_panel(
+            style="button", max_open_per_user=10
+        )
+        entry, _ = self.add_category(
+            panel.panel_id, "Account", ask_form=True
+        )
+        return panel, entry
+
+    def _open_modal_ticket(
+        self, panel, entry, subject="Password reset", details="I cannot log in"
+    ):
+        modal = self.open_modal(panel, entry, user=self.opener)
+        interaction, _ = self.submit_modal(
+            modal, user=self.opener, values=(subject, details)
+        )
+        ticket = app.db.list_tickets(GUILD_A)[-1]
+        channel = self.guild.get_channel(ticket.channel_id)
+        return ticket, channel, interaction
+
+    def test_triage_command_admin_gate_and_toggle(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        before_setup = self.interaction(self.actor, self.panel_channel)
+        self.invoke("triage", before_setup, True)
+        self.assertIn("Configure tickets first", self.texts(before_setup))
+
+        self.configure()
+        denied = self.interaction(self.support, self.panel_channel)
+        self.invoke("triage", denied, True)
+        self.assertIn("Manage Server", self.texts(denied))
+
+        enabled = self.interaction(self.actor, self.panel_channel)
+        self.invoke("triage", enabled, True)
+        self.assertIn("now **enabled**", self.texts(enabled))
+        self.assertTrue(enabled.response.messages[-1][1]["ephemeral"])
+        self.assertTrue(app.db.get_ticket_settings(GUILD_A).auto_triage_enabled)
+
+        disabled = self.interaction(self.actor, self.panel_channel)
+        self.invoke("triage", disabled, False)
+        self.assertIn("now **disabled**", self.texts(disabled))
+        self.assertFalse(
+            app.db.get_ticket_settings(GUILD_A).auto_triage_enabled
+        )
+
+        app.db.set_guild_entitlement(GUILD_A, "free")
+        free = self.interaction(self.actor, self.panel_channel)
+        self.invoke("triage", free, True)
+        self.assertIn("Pro plan", self.texts(free))
+        self.assertFalse(
+            app.db.get_ticket_settings(GUILD_A).auto_triage_enabled
+        )
+
+    def test_open_ticket_posts_suggestion_for_confident_kb_match(self):
+        import unittest.mock as mock
+
+        panel, entry = self._setup_modal_panel()
+        app.db.set_ticket_triage_enabled(GUILD_A, True)
+        calls = []
+
+        async def fake_retrieve(guild_id, query):
+            calls.append((guild_id, query))
+            return [
+                (
+                    0.82,
+                    "chunk-1",
+                    "doc-1",
+                    "Reset your password from Settings > Security.",
+                )
+            ]
+
+        with (
+            mock.patch.object(
+                app.db, "kb_document_counts", return_value=(1, 1)
+            ) as counts,
+            mock.patch.object(
+                app.db,
+                "kb_get_documents",
+                return_value=[("doc-1", "Account Guide")],
+            ),
+            mock.patch.object(
+                app.knowledge, "retrieve", side_effect=fake_retrieve
+            ) as retrieve,
+        ):
+            ticket, channel, interaction = self._open_modal_ticket(
+                panel,
+                entry,
+                subject="Password reset",
+                details="I forgot my password",
+            )
+
+        counts.assert_called_once_with(GUILD_A)
+        retrieve.assert_awaited_once()
+        self.assertEqual(
+            calls,
+            [(GUILD_A, "Password reset\nI forgot my password")],
+        )
+        self.assertEqual(len(interaction.followup.messages), 1)
+        self.assertEqual(ticket.subject, "Password reset")
+        self.assertEqual(len(channel.sent), 2)
+        welcome = channel.sent[0]
+        self.assertIsInstance(
+            welcome["kwargs"].get("view"), app.tickets.TicketControlView
+        )
+        suggestion = channel.sent[1]
+        self.assertIsNone(suggestion["content"])
+        embed = suggestion["kwargs"]["embed"]
+        self.assertEqual(embed.title, "Suggested Answer (Auto-Triage)")
+        self.assertIn("Reset your password", embed.description)
+        fields = {field.name: field.value for field in embed.fields}
+        self.assertEqual(fields["Source"], "Account Guide")
+        self.assertEqual(fields["Match"], "82%")
+        self.assertIn("Staff will follow up", embed.footer.text)
+        self.assertEqual(
+            suggestion["kwargs"]["allowed_mentions"].to_dict(),
+            {"parse": []},
+        )
+        self.assertLessEqual(embed_total_chars(embed), 3600)
+        monthly = app.db.get_guild_usage_monthly(GUILD_A)
+        self.assertEqual(monthly["ai.knowledge"]["requests"], 1)
+        self.assertEqual(monthly["ai.knowledge"]["input_tokens"], 0)
+        self.assertEqual(monthly["ai.knowledge"]["output_tokens"], 0)
+
+    def test_triage_skips_low_score_empty_kb_empty_query_and_disabled(self):
+        import unittest.mock as mock
+
+        panel, entry = self._setup_modal_panel()
+        app.db.set_ticket_triage_enabled(GUILD_A, True)
+
+        async def low_retrieve(guild_id, query):
+            return [(0.2, "chunk", "doc", "Weak match")]
+
+        with (
+            mock.patch.object(
+                app.db, "kb_document_counts", return_value=(1, 1)
+            ),
+            mock.patch.object(
+                app.db,
+                "kb_get_documents",
+                return_value=[("doc", "Guide")],
+            ),
+            mock.patch.object(
+                app.knowledge, "retrieve", side_effect=low_retrieve
+            ) as low_call,
+        ):
+            _, low_channel, _ = self._open_modal_ticket(
+                panel, entry, "Low score", "Please help"
+            )
+
+        low_call.assert_awaited_once()
+        self.assertEqual(len(low_channel.sent), 1)
+        self.assertEqual(app.db.get_guild_usage_monthly(GUILD_A), {})
+
+        async def no_retrieve(*args, **kwargs):
+            raise AssertionError("retrieve should not run")
+
+        with (
+            mock.patch.object(
+                app.db, "kb_document_counts", return_value=(0, 0)
+            ),
+            mock.patch.object(
+                app.knowledge, "retrieve", side_effect=no_retrieve
+            ),
+        ):
+            _, empty_channel, _ = self._open_modal_ticket(
+                panel, entry, "Empty KB", "No docs yet"
+            )
+
+        self.assertEqual(len(empty_channel.sent), 1)
+
+        legacy_panel, legacy_view, _ = self.post_panel()
+        with (
+            mock.patch.object(
+                app.db, "kb_document_counts", return_value=(1, 1)
+            ) as counts,
+            mock.patch.object(
+                app.db, "kb_get_documents", return_value=[("doc", "Guide")]
+            ) as docs,
+            mock.patch.object(
+                app.knowledge, "retrieve", side_effect=no_retrieve
+            ),
+        ):
+            _, legacy_channel, _, _, _ = self.open_ticket(legacy_view)
+
+        self.assertEqual(len(legacy_channel.sent), 1)
+        counts.assert_not_called()
+        docs.assert_not_called()
+
+        app.db.set_ticket_triage_enabled(GUILD_A, False)
+        with (
+            mock.patch.object(
+                app.db, "kb_document_counts", return_value=(1, 1)
+            ),
+            mock.patch.object(
+                app.knowledge, "retrieve", side_effect=no_retrieve
+            ),
+        ):
+            _, disabled_channel, _ = self._open_modal_ticket(
+                panel, entry, "Disabled", "No triage"
+            )
+
+        self.assertEqual(len(disabled_channel.sent), 1)
+
+    def test_triage_handles_timeout_error_cap_and_downgrade_silently(self):
+        import unittest.mock as mock
+
+        panel, entry = self._setup_modal_panel()
+        app.db.set_ticket_triage_enabled(GUILD_A, True)
+
+        async def slow_retrieve(guild_id, query):
+            await asyncio.sleep(1)
+            return [(0.99, "chunk", "doc", "Late answer")]
+
+        with (
+            mock.patch.object(
+                app.db, "kb_document_counts", return_value=(1, 1)
+            ),
+            mock.patch.object(app.tickets, "TRIAGE_TIMEOUT_SECONDS", 0.01),
+            mock.patch.object(
+                app.knowledge, "retrieve", side_effect=slow_retrieve
+            ) as timeout_call,
+        ):
+            timeout_ticket, timeout_channel, _ = self._open_modal_ticket(
+                panel, entry, "Timeout", "Slow lookup"
+            )
+
+        timeout_call.assert_awaited_once()
+        self.assertIsNotNone(app.db.get_ticket(timeout_ticket.ticket_id))
+        self.assertEqual(len(timeout_channel.sent), 1)
+        self.assertEqual(app.db.get_guild_usage_monthly(GUILD_A), {})
+
+        async def broken_retrieve(guild_id, query):
+            raise RuntimeError("rag boom")
+
+        with (
+            mock.patch.object(
+                app.db, "kb_document_counts", return_value=(1, 1)
+            ),
+            mock.patch.object(
+                app.knowledge, "retrieve", side_effect=broken_retrieve
+            ) as error_call,
+        ):
+            error_ticket, error_channel, _ = self._open_modal_ticket(
+                panel, entry, "Error", "Boom"
+            )
+
+        error_call.assert_awaited_once()
+        self.assertIsNotNone(app.db.get_ticket(error_ticket.ticket_id))
+        self.assertEqual(len(error_channel.sent), 1)
+        self.assertEqual(app.db.get_guild_usage_monthly(GUILD_A), {})
+
+        async def no_retrieve(*args, **kwargs):
+            raise AssertionError("retrieve should be skipped")
+
+        with (
+            mock.patch.object(
+                app.db, "kb_document_counts", return_value=(1, 1)
+            ),
+            mock.patch.object(
+                app.usage_caps,
+                "check_guild_cap",
+                return_value=SimpleNamespace(allowed=False),
+            ) as cap_check,
+            mock.patch.object(
+                app.knowledge, "retrieve", side_effect=no_retrieve
+            ),
+        ):
+            capped_ticket, capped_channel, _ = self._open_modal_ticket(
+                panel, entry, "Capped", "Over limit"
+            )
+
+        cap_check.assert_called_once_with(GUILD_A)
+        self.assertIsNotNone(app.db.get_ticket(capped_ticket.ticket_id))
+        self.assertEqual(len(capped_channel.sent), 1)
+        self.assertEqual(app.db.get_guild_usage_monthly(GUILD_A), {})
+
+        app.db.set_guild_entitlement(GUILD_A, "free")
+        with (
+            mock.patch.object(
+                app.db, "kb_document_counts", return_value=(1, 1)
+            ),
+            mock.patch.object(
+                app.knowledge, "retrieve", side_effect=no_retrieve
+            ),
+        ):
+            free_ticket, free_channel, _ = self._open_modal_ticket(
+                panel, entry, "Downgraded", "No Pro"
+            )
+
+        self.assertIsNotNone(app.db.get_ticket(free_ticket.ticket_id))
+        self.assertEqual(len(free_channel.sent), 1)
+        self.assertEqual(app.db.get_guild_usage_monthly(GUILD_A), {})
 
 
 if __name__ == "__main__":

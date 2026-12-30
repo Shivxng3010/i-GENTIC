@@ -13,10 +13,12 @@ from typing import Literal, Optional
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
+import config
 import db
 import modules_runtime
+import usage_caps
 
 logger = logging.getLogger("i_GENTIC.tickets")
 
@@ -38,6 +40,21 @@ TRANSCRIPT_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 TRANSCRIPT_TRIGGER_CLOSE = "close"
 TRANSCRIPT_TRIGGER_DELETE = "delete"
 TRANSCRIPT_TRIGGER_MANUAL = "manual"
+TRANSCRIPT_TRIGGER_AUTO_CLOSE = "auto_close"
+WELCOME_MESSAGE_MAX_LENGTH = 1000
+FOOTER_TEXT_MAX_LENGTH = 200
+AUTO_CLOSE_CHECK_MINUTES = 15
+AUTO_CLOSE_HOURS_MAX = 720
+AUTO_CLOSE_WARN_HOURS_MAX = 168
+RATING_FEEDBACK_MAX_LENGTH = 500
+SNIPPET_NAME_MAX_LENGTH = 50
+SNIPPET_CONTENT_MAX_LENGTH = 1500
+SNIPPET_MAX_PER_GUILD = 25
+SNIPPET_EMBED_TOTAL_BUDGET = 3600
+STATS_EMBED_TOTAL_BUDGET = 3600
+STATS_LEADERBOARD_LIMIT = 10
+TRIAGE_MIN_SCORE = max(float(getattr(config, "RAG_MIN_SCORE", 0.0)), 0.5)
+TRIAGE_TIMEOUT_SECONDS = 5.0
 CATEGORY_PERMISSIONS = (
     "view_channel",
     "manage_channels",
@@ -1321,6 +1338,309 @@ def _admin_required(callback):
     return wrapper
 
 
+def _guild_pro_entitled(guild_id):
+    if guild_id is None:
+        return False
+
+    try:
+        return bool(db.get_entitlement(guild_id).is_pro)
+    except Exception:
+        return False
+
+
+def _pro_required(feature):
+    def decorator(callback):
+        @functools.wraps(callback)
+        async def wrapper(self, interaction, *args, **kwargs):
+            guild = getattr(interaction, "guild", None)
+
+            if guild is None:
+                await _reply(
+                    interaction,
+                    "❌ This command can only be used in a server.",
+                )
+                return None
+
+            if not _guild_pro_entitled(getattr(guild, "id", None)):
+                await _reply(
+                    interaction, usage_caps.pro_required_message(feature)
+                )
+                return None
+
+            return await callback(self, interaction, *args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+async def _reply_rating(interaction, text):
+    """Reply ephemerally in guilds and plainly inside DMs."""
+    guild = getattr(interaction, "guild", None)
+
+    if guild is not None:
+        return await _reply(interaction, text)
+
+    if interaction.response.is_done():
+        return await interaction.followup.send(text)
+
+    return await interaction.response.send_message(text)
+
+
+def _resolve_bot_guild(bot, guild_id):
+    if bot is None or guild_id is None:
+        return None
+
+    getter = getattr(bot, "get_guild", None)
+
+    if callable(getter):
+        try:
+            guild = getter(guild_id)
+        except Exception:
+            guild = None
+
+        if guild is not None:
+            return guild
+
+    guild = getattr(bot, "guild", None)
+
+    if guild is not None and getattr(guild, "id", None) == guild_id:
+        return guild
+
+    guilds = getattr(bot, "guilds", None)
+
+    if guilds:
+        for guild in guilds:
+            if getattr(guild, "id", None) == guild_id:
+                return guild
+
+    return None
+
+
+def _parse_embed_color(value):
+    text = str(value or "").strip()
+
+    if text.startswith("#"):
+        text = text[1:]
+
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}", text):
+        raise ValueError("invalid hex color")
+
+    return int(text, 16)
+
+
+def _format_embed_color(value):
+    if value is None:
+        return None
+
+    return f"#{int(value):06X}"
+
+
+def _ticket_customization_values(settings, guild_id):
+    """Pro customization values, or (None, None, None) on Free/downgrade."""
+    if settings is None or not _guild_pro_entitled(guild_id):
+        return None, None, None
+
+    embed_color = getattr(settings, "embed_color", None)
+    welcome_message = str(
+        getattr(settings, "welcome_message", None) or ""
+    ).strip() or None
+    footer_text = str(getattr(settings, "footer_text", None) or "").strip() or None
+    return (
+        int(embed_color) if embed_color is not None else None,
+        welcome_message,
+        footer_text,
+    )
+
+
+def _ticket_embed_color(embed_color):
+    if embed_color is None:
+        return discord.Color.blurple()
+
+    return discord.Color(int(embed_color))
+
+
+def _apply_ticket_footer(embed, footer_text):
+    if footer_text:
+        embed.set_footer(text=str(footer_text)[:FOOTER_TEXT_MAX_LENGTH])
+
+    return embed
+
+
+def _panel_embed(title, description, settings, guild_id):
+    embed_color, _, footer_text = _ticket_customization_values(
+        settings, guild_id
+    )
+    embed = discord.Embed(
+        title=str(title)[:256],
+        description=str(description)[:4096],
+        color=_ticket_embed_color(embed_color),
+    )
+    return _apply_ticket_footer(embed, footer_text)
+
+
+def _snippet_name_slug(name):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")
+    return slug[:SNIPPET_NAME_MAX_LENGTH].strip("-")
+
+
+def _format_avg_rating(avg_rating, rating_count):
+    if not rating_count or avg_rating is None:
+        return "No ratings"
+
+    return f"{float(avg_rating):.2f}/5 ({int(rating_count)} rating(s))"
+
+
+def _parse_ticket_timestamp(value):
+    if not value:
+        return None
+
+    try:
+        parsed = datetime.datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=config.IST)
+
+    return parsed
+
+
+def _ticket_stats_embed(guild, guild_stats, staff_stats, *, staff=None):
+    embed = discord.Embed(
+        title="Ticket Statistics", color=discord.Color.blurple()
+    )
+    embed.add_field(
+        name="Open", value=str(int(guild_stats.get("open", 0))), inline=True
+    )
+    embed.add_field(
+        name="Closed", value=str(int(guild_stats.get("closed", 0))), inline=True
+    )
+    embed.add_field(
+        name="Total", value=str(int(guild_stats.get("total", 0))), inline=True
+    )
+    embed.add_field(
+        name="Average Rating",
+        value=_format_avg_rating(
+            guild_stats.get("avg_rating"), guild_stats.get("rating_count", 0)
+        )[:1024],
+        inline=True,
+    )
+
+    if staff is not None:
+        staff_id = getattr(staff, "id", None)
+        match = next(
+            (item for item in staff_stats if item.user_id == staff_id), None
+        )
+        label = (
+            getattr(staff, "display_name", None) or f"<@{staff_id}>"
+        )
+        embed.title = f"Ticket Statistics - {label}"[:256]
+        embed.add_field(
+            name="Staff",
+            value=str(getattr(staff, "mention", label))[:1024],
+            inline=True,
+        )
+        embed.add_field(
+            name="Claimed",
+            value=str(int(match.claimed if match else 0)),
+            inline=True,
+        )
+        embed.add_field(
+            name="Closed",
+            value=str(int(match.closed if match else 0)),
+            inline=True,
+        )
+        embed.add_field(
+            name="Open Claimed",
+            value=str(int(match.open if match else 0)),
+            inline=True,
+        )
+        embed.add_field(
+            name="Staff Rating",
+            value=_format_avg_rating(
+                match.avg_rating if match else None,
+                match.rating_count if match else 0,
+            )[:1024],
+            inline=True,
+        )
+    else:
+        lines = []
+
+        for item in staff_stats[:STATS_LEADERBOARD_LIMIT]:
+            member = _get_guild_member(guild, item.user_id)
+            name = (
+                getattr(member, "display_name", None)
+                or f"User {item.user_id}"
+            )
+            line = (
+                f"• {str(name)[:40]} - claimed {item.claimed}, closed "
+                f"{item.closed}, open {item.open}, rating "
+                f"{_format_avg_rating(item.avg_rating, item.rating_count)}"
+            )
+            lines.append(line[:200])
+
+        if lines:
+            leaderboard = "\n".join(lines)
+
+            if len(leaderboard) > 1024:
+                leaderboard = leaderboard[:1021] + "..."
+        else:
+            leaderboard = "No staff activity recorded yet."
+
+        embed.add_field(name="Top Staff", value=leaderboard, inline=False)
+
+    total_chars = len(embed.title or "") + len(embed.description or "")
+
+    for field in embed.fields:
+        total_chars += len(field.name or "") + len(field.value or "")
+
+    if total_chars > STATS_EMBED_TOTAL_BUDGET:
+        # Keep at least one field within the shared budget if data grows.
+        excess = total_chars - STATS_EMBED_TOTAL_BUDGET
+        last = embed.fields[-1]
+        keep = max(0, len(last.value) - excess)
+        last.value = last.value[:keep]
+
+    return embed
+
+
+async def _ticket_snippet_autocomplete(interaction, current):
+    guild = getattr(interaction, "guild", None)
+
+    if guild is None:
+        return []
+
+    try:
+        if not modules_runtime.is_module_enabled(guild.id, TICKET_MODULE_ID):
+            return []
+
+        if not _guild_pro_entitled(guild.id):
+            return []
+
+        snippets = await asyncio.to_thread(db.list_ticket_snippets, guild.id)
+    except Exception:
+        return []
+
+    needle = str(current or "").strip().lower()
+    choices = []
+
+    for snippet in snippets:
+        if needle and needle not in snippet.name:
+            continue
+
+        choices.append(
+            app_commands.Choice(
+                name=snippet.name[:100], value=snippet.name[:100]
+            )
+        )
+
+        if len(choices) >= 25:
+            break
+
+    return choices
+
+
 def _permissions_for(channel, member):
     checker = getattr(channel, "permissions_for", None)
 
@@ -1817,8 +2137,49 @@ async def _record_ticket_transcript(
     )
 
 
+def _rating_enabled_for(guild_id, settings):
+    if settings is None:
+        return False
+
+    if not bool(getattr(settings, "enable_ratings", True)):
+        return False
+
+    return _guild_pro_entitled(guild_id)
+
+
+def _rating_dm_request_embed(ticket):
+    number = _ticket_number_value(ticket)
+    title = (
+        f"Rate Ticket #{number:04d}"
+        if number is not None
+        else "Rate Your Ticket"
+    )
+    embed = discord.Embed(
+        title=title[:256],
+        description=(
+            "Your ticket has been closed. How would you rate the support "
+            "you received?"
+        ),
+        color=discord.Color.blurple(),
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.add_field(
+        name="How to rate",
+        value="Use the 1-5 star buttons below. You can add an optional comment after rating.",
+        inline=False,
+    )
+    return embed
+
+
 async def _deliver_close_transcript(
-    guild, bot, ticket, channel, settings, *, actor
+    guild,
+    bot,
+    ticket,
+    channel,
+    settings,
+    *,
+    actor,
+    trigger_type=TRANSCRIPT_TRIGGER_CLOSE,
 ):
     log_channel_id, log_channel = _ticket_log_channel(guild, bot, settings)
 
@@ -1873,19 +2234,37 @@ async def _deliver_close_transcript(
         if settings is None
         else bool(getattr(settings, "dm_transcripts", True))
     )
+    rating_view = None
 
-    if dm_enabled:
+    if _rating_enabled_for(ticket.guild_id, settings) and ticket.rating is None:
+        rating_view = _build_rating_view(bot, ticket.ticket_id)
+
+    if dm_enabled or rating_view is not None:
         opener = await _fetch_opener_user(guild, bot, ticket.opener_id)
 
         if opener is not None:
-            dm_embed = _transcript_dm_embed(ticket, document)
-            file = _make_transcript_file(document)
             sender = getattr(opener, "send", None)
 
             if callable(sender):
                 try:
-                    await sender(embed=dm_embed, file=file)
-                    dm_sent = True
+                    if dm_enabled:
+                        dm_embed = _transcript_dm_embed(ticket, document)
+                        file = _make_transcript_file(document)
+                        send_kwargs = {"embed": dm_embed, "file": file}
+
+                        if rating_view is not None:
+                            send_kwargs["view"] = rating_view
+
+                        await sender(**send_kwargs)
+                        dm_sent = True
+                    elif rating_view is not None:
+                        await sender(
+                            embed=_rating_dm_request_embed(ticket),
+                            view=rating_view,
+                        )
+
+                    if rating_view is not None:
+                        _install_rating_view(bot, rating_view)
                 except (
                     discord.Forbidden,
                     discord.NotFound,
@@ -1911,7 +2290,7 @@ async def _deliver_close_transcript(
         await _record_ticket_transcript(
             ticket,
             document,
-            trigger_type=TRANSCRIPT_TRIGGER_CLOSE,
+            trigger_type=trigger_type,
             generated_by=getattr(actor, "id", None),
             log_channel_id=log_channel_id if log_sent else None,
             log_message_id=log_message_id if log_sent else None,
@@ -2519,6 +2898,114 @@ async def _resolve_ticket_open_context(
     }
 
 
+async def _maybe_post_triage_suggestion(guild, bot, ticket, settings, channel):
+    """Post a KB suggestion for a new ticket, failing silently on any issue."""
+    if guild is None or ticket is None or channel is None:
+        return False
+
+    if settings is None or not bool(
+        getattr(settings, "auto_triage_enabled", False)
+    ):
+        return False
+
+    if not _guild_pro_entitled(getattr(guild, "id", ticket.guild_id)):
+        return False
+
+    subject = str(getattr(ticket, "subject", None) or "").strip()
+    details = str(getattr(ticket, "details", None) or "").strip()
+    query = "\n".join(part for part in (subject, details) if part).strip()
+
+    if not query:
+        return False
+
+    try:
+        _, chunk_count = await asyncio.to_thread(
+            db.kb_document_counts, guild.id
+        )
+
+        if not chunk_count:
+            return False
+
+        cap = await asyncio.to_thread(usage_caps.check_guild_cap, guild.id)
+
+        if not cap.allowed:
+            return False
+
+        from cogs import knowledge as knowledge_module
+
+        hits = await asyncio.wait_for(
+            knowledge_module.retrieve(guild.id, query),
+            timeout=TRIAGE_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.debug(
+            "Ticket auto-triage timed out for ticket %s",
+            getattr(ticket, "ticket_id", None),
+        )
+        return False
+    except Exception as error:
+        logger.debug(
+            "Ticket auto-triage lookup failed for ticket %s: %s",
+            getattr(ticket, "ticket_id", None),
+            type(error).__name__,
+        )
+        return False
+
+    if not hits:
+        return False
+
+    try:
+        top_score, _chunk_id, doc_id, text = hits[0]
+        score = float(top_score)
+    except (TypeError, ValueError, IndexError):
+        return False
+
+    if score < TRIAGE_MIN_SCORE:
+        return False
+
+    try:
+        await asyncio.to_thread(
+            usage_caps.record_ai_usage, guild.id, "ai.knowledge", 0, 0
+        )
+    except Exception:
+        logger.debug("Could not record ticket auto-triage usage")
+
+    source_title = "Knowledge Base"
+
+    try:
+        documents = await asyncio.to_thread(db.kb_get_documents, guild.id)
+
+        for row in documents:
+            if row and row[0] == doc_id:
+                source_title = str(row[1] if len(row) > 1 else row[0])[:100]
+                break
+    except Exception:
+        pass
+
+    embed = discord.Embed(
+        title="Suggested Answer (Auto-Triage)",
+        description=str(text or "See the knowledge base for details.")[:1500],
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(name="Source", value=source_title[:1024], inline=True)
+    embed.add_field(name="Match", value=f"{score:.0%}", inline=True)
+    embed.set_footer(text="Staff will follow up to confirm this answer.")
+
+    try:
+        await channel.send(
+            embed=embed, allowed_mentions=discord.AllowedMentions.none()
+        )
+    except Exception as error:
+        logger.debug(
+            "Could not post auto-triage suggestion for ticket %s: %s",
+            getattr(ticket, "ticket_id", None),
+            type(error).__name__,
+        )
+        return False
+
+    return True
+
+
 async def _create_ticket_from_context(
     interaction,
     bot,
@@ -2637,17 +3124,21 @@ async def _create_ticket_from_context(
         status=getattr(ticket, "status", "open"),
         claimed_by=getattr(ticket, "claimed_by", None),
     )
+    custom_color, welcome_message, footer_text = (
+        _ticket_customization_values(settings, guild.id)
+    )
+    default_welcome = (
+        f"Welcome {getattr(opener, 'mention', opener)}! A member of "
+        f"{getattr(support_role, 'mention', support_role)} will be "
+        "with you shortly.\n\nPlease describe your issue in this channel."
+    )
     welcome_embed = discord.Embed(
         title=f"Ticket #{ticket_number:04d}",
-        description=(
-            f"Welcome {getattr(opener, 'mention', opener)}! A member of "
-            f"{getattr(support_role, 'mention', support_role)} will be "
-            "with you shortly.\n\nPlease describe your issue in this "
-            "channel."
-        ),
-        color=discord.Color.blurple(),
+        description=(welcome_message or default_welcome)[:4096],
+        color=_ticket_embed_color(custom_color),
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
+    _apply_ticket_footer(welcome_embed, footer_text)
 
     if category_label:
         welcome_embed.add_field(
@@ -2716,6 +3207,11 @@ async def _create_ticket_from_context(
         f"✅ Your ticket has been created: {mention}\n{jump_url}",
     )
 
+    if ticket is not None:
+        await _maybe_post_triage_suggestion(
+            guild, bot, ticket, settings, ticket_channel
+        )
+
 
 def _build_ticket_panel_view(panel, *, categories=None, bot=None):
     if categories is None:
@@ -2729,6 +3225,226 @@ def _build_ticket_panel_view(panel, *, categories=None, bot=None):
         panel_style=getattr(panel, "panel_style", None) or "button",
         categories=categories,
     )
+
+
+def _message_has_ticket_control(message, ticket_id):
+    target_ids = {
+        f"ticket_close:{int(ticket_id)}",
+        f"ticket_reopen:{int(ticket_id)}",
+    }
+    view = getattr(message, "view", None)
+
+    for child in getattr(view, "children", None) or []:
+        if getattr(child, "custom_id", None) in target_ids:
+            return True
+
+    for row in getattr(message, "components", None) or []:
+        for child in getattr(row, "children", None) or []:
+            if getattr(child, "custom_id", None) in target_ids:
+                return True
+
+    return False
+
+
+async def _find_ticket_control_message(channel, ticket_id):
+    if channel is None:
+        return None
+
+    history = getattr(channel, "history", None)
+
+    if not callable(history):
+        return None
+
+    try:
+        iterator = history(limit=100, oldest_first=False)
+
+        async for message in iterator:
+            if _message_has_ticket_control(message, ticket_id):
+                return message
+    except (
+        discord.Forbidden,
+        discord.NotFound,
+        discord.HTTPException,
+        AttributeError,
+    ) as error:
+        logger.debug(
+            "Could not scan ticket history for control message: %s",
+            type(error).__name__,
+        )
+    except Exception as error:
+        logger.debug(
+            "Unexpected error scanning ticket history: %s",
+            type(error).__name__,
+        )
+
+    return None
+
+
+async def _perform_ticket_close(
+    guild,
+    bot,
+    ticket,
+    channel,
+    settings,
+    *,
+    actor=None,
+    control_message=None,
+    control_embed=None,
+    control_view=None,
+    trigger_type=TRANSCRIPT_TRIGGER_CLOSE,
+):
+    """Close a ticket, update controls, deliver transcript, and log."""
+    actor_id = getattr(actor, "id", None)
+    closed = await asyncio.to_thread(
+        db.close_ticket, ticket.ticket_id, actor_id
+    )
+    result = {
+        "closed": False,
+        "ticket": ticket,
+        "original_updated": False,
+        "log_handled": False,
+        "transcript_warning": None,
+    }
+
+    if not closed:
+        return result
+
+    if channel is not None:
+        opener = _get_guild_member(guild, ticket.opener_id)
+
+        if opener is not None:
+            close_reason = (
+                f"Ticket closed by "
+                f"{getattr(actor, 'display_name', actor)} ({actor_id})"
+                if actor is not None
+                else "Ticket closed automatically due to inactivity"
+            )
+
+            try:
+                await channel.set_permissions(
+                    opener,
+                    view_channel=True,
+                    send_messages=False,
+                    read_message_history=True,
+                    attach_files=True,
+                    reason=close_reason[:512],
+                )
+            except (
+                discord.Forbidden,
+                discord.NotFound,
+                discord.HTTPException,
+            ) as error:
+                logger.warning(
+                    "Could not update ticket channel overwrites for "
+                    "ticket %s: %s",
+                    ticket.ticket_id,
+                    type(error).__name__,
+                )
+
+    updated_ticket = await asyncio.to_thread(db.get_ticket, ticket.ticket_id)
+
+    if updated_ticket is not None:
+        ticket = updated_ticket
+
+    new_view = TicketControlView(
+        ticket.ticket_id,
+        bot=bot,
+        status="closed",
+        claimed_by=ticket.claimed_by,
+    )
+    closed_embed = _ticket_control_embed(
+        ticket, control_embed, actor=actor
+    )
+    original_updated = False
+
+    if control_message is not None:
+        editor = getattr(control_message, "edit", None)
+
+        if callable(editor):
+            try:
+                await editor(embed=closed_embed, view=new_view)
+                original_updated = True
+            except (
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException,
+            ) as error:
+                logger.warning(
+                    "Could not update original ticket control message "
+                    "for ticket %s: %s",
+                    ticket.ticket_id,
+                    type(error).__name__,
+                )
+        else:
+            logger.warning(
+                "Original ticket control message for ticket %s cannot "
+                "be edited",
+                ticket.ticket_id,
+            )
+
+    _install_control_view(bot, new_view, old_view=control_view)
+
+    log_handled = False
+    transcript_warning = None
+
+    try:
+        log_handled, transcript_warning = await _deliver_close_transcript(
+            guild,
+            bot,
+            ticket,
+            channel,
+            settings,
+            actor=actor,
+            trigger_type=trigger_type,
+        )
+    except Exception as error:
+        logger.warning(
+            "Could not deliver close transcript for ticket %s: %s",
+            ticket.ticket_id,
+            type(error).__name__,
+        )
+        transcript_warning = (
+            "The HTML transcript could not be delivered; the ticket was "
+            "still closed."
+        )
+
+    if not log_handled:
+        opener = _get_guild_member(guild, ticket.opener_id)
+        fallback_details = (
+            f"Closed by {getattr(actor, 'display_name', actor)}"
+            if actor is not None
+            else "Closed automatically due to inactivity"
+        )
+
+        try:
+            await _send_ticket_log(
+                guild,
+                bot,
+                settings.log_channel_id if settings is not None else None,
+                "Ticket closed",
+                actor=actor,
+                target=opener,
+                ticket_number=ticket.ticket_number,
+                channel=channel,
+                details=fallback_details,
+            )
+        except Exception as error:
+            logger.warning(
+                "Could not write fallback close log for ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+
+    result.update(
+        {
+            "closed": True,
+            "ticket": ticket,
+            "original_updated": original_updated,
+            "log_handled": log_handled,
+            "transcript_warning": transcript_warning,
+        }
+    )
+    return result
 
 
 class TicketCloseConfirmView(discord.ui.View):
@@ -2800,143 +3516,39 @@ class TicketCloseConfirmView(discord.ui.View):
             )
             return
 
-        closed = await asyncio.to_thread(
-            db.close_ticket, ticket.ticket_id, actor.id
+        bot = self._resolve_bot(interaction)
+        channel = _ticket_channel(interaction, guild, bot, ticket)
+        result = await _perform_ticket_close(
+            guild,
+            bot,
+            ticket,
+            channel,
+            settings,
+            actor=actor,
+            control_message=self.control_message,
+            control_embed=self.control_embed,
+            control_view=self.control_view,
+            trigger_type=TRANSCRIPT_TRIGGER_CLOSE,
         )
 
-        if not closed:
+        if not result["closed"]:
             await _edit_ephemeral(
                 interaction, "ℹ️ This ticket is already closed."
             )
             return
 
-        bot = self._resolve_bot(interaction)
-        channel = _ticket_channel(interaction, guild, bot, ticket)
+        closed_ticket = result["ticket"]
 
-        if channel is not None:
-            opener = _get_guild_member(guild, ticket.opener_id)
-
-            if opener is not None:
-                try:
-                    await channel.set_permissions(
-                        opener,
-                        view_channel=True,
-                        send_messages=False,
-                        read_message_history=True,
-                        attach_files=True,
-                        reason=(
-                            f"Ticket closed by "
-                            f"{getattr(actor, 'display_name', actor)} "
-                            f"({actor.id})"
-                        )[:512],
-                    )
-                except (
-                    discord.Forbidden,
-                    discord.NotFound,
-                    discord.HTTPException,
-                ) as error:
-                    logger.warning(
-                        "Could not update ticket channel overwrites for "
-                        "ticket %s: %s",
-                        ticket.ticket_id,
-                        type(error).__name__,
-                    )
-
-        updated_ticket = await asyncio.to_thread(
-            db.get_ticket, ticket.ticket_id
-        )
-
-        if updated_ticket is not None:
-            ticket = updated_ticket
-
-        new_view = TicketControlView(
-            ticket.ticket_id,
-            bot=bot,
-            status="closed",
-            claimed_by=ticket.claimed_by,
-        )
-        closed_embed = _ticket_control_embed(
-            ticket, self.control_embed, actor=actor
-        )
-        original_updated = False
-
-        if self.control_message is not None:
-            editor = getattr(self.control_message, "edit", None)
-
-            if callable(editor):
-                try:
-                    await editor(embed=closed_embed, view=new_view)
-                    original_updated = True
-                except (
-                    discord.NotFound,
-                    discord.Forbidden,
-                    discord.HTTPException,
-                ) as error:
-                    logger.warning(
-                        "Could not update original ticket control message "
-                        "for ticket %s: %s",
-                        ticket.ticket_id,
-                        type(error).__name__,
-                    )
-            else:
-                logger.warning(
-                    "Original ticket control message for ticket %s cannot "
-                    "be edited",
-                    ticket.ticket_id,
-                )
-
-        _install_control_view(bot, new_view, old_view=self.control_view)
-
-        if original_updated:
-            message = f"✅ Ticket #{ticket.ticket_number:04d} is now closed."
+        if result["original_updated"]:
+            message = f"✅ Ticket #{closed_ticket.ticket_number:04d} is now closed."
         else:
             message = (
-                f"✅ Ticket #{ticket.ticket_number:04d} is now closed. The "
-                "original control message could not be updated."
+                f"✅ Ticket #{closed_ticket.ticket_number:04d} is now closed. "
+                "The original control message could not be updated."
             )
 
-        log_handled = False
-        transcript_warning = None
-
-        try:
-            log_handled, transcript_warning = await _deliver_close_transcript(
-                guild, bot, ticket, channel, settings, actor=actor
-            )
-        except Exception as error:
-            logger.warning(
-                "Could not deliver close transcript for ticket %s: %s",
-                ticket.ticket_id,
-                type(error).__name__,
-            )
-            transcript_warning = (
-                "The HTML transcript could not be delivered; the ticket was "
-                "still closed."
-            )
-
-        if not log_handled:
-            opener = _get_guild_member(guild, ticket.opener_id)
-
-            try:
-                await _send_ticket_log(
-                    guild,
-                    bot,
-                    settings.log_channel_id if settings is not None else None,
-                    "Ticket closed",
-                    actor=actor,
-                    target=opener,
-                    ticket_number=ticket.ticket_number,
-                    channel=channel,
-                    details=f"Closed by {getattr(actor, 'display_name', actor)}",
-                )
-            except Exception as error:
-                logger.warning(
-                    "Could not write fallback close log for ticket %s: %s",
-                    ticket.ticket_id,
-                    type(error).__name__,
-                )
-
-        if transcript_warning:
-            message += f"\n\n⚠️ {transcript_warning}"
+        if result["transcript_warning"]:
+            message += f"\n\n⚠️ {result['transcript_warning']}"
 
         await _edit_ephemeral(interaction, message)
 
@@ -3413,6 +4025,294 @@ class TicketControlView(discord.ui.View):
         unregister_ticket_control_view(bot, ticket.ticket_id)
 
 
+async def _log_ticket_rating_event(
+    bot, interaction, ticket, action, details
+):
+    try:
+        bot = bot or getattr(interaction, "client", None)
+        guild = getattr(interaction, "guild", None) or _resolve_bot_guild(
+            bot, ticket.guild_id
+        )
+        settings = await asyncio.to_thread(
+            db.get_ticket_settings, ticket.guild_id
+        )
+
+        if settings is None or getattr(settings, "log_channel_id", None) is None:
+            return False
+
+        channel = (
+            _get_guild_channel(guild, ticket.channel_id)
+            if guild is not None
+            else None
+        )
+        opener = (
+            _get_guild_member(guild, ticket.opener_id)
+            if guild is not None
+            else None
+        )
+        return await _send_ticket_log(
+            guild,
+            bot,
+            settings.log_channel_id,
+            action,
+            actor=getattr(interaction, "user", None),
+            target=opener,
+            target_label="Opener",
+            ticket_number=ticket.ticket_number,
+            channel=channel,
+            details=details,
+        )
+    except Exception as error:
+        logger.debug(
+            "Could not log ticket rating event for ticket %s: %s",
+            getattr(ticket, "ticket_id", None),
+            type(error).__name__,
+        )
+        return False
+
+
+class TicketRatingCommentModal(discord.ui.Modal):
+    """Optional opener comment attached after a star rating."""
+
+    def __init__(self, ticket_id, *, bot=None):
+        super().__init__(
+            title="Ticket Rating Comment"[:MODAL_LABEL_MAX_LENGTH]
+        )
+        self.ticket_id = int(ticket_id)
+        self.bot = bot
+        self.comment = discord.ui.TextInput(
+            label="Comment (optional)"[:MODAL_LABEL_MAX_LENGTH],
+            style=discord.TextStyle.paragraph,
+            required=False,
+            max_length=RATING_FEEDBACK_MAX_LENGTH,
+        )
+        self.add_item(self.comment)
+
+    async def on_submit(self, interaction):
+        feedback = str(self.comment.value or "").strip()[
+            :RATING_FEEDBACK_MAX_LENGTH
+        ]
+        ticket = await asyncio.to_thread(db.get_ticket, self.ticket_id)
+
+        if ticket is None:
+            await _reply_rating(interaction, "❌ Ticket not found.")
+            return
+
+        if getattr(interaction.user, "id", None) != ticket.opener_id:
+            await _reply_rating(
+                interaction,
+                "❌ Only the ticket opener can comment on this ticket.",
+            )
+            return
+
+        saved = await asyncio.to_thread(
+            db.save_ticket_rating_feedback, ticket.ticket_id, feedback
+        )
+
+        if not saved:
+            await _reply_rating(
+                interaction, "❌ Could not save your rating comment."
+            )
+            return
+
+        await _log_ticket_rating_event(
+            self.bot or getattr(interaction, "client", None),
+            interaction,
+            ticket,
+            "Ticket rating comment",
+            feedback or "(empty comment)",
+        )
+        await _reply_rating(
+            interaction, "✅ Thanks! Your rating comment was saved."
+        )
+
+
+class TicketRatingView(discord.ui.View):
+    """Persistent 1-5 star rating prompt sent to the ticket opener."""
+
+    def __init__(self, ticket_id, *, bot=None):
+        super().__init__(timeout=None)
+        self.ticket_id = int(ticket_id)
+        self.bot = bot
+        self.rating_buttons = []
+        self.comment_button = None
+
+        for score in range(1, 6):
+            button = discord.ui.Button(
+                label=str(score),
+                emoji="⭐",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"ticket_rate:{self.ticket_id}:{score}",
+            )
+            button.callback = functools.partial(
+                self._rate_callback, score=score
+            )
+            self.add_item(button)
+            self.rating_buttons.append(button)
+
+    def _resolve_bot(self, interaction):
+        return self.bot or getattr(interaction, "client", None)
+
+    def disable_rating_buttons(self):
+        for button in self.rating_buttons:
+            button.disabled = True
+
+    def add_comment_button(self):
+        if self.comment_button is not None:
+            return self.comment_button
+
+        button = discord.ui.Button(
+            label="Add Comment",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"ticket_rate_note:{self.ticket_id}",
+        )
+        button.callback = self._comment_callback
+        self.comment_button = button
+        self.add_item(button)
+        return button
+
+    async def _rate_callback(self, interaction, *, score):
+        ticket = await asyncio.to_thread(db.get_ticket, self.ticket_id)
+
+        if ticket is None:
+            await _reply_rating(interaction, "❌ Ticket not found.")
+            return
+
+        if getattr(interaction.user, "id", None) != ticket.opener_id:
+            await _reply_rating(
+                interaction,
+                "❌ Only the ticket opener can rate this ticket.",
+            )
+            return
+
+        if ticket.rating is not None:
+            await _reply_rating(
+                interaction, "ℹ️ This ticket has already been rated."
+            )
+            return
+
+        saved = await asyncio.to_thread(
+            db.save_ticket_rating, ticket.ticket_id, score
+        )
+
+        if not saved:
+            await _reply_rating(
+                interaction, "ℹ️ This ticket has already been rated."
+            )
+            return
+
+        self.disable_rating_buttons()
+        self.add_comment_button()
+        responded = False
+
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.edit_message(view=self)
+                responded = True
+        except Exception:
+            responded = False
+
+        if not responded:
+            message = getattr(interaction, "message", None)
+            editor = getattr(message, "edit", None)
+
+            if callable(editor):
+                try:
+                    await editor(view=self)
+                    responded = True
+                except Exception:
+                    responded = False
+
+        if not responded:
+            await _reply_rating(
+                interaction,
+                f"✅ Thanks! You rated this ticket {score}/5.",
+            )
+
+        refreshed = (
+            await asyncio.to_thread(db.get_ticket, ticket.ticket_id) or ticket
+        )
+        await _log_ticket_rating_event(
+            self._resolve_bot(interaction),
+            interaction,
+            refreshed,
+            "Ticket rated",
+            f"Rating: {score}/5",
+        )
+
+    async def _comment_callback(self, interaction):
+        ticket = await asyncio.to_thread(db.get_ticket, self.ticket_id)
+
+        if ticket is None:
+            await _reply_rating(interaction, "❌ Ticket not found.")
+            return
+
+        if getattr(interaction.user, "id", None) != ticket.opener_id:
+            await _reply_rating(
+                interaction,
+                "❌ Only the ticket opener can comment on this ticket.",
+            )
+            return
+
+        if ticket.rating is None:
+            await _reply_rating(
+                interaction, "❌ Please rate this ticket first."
+            )
+            return
+
+        if interaction.response.is_done():
+            return
+
+        await interaction.response.send_modal(
+            TicketRatingCommentModal(
+                self.ticket_id, bot=self._resolve_bot(interaction)
+            )
+        )
+
+
+def _install_rating_view(bot, view, *, old_view=None):
+    if bot is None:
+        return view
+
+    cache = _view_cache(bot, "_ticket_rating_views")
+    old_view = old_view or cache.get(view.ticket_id)
+    cache[view.ticket_id] = view
+
+    if old_view is not None and old_view is not view:
+        try:
+            old_view.stop()
+        except Exception:
+            logger.debug(
+                "Could not stop previous ticket rating view %s",
+                view.ticket_id,
+            )
+
+    add_view = getattr(bot, "add_view", None)
+
+    if callable(add_view):
+        add_view(view)
+
+    return view
+
+
+def _build_rating_view(bot, ticket_id):
+    return TicketRatingView(ticket_id, bot=bot)
+
+
+def register_ticket_rating_view(bot, ticket_id):
+    if bot is None:
+        return None
+
+    cache = _view_cache(bot, "_ticket_rating_views")
+    existing = cache.get(int(ticket_id))
+
+    if existing is not None:
+        return existing
+
+    view = TicketRatingView(int(ticket_id), bot=bot)
+    return _install_rating_view(bot, view)
+
+
 def _install_control_view(bot, view, *, old_view=None):
     if bot is None:
         return view
@@ -3534,12 +4434,18 @@ async def _refresh_live_panel_message(guild, bot, panel_id):
     if message is None:
         return False
 
+    settings = await asyncio.to_thread(
+        db.get_ticket_settings, panel.guild_id
+    )
+    embed = _panel_embed(
+        panel.title, panel.description, settings, panel.guild_id
+    )
     view = _build_ticket_panel_view(
         panel, categories=categories, bot=bot
     )
 
     try:
-        await message.edit(view=view)
+        await message.edit(embed=embed, view=view)
     except (
         discord.NotFound,
         discord.Forbidden,
@@ -3643,6 +4549,30 @@ async def register_ticket_views(bot):
                 "Could not restore ticket control view %s", ticket.ticket_id
             )
 
+    closed_unrated = await asyncio.to_thread(db.list_closed_unrated_tickets)
+    settings_cache = {}
+
+    for ticket in closed_unrated:
+        if ticket.guild_id not in settings_cache:
+            settings_cache[ticket.guild_id] = await asyncio.to_thread(
+                db.get_ticket_settings, ticket.guild_id
+            )
+
+        settings = settings_cache[ticket.guild_id]
+
+        if not _rating_enabled_for(ticket.guild_id, settings):
+            continue
+
+        try:
+            view = register_ticket_rating_view(bot, ticket.ticket_id)
+
+            if view is not None:
+                registered += 1
+        except Exception:
+            logger.exception(
+                "Could not restore ticket rating view %s", ticket.ticket_id
+            )
+
     return registered
 
 
@@ -3664,9 +4594,279 @@ class TicketsCog(commands.Cog):
         description="Manage multi-category ticket panels.",
         parent=ticket_group,
     )
+    snippet_group = app_commands.Group(
+        name="snippet",
+        description="Manage and send saved staff ticket snippets.",
+        parent=ticket_group,
+    )
 
     def __init__(self, bot):
         self.bot = bot
+
+    async def cog_load(self):
+        self._start_auto_close_loop()
+
+    async def cog_unload(self):
+        try:
+            self.auto_close_loop.cancel()
+        except Exception:
+            logger.debug("Could not cancel ticket auto-close loop")
+
+    def _start_auto_close_loop(self):
+        if self.auto_close_loop.is_running():
+            return False
+
+        try:
+            self.auto_close_loop.start()
+        except RuntimeError:
+            return False
+
+        return True
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        self._start_auto_close_loop()
+
+    @tasks.loop(minutes=AUTO_CLOSE_CHECK_MINUTES)
+    async def auto_close_loop(self):
+        try:
+            await self.process_inactivity()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Ticket inactivity auto-close loop failed")
+
+    @auto_close_loop.before_loop
+    async def before_auto_close_loop(self):
+        waiter = getattr(self.bot, "wait_until_ready", None)
+
+        if not callable(waiter):
+            return
+
+        try:
+            await waiter()
+        except RuntimeError:
+            # Offline extension preload has no gateway session yet; on_ready
+            # starts the loop again once the bot logs in.
+            self.auto_close_loop.stop()
+
+    @commands.Cog.listener()
+    async def on_message(self, message):
+        author = getattr(message, "author", None)
+
+        if (
+            author is None
+            or getattr(author, "bot", False)
+            or getattr(message, "webhook_id", None)
+        ):
+            return
+
+        guild = getattr(message, "guild", None)
+
+        if guild is None:
+            return
+
+        channel = getattr(message, "channel", None)
+        channel_id = getattr(channel, "id", None)
+
+        if channel_id is None:
+            return
+
+        if not modules_runtime.is_module_enabled(guild.id, TICKET_MODULE_ID):
+            return
+
+        try:
+            ticket = await asyncio.to_thread(
+                db.get_ticket_by_channel, channel_id
+            )
+        except Exception:
+            return
+
+        if (
+            ticket is None
+            or ticket.guild_id != guild.id
+            or ticket.status != "open"
+        ):
+            return
+
+        try:
+            await asyncio.to_thread(
+                db.touch_ticket_activity, ticket.ticket_id
+            )
+        except Exception as error:
+            logger.debug(
+                "Could not record ticket activity for ticket %s: %s",
+                ticket.ticket_id,
+                type(error).__name__,
+            )
+
+    async def process_inactivity(self, now=None):
+        """Warn or auto-close idle open tickets; isolate each ticket."""
+        summary = {"warned": 0, "closed": 0, "failed": 0}
+
+        if now is None:
+            now = datetime.datetime.now(datetime.timezone.utc)
+        elif now.tzinfo is None:
+            now = now.replace(tzinfo=config.IST)
+
+        try:
+            tickets = await asyncio.to_thread(
+                db.list_open_tickets_for_autoclose
+            )
+        except Exception as error:
+            logger.warning(
+                "Could not list tickets for auto-close: %s",
+                type(error).__name__,
+            )
+            return summary
+
+        settings_cache = {}
+        pro_cache = {}
+        module_cache = {}
+
+        for ticket in tickets:
+            try:
+                guild_id = ticket.guild_id
+
+                if guild_id not in module_cache:
+                    module_cache[guild_id] = modules_runtime.is_module_enabled(
+                        guild_id, TICKET_MODULE_ID
+                    )
+
+                if not module_cache[guild_id]:
+                    continue
+
+                if guild_id not in pro_cache:
+                    pro_cache[guild_id] = _guild_pro_entitled(guild_id)
+
+                if not pro_cache[guild_id]:
+                    continue
+
+                if guild_id not in settings_cache:
+                    settings_cache[guild_id] = await asyncio.to_thread(
+                        db.get_ticket_settings, guild_id
+                    )
+
+                settings = settings_cache[guild_id]
+
+                if settings is None:
+                    continue
+
+                hours = int(getattr(settings, "auto_close_hours", 0) or 0)
+
+                if hours <= 0:
+                    continue
+
+                warn_hours = int(
+                    getattr(settings, "auto_close_warn_hours", 0) or 0
+                )
+                baseline = _parse_ticket_timestamp(
+                    ticket.last_activity_at
+                ) or _parse_ticket_timestamp(ticket.created_at)
+
+                if baseline is None:
+                    continue
+
+                idle_seconds = (now - baseline).total_seconds()
+
+                if idle_seconds < 0:
+                    idle_seconds = 0
+
+                idle_hours = idle_seconds / 3600.0
+                warn_threshold = (
+                    hours - warn_hours if warn_hours > 0 else None
+                )
+
+                if idle_hours < hours and not (
+                    warn_threshold is not None
+                    and idle_hours >= warn_threshold
+                    and not ticket.inactivity_warned_at
+                ):
+                    continue
+
+                guild = _resolve_bot_guild(self.bot, guild_id)
+
+                if guild is None:
+                    continue
+
+                channel = _get_guild_channel(guild, ticket.channel_id)
+
+                if channel is None or getattr(channel, "deleted", False):
+                    continue
+
+                if idle_hours >= hours:
+                    control_message = await _find_ticket_control_message(
+                        channel, ticket.ticket_id
+                    )
+                    control_embed = (
+                        _embed_from_message(control_message)
+                        if control_message is not None
+                        else None
+                    )
+                    close_result = await _perform_ticket_close(
+                        guild,
+                        self.bot,
+                        ticket,
+                        channel,
+                        settings,
+                        actor=None,
+                        control_message=control_message,
+                        control_embed=control_embed,
+                        trigger_type=TRANSCRIPT_TRIGGER_AUTO_CLOSE,
+                    )
+
+                    if close_result["closed"]:
+                        summary["closed"] += 1
+                else:
+                    opener = _get_guild_member(guild, ticket.opener_id)
+                    mention = getattr(
+                        opener, "mention", f"<@{int(ticket.opener_id)}>"
+                    )
+                    remaining = max(0.0, hours - idle_hours)
+                    content = (
+                        f"⏰ {mention}, this ticket has been inactive for "
+                        f"{idle_hours:.1f} hour(s). It will be closed "
+                        f"automatically in about {remaining:.1f} hour(s) "
+                        "unless there is new activity."
+                    )
+                    mention_users = [opener] if opener is not None else []
+
+                    try:
+                        await channel.send(
+                            content=content,
+                            allowed_mentions=discord.AllowedMentions(
+                                users=mention_users,
+                                roles=[],
+                                everyone=False,
+                            ),
+                        )
+                    except (
+                        discord.Forbidden,
+                        discord.NotFound,
+                        discord.HTTPException,
+                        AttributeError,
+                    ) as error:
+                        logger.warning(
+                            "Could not send inactivity warning for ticket "
+                            "%s: %s",
+                            ticket.ticket_id,
+                            type(error).__name__,
+                        )
+                        continue
+
+                    await asyncio.to_thread(
+                        db.mark_ticket_inactivity_warned, ticket.ticket_id
+                    )
+                    summary["warned"] += 1
+            except Exception as error:
+                summary["failed"] += 1
+                logger.warning(
+                    "Ticket inactivity processing failed for ticket %s: %s",
+                    getattr(ticket, "ticket_id", None),
+                    type(error).__name__,
+                )
+
+        return summary
 
     async def _ticket_command_context(self, interaction):
         guild = getattr(interaction, "guild", None)
@@ -3895,11 +5095,7 @@ class TicketsCog(commands.Cog):
             getattr(interaction.user, "id", None),
             panel_style,
         )
-        embed = discord.Embed(
-            title=title,
-            description=description,
-            color=discord.Color.blurple(),
-        )
+        embed = _panel_embed(title, description, settings, guild.id)
         view = TicketPanelView(
             panel_id,
             button_label=button_label,
@@ -4339,6 +5535,640 @@ class TicketsCog(commands.Cog):
                 ticket.ticket_id,
                 type(error).__name__,
             )
+
+    @ticket_group.command(
+        name="customize",
+        description="Customize Pro ticket embeds, welcome text, and ratings.",
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @_pro_required("Ticket customization")
+    @app_commands.describe(
+        embed_color="Custom embed color as #RRGGBB or RRGGBB.",
+        welcome_message="Custom welcome message for new tickets (max 1000 chars).",
+        footer_text="Custom embed footer text (max 200 chars).",
+        enable_ratings="Enable or disable close rating requests.",
+        reset_color="Reset the embed color to the default.",
+        reset_welcome="Reset the welcome message to the default.",
+        reset_footer="Reset the footer text to the default.",
+    )
+    async def customize(
+        self,
+        interaction: discord.Interaction,
+        embed_color: Optional[str] = None,
+        welcome_message: Optional[str] = None,
+        footer_text: Optional[str] = None,
+        enable_ratings: Optional[bool] = None,
+        reset_color: bool = False,
+        reset_welcome: bool = False,
+        reset_footer: bool = False,
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+
+        if settings is None:
+            await _reply(
+                interaction,
+                "❌ Configure tickets first with `/ticket setup`.",
+            )
+            return
+
+        updates = {}
+        changes = []
+
+        if reset_color:
+            updates["embed_color"] = None
+            changes.append("embed color reset")
+        elif embed_color is not None:
+            try:
+                parsed_color = _parse_embed_color(embed_color)
+            except ValueError:
+                await _reply(
+                    interaction,
+                    "❌ Embed color must be a hex color like `#5865F2`.",
+                )
+                return
+
+            updates["embed_color"] = parsed_color
+            changes.append(
+                f"embed color set to `{_format_embed_color(parsed_color)}`"
+            )
+
+        if reset_welcome:
+            updates["welcome_message"] = None
+            changes.append("welcome message reset")
+        elif welcome_message is not None:
+            cleaned_welcome = str(welcome_message).strip()
+
+            if not cleaned_welcome:
+                await _reply(
+                    interaction,
+                    "❌ Welcome message cannot be empty. Use `reset_welcome`.",
+                )
+                return
+
+            if len(cleaned_welcome) > WELCOME_MESSAGE_MAX_LENGTH:
+                await _reply(
+                    interaction,
+                    "❌ Welcome message must be "
+                    f"{WELCOME_MESSAGE_MAX_LENGTH} characters or fewer.",
+                )
+                return
+
+            updates["welcome_message"] = cleaned_welcome
+            changes.append("welcome message updated")
+
+        if reset_footer:
+            updates["footer_text"] = None
+            changes.append("footer text reset")
+        elif footer_text is not None:
+            cleaned_footer = str(footer_text).strip()
+
+            if not cleaned_footer:
+                await _reply(
+                    interaction,
+                    "❌ Footer text cannot be empty. Use `reset_footer`.",
+                )
+                return
+
+            if len(cleaned_footer) > FOOTER_TEXT_MAX_LENGTH:
+                await _reply(
+                    interaction,
+                    "❌ Footer text must be "
+                    f"{FOOTER_TEXT_MAX_LENGTH} characters or fewer.",
+                )
+                return
+
+            updates["footer_text"] = cleaned_footer
+            changes.append("footer text updated")
+
+        if enable_ratings is not None:
+            updates["enable_ratings"] = bool(enable_ratings)
+            changes.append(
+                "close ratings "
+                + ("enabled" if enable_ratings else "disabled")
+            )
+
+        if not updates:
+            color_text = _format_embed_color(settings.embed_color) or "Default"
+            welcome_state = "Custom" if settings.welcome_message else "Default"
+            footer_state = "Custom" if settings.footer_text else "Default"
+            ratings_state = "On" if settings.enable_ratings else "Off"
+            await _reply(
+                interaction,
+                "ℹ️ Ticket customization: embed color "
+                f"**{color_text}**, welcome **{welcome_state}**, footer "
+                f"**{footer_state}**, close ratings **{ratings_state}**.",
+            )
+            return
+
+        await asyncio.to_thread(
+            db.update_ticket_customization, guild.id, **updates
+        )
+        refreshed = 0
+        panel_ids = await asyncio.to_thread(
+            lambda: [
+                panel.panel_id
+                for panel in db.list_ticket_panels(guild.id)
+            ]
+        )
+
+        for panel_id in panel_ids:
+            if await _refresh_live_panel_message(guild, self.bot, panel_id):
+                refreshed += 1
+
+        text = "✅ Ticket customization updated: " + ", ".join(changes) + "."
+
+        if refreshed:
+            text += f" Refreshed live panel embeds: **{refreshed}**."
+        elif panel_ids:
+            text += (
+                " Some live panel embeds could not be refreshed; check my "
+                "permissions."
+            )
+
+        await _reply(interaction, text)
+
+    @ticket_group.command(
+        name="autoclose",
+        description="Set Pro inactivity auto-close hours and warning window.",
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @_pro_required("Inactivity auto-close")
+    @app_commands.describe(
+        hours="Inactivity hours before auto-close (0 disables, max 720).",
+        warn_hours="Hours before close to warn the opener (0 disables, max 168).",
+    )
+    async def autoclose(
+        self,
+        interaction: discord.Interaction,
+        hours: app_commands.Range[int, 0, 720],
+        warn_hours: Optional[app_commands.Range[int, 0, 168]] = None,
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+
+        if settings is None:
+            await _reply(
+                interaction,
+                "❌ Configure tickets first with `/ticket setup`.",
+            )
+            return
+
+        hours = int(hours)
+
+        if hours < 0 or hours > AUTO_CLOSE_HOURS_MAX:
+            await _reply(
+                interaction,
+                f"❌ Auto-close hours must be between 0 and {AUTO_CLOSE_HOURS_MAX}.",
+            )
+            return
+
+        if warn_hours is not None:
+            warn_value = int(warn_hours)
+
+            if warn_value < 0 or warn_value > AUTO_CLOSE_WARN_HOURS_MAX:
+                await _reply(
+                    interaction,
+                    "❌ Warning hours must be between 0 and "
+                    f"{AUTO_CLOSE_WARN_HOURS_MAX}.",
+                )
+                return
+        else:
+            warn_value = None
+
+        if hours == 0:
+            if warn_value is not None and warn_value > 0:
+                await _reply(
+                    interaction,
+                    "❌ Warning hours cannot be used when auto-close is "
+                    "disabled (hours=0).",
+                )
+                return
+
+            resolved_warn = 0
+        elif warn_value is not None:
+            if warn_value > 0 and warn_value >= hours:
+                await _reply(
+                    interaction,
+                    "❌ Warning hours must be less than auto-close hours.",
+                )
+                return
+
+            resolved_warn = warn_value
+        else:
+            existing_warn = int(
+                getattr(settings, "auto_close_warn_hours", 0) or 0
+            )
+            resolved_warn = existing_warn if 0 < existing_warn < hours else 0
+
+        await asyncio.to_thread(
+            db.update_ticket_autoclose, guild.id, hours, resolved_warn
+        )
+
+        if hours == 0:
+            text = "✅ Inactivity auto-close is now **disabled**."
+        else:
+            text = f"✅ Inactivity auto-close set to **{hours} hour(s)**."
+
+            if resolved_warn > 0:
+                text += (
+                    f" The opener will be warned **{resolved_warn} hour(s)** "
+                    "before closing."
+                )
+            else:
+                text += " No warning will be sent."
+
+        await _reply(interaction, text)
+
+    @ticket_group.command(
+        name="stats",
+        description="Show ticket totals and staff performance statistics.",
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_pro_required("Ticket statistics")
+    @app_commands.describe(
+        staff="Optional staff member to show a single summary for."
+    )
+    async def stats(
+        self,
+        interaction: discord.Interaction,
+        staff: Optional[discord.Member] = None,
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+        actor = interaction.user
+
+        if not (
+            _has_permission(actor, "manage_guild")
+            or _is_ticket_staff(actor, settings)
+        ):
+            await _reply(
+                interaction,
+                "❌ Only ticket staff can view ticket statistics.",
+            )
+            return
+
+        guild_stats = await asyncio.to_thread(
+            db.get_ticket_guild_stats, guild.id
+        )
+        staff_stats = await asyncio.to_thread(
+            db.get_ticket_staff_stats, guild.id
+        )
+        embed = _ticket_stats_embed(
+            guild, guild_stats, staff_stats, staff=staff
+        )
+        await _reply(interaction, embed=embed)
+
+    @ticket_group.command(
+        name="triage",
+        description="Toggle Pro AI knowledge base auto-triage on new tickets.",
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @_pro_required("AI ticket auto-triage")
+    @app_commands.describe(
+        enabled="Enable or disable KB suggested answers on new tickets."
+    )
+    async def triage(self, interaction: discord.Interaction, enabled: bool):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+
+        if settings is None:
+            await _reply(
+                interaction,
+                "❌ Configure tickets first with `/ticket setup`.",
+            )
+            return
+
+        await asyncio.to_thread(
+            db.set_ticket_triage_enabled, guild.id, bool(enabled)
+        )
+        state_text = "enabled" if enabled else "disabled"
+        text = f"✅ AI auto-triage is now **{state_text}**."
+
+        if enabled:
+            text += (
+                " New tickets with a subject or details will receive a "
+                "compact suggested answer from the server knowledge base "
+                "when a confident match is found."
+            )
+
+        await _reply(interaction, text)
+
+    @snippet_group.command(
+        name="add", description="Save or update a Pro staff ticket snippet."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @_pro_required("Saved ticket snippets")
+    @app_commands.describe(
+        name="Short snippet name (sanitized to a lowercase slug).",
+        content="Snippet text to send (max 1500 chars).",
+    )
+    async def snippet_add(
+        self, interaction: discord.Interaction, name: str, content: str
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        slug = _snippet_name_slug(name)
+
+        if not slug:
+            await _reply(
+                interaction,
+                "❌ Snippet name must contain letters or numbers.",
+            )
+            return
+
+        body = str(content or "").strip()
+
+        if not body:
+            await _reply(interaction, "❌ Snippet content is required.")
+            return
+
+        if len(body) > SNIPPET_CONTENT_MAX_LENGTH:
+            await _reply(
+                interaction,
+                "❌ Snippet content must be "
+                f"{SNIPPET_CONTENT_MAX_LENGTH} characters or fewer.",
+            )
+            return
+
+        existing = await asyncio.to_thread(
+            db.get_ticket_snippet, guild.id, slug
+        )
+
+        if existing is None:
+            count = await asyncio.to_thread(
+                db.count_ticket_snippets, guild.id
+            )
+
+            if count >= SNIPPET_MAX_PER_GUILD:
+                await _reply(
+                    interaction,
+                    "❌ This server already has the maximum of "
+                    f"{SNIPPET_MAX_PER_GUILD} saved snippets.",
+                )
+                return
+
+        await asyncio.to_thread(
+            db.save_ticket_snippet,
+            guild.id,
+            slug,
+            body,
+            getattr(interaction.user, "id", None),
+        )
+        action = "updated" if existing is not None else "saved"
+        await _reply(interaction, f"✅ Snippet `{slug}` {action}.")
+
+    @snippet_group.command(
+        name="remove", description="Delete a saved Pro staff ticket snippet."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_admin_required
+    @_pro_required("Saved ticket snippets")
+    @app_commands.describe(name="Name of the snippet to delete.")
+    @app_commands.autocomplete(name=_ticket_snippet_autocomplete)
+    async def snippet_remove(self, interaction: discord.Interaction, name: str):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        slug = _snippet_name_slug(name)
+
+        if not slug:
+            await _reply(
+                interaction,
+                "❌ Snippet name must contain letters or numbers.",
+            )
+            return
+
+        deleted = await asyncio.to_thread(
+            db.delete_ticket_snippet, guild.id, slug
+        )
+
+        if deleted:
+            await _reply(interaction, f"✅ Snippet `{slug}` removed.")
+        else:
+            await _reply(
+                interaction,
+                f"ℹ️ Snippet `{slug}` was not found in this server.",
+            )
+
+    @snippet_group.command(
+        name="list", description="List saved Pro staff ticket snippets."
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_pro_required("Saved ticket snippets")
+    async def snippet_list(self, interaction: discord.Interaction):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+        actor = interaction.user
+
+        if not (
+            _has_permission(actor, "manage_guild")
+            or _is_ticket_staff(actor, settings)
+        ):
+            await _reply(
+                interaction,
+                "❌ Only ticket staff can list saved snippets.",
+            )
+            return
+
+        snippets = await asyncio.to_thread(db.list_ticket_snippets, guild.id)
+
+        if not snippets:
+            await _reply(
+                interaction,
+                "ℹ️ No saved snippets yet. Admins can add one with "
+                "`/ticket snippet add`.",
+            )
+            return
+
+        lines = []
+
+        for snippet in snippets:
+            preview = " ".join(str(snippet.content).split())
+
+            if len(preview) > 120:
+                preview = preview[:117] + "..."
+
+            lines.append(
+                f"• `{snippet.name}` ({len(snippet.content)} chars) - "
+                f"{preview}"
+            )
+
+        embeds = _paginated_text_embed_pages(
+            "Ticket Snippets",
+            "Ticket Snippets (continued)",
+            lines,
+            budget=SNIPPET_EMBED_TOTAL_BUDGET,
+        )
+        await _reply(interaction, embed=embeds[0])
+
+        for embed in embeds[1:]:
+            try:
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            except (discord.Forbidden, discord.HTTPException) as error:
+                logger.warning(
+                    "Could not send snippet list page for guild %s: %s",
+                    guild.id,
+                    type(error).__name__,
+                )
+                break
+
+    @snippet_group.command(
+        name="send",
+        description="Send a saved Pro snippet inside this ticket channel.",
+    )
+    @modules_runtime.require_module(TICKET_MODULE_ID)
+    @_pro_required("Saved ticket snippets")
+    @app_commands.describe(name="Saved snippet to send.")
+    @app_commands.autocomplete(name=_ticket_snippet_autocomplete)
+    async def snippet_send(self, interaction: discord.Interaction, name: str):
+        guild = getattr(interaction, "guild", None)
+        channel = getattr(interaction, "channel", None)
+        channel_id = getattr(channel, "id", None)
+
+        if guild is None or channel_id is None:
+            await _reply(
+                interaction, "❌ This command can only be used in a server."
+            )
+            return
+
+        ticket = await asyncio.to_thread(db.get_ticket_by_channel, channel_id)
+
+        if ticket is None or ticket.guild_id != guild.id:
+            await _reply(
+                interaction,
+                "❌ Snippets can only be sent inside a tracked ticket channel.",
+            )
+            return
+
+        if ticket.status != "open":
+            await _reply(
+                interaction,
+                "❌ This ticket is closed. Snippets can only be sent in open "
+                "ticket channels.",
+            )
+            return
+
+        settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+        actor = interaction.user
+
+        if not (
+            _has_permission(actor, "manage_guild")
+            or _is_ticket_staff(actor, settings, ticket)
+        ):
+            await _reply(
+                interaction,
+                "❌ Only ticket staff can send snippets in ticket channels.",
+            )
+            return
+
+        slug = _snippet_name_slug(name)
+        snippet = (
+            await asyncio.to_thread(db.get_ticket_snippet, guild.id, slug)
+            if slug
+            else None
+        )
+
+        if snippet is None:
+            await _reply(
+                interaction,
+                f"❌ Snippet `{slug or name}` was not found in this server.",
+            )
+            return
+
+        embed = discord.Embed(
+            title=f"Snippet: {snippet.name}"[:256],
+            description=str(snippet.content)[:4096],
+            color=discord.Color.blurple(),
+        )
+        custom_color, _, footer_text = _ticket_customization_values(
+            settings, guild.id
+        )
+
+        if custom_color is not None:
+            embed.color = _ticket_embed_color(custom_color)
+
+        if footer_text:
+            embed.set_footer(text=footer_text[:FOOTER_TEXT_MAX_LENGTH])
+        else:
+            embed.set_footer(
+                text=(
+                    "Sent by "
+                    f"{getattr(actor, 'display_name', 'ticket staff')}"
+                )[:2048]
+            )
+
+        try:
+            await channel.send(
+                embed=embed, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException) as error:
+            logger.warning(
+                "Could not send ticket snippet %s in channel %s: %s",
+                snippet.name,
+                channel_id,
+                type(error).__name__,
+            )
+            await _reply(
+                interaction,
+                "❌ I could not send that snippet in this channel. Check my "
+                "permissions.",
+            )
+            return
+
+        await _reply(
+            interaction, f"✅ Snippet `{snippet.name}` sent to this ticket."
+        )
 
     @category_group.command(
         name="add", description="Add a ticket category to a panel."

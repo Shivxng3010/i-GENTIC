@@ -1654,7 +1654,8 @@ def _init_db_sync():
             max_values INTEGER,
             position INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            display TEXT NOT NULL DEFAULT 'dropdown'
         )
     """)
 
@@ -1688,6 +1689,14 @@ def _init_db_sync():
         "CREATE INDEX IF NOT EXISTS idx_selfrole_options_menu "
         "ON guild_selfrole_options(menu_id, position)"
     )
+
+    cursor.execute("PRAGMA table_info(guild_selfrole_menus)")
+    selfrole_menu_columns = {row[1] for row in cursor.fetchall()}
+    if "display" not in selfrole_menu_columns:
+        cursor.execute(
+            "ALTER TABLE guild_selfrole_menus ADD COLUMN "
+            "display TEXT NOT NULL DEFAULT 'dropdown'"
+        )
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
@@ -6756,6 +6765,7 @@ class SelfroleMenu:
     position: int = 0
     created_at: str = None
     updated_at: str = None
+    display: str = "dropdown"
 
 
 @dataclass
@@ -6779,6 +6789,12 @@ def _validate_selfrole_mode(mode):
     if mode not in ("toggle", "single"):
         raise ValueError("mode must be 'toggle' or 'single'")
     return mode
+
+
+def _validate_selfrole_display(display):
+    if display not in ("dropdown", "buttons"):
+        raise ValueError("display must be 'dropdown' or 'buttons'")
+    return display
 
 
 def _parse_selfrole_color(value):
@@ -6857,6 +6873,7 @@ def _selfrole_menu_from_row(row):
         position=row[8],
         created_at=row[9],
         updated_at=row[10],
+        display=row[11],
     )
 
 
@@ -6921,14 +6938,14 @@ def get_selfrole_menu(menu_id, guild_id=None):
         if guild_id is not None:
             row = conn.execute(
                 "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
-                "min_values, max_values, position, created_at, updated_at "
+                "min_values, max_values, position, created_at, updated_at, display "
                 "FROM guild_selfrole_menus WHERE menu_id = ? AND guild_id = ?",
                 (menu_id, guild_id),
             ).fetchone()
         else:
             row = conn.execute(
                 "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
-                "min_values, max_values, position, created_at, updated_at "
+                "min_values, max_values, position, created_at, updated_at, display "
                 "FROM guild_selfrole_menus WHERE menu_id = ?",
                 (menu_id,),
             ).fetchone()
@@ -6947,7 +6964,7 @@ def list_selfrole_menus(panel_id, guild_id=None):
         if guild_id is not None:
             rows = conn.execute(
                 "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
-                "min_values, max_values, position, created_at, updated_at "
+                "min_values, max_values, position, created_at, updated_at, display "
                 "FROM guild_selfrole_menus WHERE panel_id = ? AND guild_id = ? "
                 "ORDER BY position, menu_id",
                 (panel_id, guild_id),
@@ -6955,7 +6972,7 @@ def list_selfrole_menus(panel_id, guild_id=None):
         else:
             rows = conn.execute(
                 "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
-                "min_values, max_values, position, created_at, updated_at "
+                "min_values, max_values, position, created_at, updated_at, display "
                 "FROM guild_selfrole_menus WHERE panel_id = ? ORDER BY position, menu_id",
                 (panel_id,),
             ).fetchall()
@@ -7007,6 +7024,25 @@ def list_selfrole_options(menu_id, guild_id=None):
                 "ORDER BY position, option_id",
                 (menu_id,),
             ).fetchall()
+    finally:
+        conn.close()
+
+    return [_selfrole_option_from_row(row) for row in rows]
+
+
+def list_guild_selfrole_options(guild_id):
+    """List every self-role option configured in a guild, in panel/menu order."""
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            "SELECT o.option_id, o.menu_id, o.guild_id, o.role_id, o.label, "
+            "o.emoji, o.description, o.position, o.created_at "
+            "FROM guild_selfrole_options o "
+            "JOIN guild_selfrole_menus m ON m.menu_id = o.menu_id "
+            "WHERE o.guild_id = ? AND m.guild_id = ? "
+            "ORDER BY m.position, m.menu_id, o.position, o.option_id",
+            (guild_id, guild_id),
+        ).fetchall()
     finally:
         conn.close()
 
@@ -7189,8 +7225,10 @@ def create_selfrole_menu(
     mode="toggle",
     min_values=0,
     max_values=None,
+    display="dropdown",
 ):
     mode = _validate_selfrole_mode(mode)
+    display = _validate_selfrole_display(display)
     now = _selfrole_now()
     conn = db_connect()
     try:
@@ -7214,7 +7252,8 @@ def create_selfrole_menu(
         cursor = conn.execute(
             "INSERT INTO guild_selfrole_menus "
             "(panel_id, guild_id, name, placeholder, mode, min_values, max_values, "
-            "position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "position, created_at, updated_at, display) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 panel_id,
                 guild_id,
@@ -7226,6 +7265,7 @@ def create_selfrole_menu(
                 next_position,
                 now,
                 now,
+                display,
             ),
         )
         menu_id = cursor.lastrowid
@@ -7245,7 +7285,7 @@ def _selfrole_menu_update(guild_id, menu_id, mutator):
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
-            "min_values, max_values, position, created_at, updated_at "
+            "min_values, max_values, position, created_at, updated_at, display "
             "FROM guild_selfrole_menus WHERE menu_id = ? AND guild_id = ?",
             (menu_id, guild_id),
         ).fetchone()
@@ -7257,7 +7297,7 @@ def _selfrole_menu_update(guild_id, menu_id, mutator):
         conn.execute(
             "UPDATE guild_selfrole_menus SET "
             "name = ?, placeholder = ?, mode = ?, min_values = ?, max_values = ?, "
-            "position = ?, updated_at = ? WHERE menu_id = ? AND guild_id = ?",
+            "position = ?, updated_at = ?, display = ? WHERE menu_id = ? AND guild_id = ?",
             (
                 menu.name,
                 menu.placeholder,
@@ -7266,6 +7306,7 @@ def _selfrole_menu_update(guild_id, menu_id, mutator):
                 menu.max_values,
                 menu.position,
                 menu.updated_at,
+                menu.display,
                 menu.menu_id,
                 guild_id,
             ),
@@ -7289,8 +7330,12 @@ def update_selfrole_menu_config(
     mode=_UNSET,
     min_values=_UNSET,
     max_values=_UNSET,
+    display=_UNSET,
 ):
     mode = _validate_selfrole_mode(mode) if mode is not _UNSET else _UNSET
+    display = (
+        _validate_selfrole_display(display) if display is not _UNSET else _UNSET
+    )
 
     def mutate(menu):
         if name is not _UNSET:
@@ -7303,6 +7348,8 @@ def update_selfrole_menu_config(
             menu.min_values = max(0, int(min_values))
         if max_values is not _UNSET:
             menu.max_values = max_values if max_values is None else max(1, int(max_values))
+        if display is not _UNSET:
+            menu.display = display
 
     return _selfrole_menu_update(guild_id, menu_id, mutate)
 

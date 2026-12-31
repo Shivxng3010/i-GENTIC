@@ -19,6 +19,8 @@ logger = logging.getLogger("i_GENTIC.self_roles")
 SELFROLES_MODULE_ID = "community.reaction_roles"
 _MAX_OPTIONS_PER_SELECT = 25
 _MAX_ACTION_ROWS = 5
+_MAX_BUTTONS_PER_ROW = 5
+_MAX_BUTTON_LABEL_LENGTH = 80
 _MAX_LABEL_LENGTH = 100
 _MAX_OPTION_DESCRIPTION_LENGTH = 100
 _MAX_PANEL_DESCRIPTION_LENGTH = 2000
@@ -35,6 +37,7 @@ _UNICODE_EMOJI_RE = re.compile(
     r"[\U0001F3FB-\U0001F3FF\uFE0F\u200D\U0001F000-\U0001FAFF\u2300-\U000023FF\u2600-\U000027BF\u2B00-\U00002BFF]*)$"
 )
 _CUSTOM_ID_RE = re.compile(r"^sr_sel:(\d+):(\d+):(\d+)$")
+_BUTTON_CUSTOM_ID_RE = re.compile(r"^sr_btn:(\d+):(\d+):(\d+)$")
 
 PANEL_RENDER_V2 = "v2"
 PANEL_RENDER_CLASSIC = "classic"
@@ -47,6 +50,11 @@ SELFROLE_PANEL_CHOICES = [
 MENU_MODE_CHOICES = [
     app_commands.Choice(name="Toggle (multi-select)", value="toggle"),
     app_commands.Choice(name="Single (exclusive)", value="single"),
+]
+
+MENU_DISPLAY_CHOICES = [
+    app_commands.Choice(name="Dropdown", value="dropdown"),
+    app_commands.Choice(name="Buttons", value="buttons"),
 ]
 
 
@@ -241,22 +249,55 @@ def _chunk_options(options, chunk_size=_MAX_OPTIONS_PER_SELECT):
     return [options[i:i + chunk_size] for i in range(0, len(options), chunk_size)]
 
 
-def _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS):
-    """Collect chunked select entries grouped into message-sized batches."""
+def _menu_display(menu):
+    return getattr(menu, "display", "dropdown") or "dropdown"
+
+
+def _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS):
+    """Collect select and button row entries grouped into message-sized batches."""
     entries = []
     for menu in menus:
         options = [opt for opt in options_by_menu.get(menu.menu_id, []) if opt is not None]
         if not options:
             continue
-        chunks = _chunk_options(options, _MAX_OPTIONS_PER_SELECT)
+        if _menu_display(menu) == "buttons":
+            chunks = _chunk_options(options, _MAX_BUTTONS_PER_ROW)
+            kind = "buttons"
+        else:
+            chunks = _chunk_options(options, _MAX_OPTIONS_PER_SELECT)
+            kind = "select"
         total_chunks = len(chunks)
         for chunk_index, chunk in enumerate(chunks):
-            entries.append((menu, chunk_index, total_chunks, chunk))
+            entries.append((kind, menu, chunk_index, total_chunks, chunk))
 
     if not entries:
         return [[]]
 
     return [entries[i:i + batch_size] for i in range(0, len(entries), batch_size)]
+
+
+def _build_button_components(menu, chunk):
+    buttons = []
+    for opt in chunk:
+        emoji = _parse_emoji(opt.emoji) if opt.emoji else None
+        buttons.append(
+            discord.ui.Button(
+                label=opt.label[:_MAX_BUTTON_LABEL_LENGTH],
+                emoji=emoji,
+                custom_id=f"sr_btn:{menu.panel_id}:{menu.menu_id}:{opt.option_id}",
+                style=discord.ButtonStyle.secondary,
+            )
+        )
+    return buttons
+
+
+def _build_action_row(entry):
+    kind, menu, chunk_index, total_chunks, chunk = entry
+    if kind == "buttons":
+        return discord.ui.ActionRow(*_build_button_components(menu, chunk))
+    return discord.ui.ActionRow(
+        _build_select_component(menu, chunk, chunk_index, total_chunks)
+    )
 
 
 def _build_select_component(menu, chunk, chunk_index, total_chunks):
@@ -311,11 +352,10 @@ def _build_v2_components(panel, menus, guild, options_by_menu):
         components.append(discord.ui.TextDisplay(overview))
         components.append(discord.ui.Separator())
 
-    batches = _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
+    batches = _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
     entries = [entry for batch in batches for entry in batch]
-    for menu, chunk_index, total_chunks, chunk in entries:
-        select = _build_select_component(menu, chunk, chunk_index, total_chunks)
-        components.append(discord.ui.ActionRow(select))
+    for entry in entries:
+        components.append(_build_action_row(entry))
 
     if panel.footer_text:
         components.append(discord.ui.TextDisplay(f"-# {panel.footer_text}"))
@@ -324,8 +364,8 @@ def _build_v2_components(panel, menus, guild, options_by_menu):
 
 
 def _build_v2_views(panel, menus, guild, options_by_menu):
-    """Build one Components V2 LayoutView per batch (max 5 selects per message)."""
-    batches = _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
+    """Build one Components V2 LayoutView per batch (max 5 action rows per message)."""
+    batches = _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
     overview = _format_panel_overview(panel, menus, guild, options_by_menu)
     views = []
 
@@ -344,9 +384,8 @@ def _build_v2_views(panel, menus, guild, options_by_menu):
             cont_title = panel.title or "Self Roles"
             children.append(discord.ui.TextDisplay(f"{cont_title} (cont.)"))
 
-        for menu, chunk_index, total_chunks, chunk in batch:
-            select = _build_select_component(menu, chunk, chunk_index, total_chunks)
-            children.append(discord.ui.ActionRow(select))
+        for entry in batch:
+            children.append(_build_action_row(entry))
 
         if batch_index == len(batches) - 1 and panel.footer_text:
             children.append(discord.ui.TextDisplay(f"-# {panel.footer_text}"))
@@ -398,95 +437,21 @@ class SelfrolePanelView(discord.ui.View):
         self.options_by_menu = options_by_menu
 
         if batch is None:
-            batch = _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)[0]
+            batch = _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)[0]
 
-        for menu, chunk_index, total_chunks, chunk in batch:
-            select = _build_select_component(menu, chunk, chunk_index, total_chunks)
-            self.add_item(select)
-
-
-def _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS):
-    """Collect chunked select entries grouped into message-sized batches."""
-    entries = []
-    for menu in menus:
-        options = [opt for opt in options_by_menu.get(menu.menu_id, []) if opt is not None]
-        if not options:
-            continue
-        chunks = _chunk_options(options, _MAX_OPTIONS_PER_SELECT)
-        total_chunks = len(chunks)
-        for chunk_index, chunk in enumerate(chunks):
-            entries.append((menu, chunk_index, total_chunks, chunk))
-
-    if not entries:
-        return [[]]
-
-    return [entries[i:i + batch_size] for i in range(0, len(entries), batch_size)]
-
-
-def _build_classic_embed(panel, menus, guild, options_by_menu):
-    """Build classic embed for fallback or single-batch preview."""
-    embed = discord.Embed(
-        title=panel.title[:_MAX_TITLE_LENGTH] if panel.title else "Self Roles",
-        description=panel.description[:_MAX_PANEL_DESCRIPTION_LENGTH] if panel.description else None,
-        color=discord.Color(panel.color) if panel.color is not None else discord.Color.blurple(),
-    )
-
-    overview = _format_panel_overview(panel, menus, guild, options_by_menu)
-    if overview:
-        chunks = _split_text_safely(overview, _MAX_FIELD_LENGTH)
-        for i, chunk in enumerate(chunks[:25]):
-            embed.add_field(
-                name="Available Roles" if i == 0 else "Available Roles (cont.)",
-                value=chunk,
-                inline=False,
-            )
-
-    if panel.footer_text:
-        embed.set_footer(text=panel.footer_text[:_MAX_FOOTER_LENGTH])
-
-    return embed
-
-
-class SelfrolePanelView(discord.ui.View):
-    """Classic Embed fallback View (routing handled by SelfRolesCog.on_interaction)."""
-
-    def __init__(self, bot, panel, menus, guild, options_by_menu, *, batch=None):
-        super().__init__(timeout=None)
-        self.bot = bot
-        self.panel = panel
-        self.menus = menus
-        self.guild = guild
-        self.options_by_menu = options_by_menu
-
-        if batch is None:
-            batch = _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)[0]
-
-        for menu, chunk_index, total_chunks, chunk in batch:
-            select = _build_select_component(menu, chunk, chunk_index, total_chunks)
-            self.add_item(select)
-
-
-def _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS):
-    """Collect chunked select entries grouped into message-sized batches."""
-    entries = []
-    for menu in menus:
-        options = [opt for opt in options_by_menu.get(menu.menu_id, []) if opt is not None]
-        if not options:
-            continue
-        chunks = _chunk_options(options, _MAX_OPTIONS_PER_SELECT)
-        total_chunks = len(chunks)
-        for chunk_index, chunk in enumerate(chunks):
-            entries.append((menu, chunk_index, total_chunks, chunk))
-
-    if not entries:
-        return [[]]
-
-    return [entries[i:i + batch_size] for i in range(0, len(entries), batch_size)]
+        for entry in batch:
+            kind, menu, chunk_index, total_chunks, chunk = entry
+            if kind == "buttons":
+                for button in _build_button_components(menu, chunk):
+                    self.add_item(button)
+            else:
+                select = _build_select_component(menu, chunk, chunk_index, total_chunks)
+                self.add_item(select)
 
 
 def _build_classic_messages(bot, panel, menus, guild, options_by_menu):
-    """Build (embed, view) message pairs for classic fallback (max 5 selects each)."""
-    batches = _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
+    """Build (embed, view) message pairs for classic fallback (max 5 action rows each)."""
+    batches = _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
     messages = []
 
     for batch_index, batch in enumerate(batches):
@@ -562,12 +527,109 @@ async def _apply_role_changes(member, roles, *, add, guild_id):
     return succeeded, failed
 
 
+def _compute_role_diff(member, guild, me, menu, options, selected_option_ids):
+    """Return (to_add, to_remove, skipped_labels) for one menu interaction."""
+    to_add = []
+    to_remove = []
+    skipped_labels = []
+
+    if menu.mode == "toggle":
+        # Only toggle the submitted options; never strip unselected roles.
+        selected_options = [
+            opt for opt in options if opt.option_id in selected_option_ids
+        ]
+        for opt in selected_options:
+            role = guild.get_role(opt.role_id)
+            if role is None:
+                skipped_labels.append(opt.label)
+                continue
+            can_assign, _ = _can_assign_role(guild, role, me=me)
+            if not can_assign:
+                skipped_labels.append(role.mention)
+                continue
+            if role in member.roles:
+                to_remove.append(role)
+            else:
+                to_add.append(role)
+    else:
+        # Single/exclusive mode: add the selected option and remove sibling roles.
+        for opt in options:
+            role = guild.get_role(opt.role_id)
+            if role is None:
+                if opt.option_id in selected_option_ids:
+                    skipped_labels.append(opt.label)
+                continue
+            can_assign, _ = _can_assign_role(guild, role, me=me)
+            if not can_assign:
+                if opt.option_id in selected_option_ids or role in member.roles:
+                    skipped_labels.append(role.mention)
+                continue
+            has_role = role in member.roles
+            if opt.option_id in selected_option_ids and not has_role:
+                to_add.append(role)
+            elif opt.option_id not in selected_option_ids and has_role:
+                to_remove.append(role)
+
+    return to_add, to_remove, skipped_labels
+
+
+def _format_role_change_reply(added_roles, removed_roles, skipped_labels, failed_roles):
+    parts = []
+    if added_roles:
+        parts.append(f"Added: {', '.join(r.mention for r in added_roles)}")
+    if removed_roles:
+        parts.append(f"Removed: {', '.join(r.mention for r in removed_roles)}")
+    if skipped_labels:
+        parts.append(f"Skipped: {', '.join(skipped_labels)}")
+    if failed_roles:
+        parts.append(f"Failed: {', '.join(r.mention for r in failed_roles)}")
+    if not parts:
+        parts.append("No changes.")
+    return "\n".join(parts)
+
+
+async def _iam_role_autocomplete(interaction, current):
+    guild = getattr(interaction, "guild", None)
+    if guild is None:
+        return []
+
+    try:
+        if not modules_runtime.is_module_enabled(guild.id, SELFROLES_MODULE_ID):
+            return []
+
+        options = await asyncio.to_thread(db.list_guild_selfrole_options, guild.id)
+    except Exception:
+        return []
+
+    needle = str(current or "").strip().lower()
+    choices = []
+    seen_role_ids = set()
+    for option in options:
+        role = guild.get_role(option.role_id)
+        if role is None or option.role_id in seen_role_ids:
+            continue
+        role_name = getattr(role, "name", "")
+        if needle and needle not in option.label.lower() and needle not in role_name.lower():
+            continue
+        seen_role_ids.add(option.role_id)
+        choices.append(
+            app_commands.Choice(
+                name=f"{option.label} (@{role_name})"[:100],
+                value=str(option.option_id),
+            )
+        )
+        if len(choices) >= 25:
+            break
+
+    return choices
+
+
 class SelfRolesCog(commands.Cog):
-    """Self-assignable role panels with dropdown menus."""
+    """Self-assignable role panels with dropdown menus, buttons, and /iam."""
 
     selfrole_group = app_commands.Group(
         name="selfrole",
-        description="Self-assignable role panels with dropdown menus.",
+        description="Self-assignable role panels with dropdowns or buttons.",
         guild_only=True,
     )
 
@@ -579,7 +641,7 @@ class SelfRolesCog(commands.Cog):
 
     menu_group = app_commands.Group(
         name="menu",
-        description="Manage dropdown menus in a panel.",
+        description="Manage role menus in a panel.",
         parent=selfrole_group,
     )
 
@@ -602,29 +664,30 @@ class SelfRolesCog(commands.Cog):
             return
 
         custom_id = interaction.data.get("custom_id", "")
-        if not isinstance(custom_id, str) or not custom_id.startswith("sr_sel:"):
+        if not isinstance(custom_id, str):
             return
 
-        match = _CUSTOM_ID_RE.match(custom_id)
-        if not match:
+        select_match = _CUSTOM_ID_RE.match(custom_id)
+        if select_match:
+            panel_id = int(select_match.group(1))
+            menu_id = int(select_match.group(2))
+            chunk_index = int(select_match.group(3))
+            await self.handle_selfrole_select(interaction, panel_id, menu_id, chunk_index)
             return
 
-        panel_id = int(match.group(1))
-        menu_id = int(match.group(2))
-        chunk_index = int(match.group(3))
-        await self.handle_selfrole_select(interaction, panel_id, menu_id, chunk_index)
+        button_match = _BUTTON_CUSTOM_ID_RE.match(custom_id)
+        if button_match:
+            panel_id = int(button_match.group(1))
+            menu_id = int(button_match.group(2))
+            option_id = int(button_match.group(3))
+            await self.handle_selfrole_button(interaction, panel_id, menu_id, option_id)
 
-    async def handle_selfrole_select(
-        self,
-        interaction: discord.Interaction,
-        panel_id: int,
-        menu_id: int,
-        chunk_index: int,
-    ):
+    async def _resolve_selfrole_runtime(self, interaction):
+        """Validate guild, module, member, and bot permissions for component clicks."""
         guild = interaction.guild
         if guild is None:
             await _reply(interaction, "This panel can only be used in a server.")
-            return
+            return None
 
         try:
             module_enabled = await asyncio.to_thread(
@@ -635,11 +698,61 @@ class SelfRolesCog(commands.Cog):
         except Exception:
             logger.exception("Module check failed for guild %s", guild.id)
             await _reply(interaction, "Module check failed.")
-            return
+            return None
 
         if not module_enabled:
             await _reply(interaction, "Self roles module is disabled.")
+            return None
+
+        member = interaction.user
+        if not isinstance(member, discord.Member):
+            await _reply(interaction, "Could not resolve member.")
+            return None
+
+        me = guild.me
+        if me is None:
+            await _reply(interaction, "Bot member not cached.")
+            return None
+
+        permissions = getattr(me, "guild_permissions", None)
+        if not getattr(permissions, "manage_roles", False):
+            await _reply(interaction, "I lack **Manage Roles** permission.")
+            return None
+
+        if getattr(me, "top_role", None) is None:
+            await _reply(interaction, "Could not determine the bot's top role.")
+            return None
+
+        return guild, member, me
+
+    async def _apply_and_reply_role_diff(
+        self, interaction, guild, member, to_add, to_remove, skipped_labels
+    ):
+        added_roles, failed_add = await _apply_role_changes(
+            member, to_add, add=True, guild_id=guild.id
+        )
+        removed_roles, failed_remove = await _apply_role_changes(
+            member, to_remove, add=False, guild_id=guild.id
+        )
+        failed_roles = failed_add + failed_remove
+        await _reply(
+            interaction,
+            _format_role_change_reply(
+                added_roles, removed_roles, skipped_labels, failed_roles
+            ),
+        )
+
+    async def handle_selfrole_select(
+        self,
+        interaction: discord.Interaction,
+        panel_id: int,
+        menu_id: int,
+        chunk_index: int,
+    ):
+        runtime = await self._resolve_selfrole_runtime(interaction)
+        if runtime is None:
             return
+        guild, member, me = runtime
 
         try:
             raw_values = (interaction.data or {}).get("values", [])
@@ -668,84 +781,15 @@ class SelfRolesCog(commands.Cog):
                 return
 
             chunk = chunks[chunk_index]
-            selected_options = [opt for opt in chunk if opt.option_id in selected_option_ids]
-            selected_in_chunk_ids = {opt.option_id for opt in selected_options}
-
-            member = interaction.user
-            if not isinstance(member, discord.Member):
-                await _reply(interaction, "Could not resolve member.")
-                return
-
-            me = guild.me
-            if me is None:
-                await _reply(interaction, "Bot member not cached.")
-                return
-
-            permissions = getattr(me, "guild_permissions", None)
-            if not getattr(permissions, "manage_roles", False):
-                await _reply(interaction, "I lack **Manage Roles** permission.")
-                return
-
-            if getattr(me, "top_role", None) is None:
-                await _reply(interaction, "Could not determine the bot's top role.")
-                return
-
-            to_add = []
-            to_remove = []
-            skipped_labels = []
-
-            if menu.mode == "toggle":
-                # Only toggle the options submitted from this chunk; never strip unselected roles.
-                for opt in selected_options:
-                    role = guild.get_role(opt.role_id)
-                    if role is None:
-                        skipped_labels.append(opt.label)
-                        continue
-                    can_assign, _ = _can_assign_role(guild, role, me=me)
-                    if not can_assign:
-                        skipped_labels.append(role.mention)
-                        continue
-                    if role in member.roles:
-                        to_remove.append(role)
-                    else:
-                        to_add.append(role)
-            else:
-                # Single/exclusive mode: add the selected option and remove other roles from this menu.
-                selected_in_chunk_ids = {opt.option_id for opt in selected_options}
-                for opt in options:
-                    role = guild.get_role(opt.role_id)
-                    if role is None:
-                        if opt.option_id in selected_option_ids:
-                            skipped_labels.append(opt.label)
-                        continue
-                    can_assign, _ = _can_assign_role(guild, role, me=me)
-                    if not can_assign:
-                        if opt.option_id in selected_option_ids or role in member.roles:
-                            skipped_labels.append(role.mention)
-                        continue
-                    has_role = role in member.roles
-                    if opt.option_id in selected_option_ids and not has_role:
-                        to_add.append(role)
-                    elif opt.option_id not in selected_option_ids and has_role:
-                        to_remove.append(role)
-
-            added_roles, failed_add = await _apply_role_changes(member, to_add, add=True, guild_id=guild.id)
-            removed_roles, failed_remove = await _apply_role_changes(member, to_remove, add=False, guild_id=guild.id)
-            failed_roles = failed_add + failed_remove
-
-            parts = []
-            if added_roles:
-                parts.append(f"Added: {', '.join(r.mention for r in added_roles)}")
-            if removed_roles:
-                parts.append(f"Removed: {', '.join(r.mention for r in removed_roles)}")
-            if skipped_labels:
-                parts.append(f"Skipped: {', '.join(skipped_labels)}")
-            if failed_roles:
-                parts.append(f"Failed: {', '.join(r.mention for r in failed_roles)}")
-            if not parts:
-                parts.append("No changes.")
-
-            await _reply(interaction, "\n".join(parts))
+            selected_in_chunk_ids = {
+                opt.option_id for opt in chunk if opt.option_id in selected_option_ids
+            }
+            to_add, to_remove, skipped_labels = _compute_role_diff(
+                member, guild, me, menu, options, selected_in_chunk_ids
+            )
+            await self._apply_and_reply_role_diff(
+                interaction, guild, member, to_add, to_remove, skipped_labels
+            )
 
         except Exception:
             logger.exception("Self-role interaction failed for guild %s", guild.id)
@@ -753,6 +797,129 @@ class SelfRolesCog(commands.Cog):
                 await _reply(interaction, "An error occurred while updating roles.")
             except Exception:
                 logger.exception("Failed to send self-role error reply for guild %s", guild.id)
+
+    async def handle_selfrole_button(
+        self,
+        interaction: discord.Interaction,
+        panel_id: int,
+        menu_id: int,
+        option_id: int,
+    ):
+        runtime = await self._resolve_selfrole_runtime(interaction)
+        if runtime is None:
+            return
+        guild, member, me = runtime
+
+        try:
+            panel = await asyncio.to_thread(db.get_selfrole_panel, panel_id, guild.id)
+            if panel is None or panel.guild_id != guild.id:
+                await _reply(interaction, "Panel not found.")
+                return
+
+            menu = await asyncio.to_thread(db.get_selfrole_menu, menu_id, guild.id)
+            if menu is None or menu.guild_id != guild.id or menu.panel_id != panel.panel_id:
+                await _reply(interaction, "Menu not found.")
+                return
+
+            all_options = await asyncio.to_thread(db.list_selfrole_options, menu_id, guild.id)
+            options = [opt for opt in all_options if opt is not None]
+            if not any(opt.option_id == option_id for opt in options):
+                await _reply(interaction, "That role option is no longer available.")
+                return
+
+            to_add, to_remove, skipped_labels = _compute_role_diff(
+                member, guild, me, menu, options, {option_id}
+            )
+            await self._apply_and_reply_role_diff(
+                interaction, guild, member, to_add, to_remove, skipped_labels
+            )
+
+        except Exception:
+            logger.exception("Self-role button failed for guild %s", guild.id)
+            try:
+                await _reply(interaction, "An error occurred while updating roles.")
+            except Exception:
+                logger.exception("Failed to send self-role button error reply for guild %s", guild.id)
+
+    @app_commands.command(
+        name="iam",
+        description="Give yourself or remove a self-assignable role.",
+    )
+    @app_commands.guild_only()
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @app_commands.describe(role="Pick a self-assignable role.")
+    @app_commands.autocomplete(role=_iam_role_autocomplete)
+    async def iam(self, interaction: discord.Interaction, role: str):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        member = interaction.user
+        if not isinstance(member, discord.Member):
+            await _reply(interaction, "Could not resolve member.")
+            return
+
+        try:
+            option_id = int(str(role).strip())
+        except (TypeError, ValueError):
+            await _reply(
+                interaction,
+                "Pick a self-assignable role from the autocomplete list.",
+            )
+            return
+
+        try:
+            option = await asyncio.to_thread(db.get_selfrole_option, option_id, guild.id)
+        except Exception:
+            logger.exception("Failed to load self-role option %s for guild %s", option_id, guild.id)
+            await _reply(interaction, "Failed to load that role option.")
+            return
+
+        if option is None or option.guild_id != guild.id:
+            await _reply(interaction, "That role is not available for self-assignment.")
+            return
+
+        try:
+            menu = await asyncio.to_thread(db.get_selfrole_menu, option.menu_id, guild.id)
+        except Exception:
+            logger.exception("Failed to load self-role menu %s for guild %s", option.menu_id, guild.id)
+            await _reply(interaction, "Failed to load that role option.")
+            return
+
+        if menu is None or menu.guild_id != guild.id:
+            await _reply(interaction, "That role is not available for self-assignment.")
+            return
+
+        me = guild.me
+        if me is None:
+            await _reply(interaction, "Bot member not cached.")
+            return
+
+        permissions = getattr(me, "guild_permissions", None)
+        if not getattr(permissions, "manage_roles", False):
+            await _reply(interaction, "I lack **Manage Roles** permission.")
+            return
+
+        if getattr(me, "top_role", None) is None:
+            await _reply(interaction, "Could not determine the bot's top role.")
+            return
+
+        try:
+            all_options = await asyncio.to_thread(db.list_selfrole_options, menu.menu_id, guild.id)
+            options = [opt for opt in all_options if opt is not None]
+            to_add, to_remove, skipped_labels = _compute_role_diff(
+                member, guild, me, menu, options, {option.option_id}
+            )
+            await self._apply_and_reply_role_diff(
+                interaction, guild, member, to_add, to_remove, skipped_labels
+            )
+        except Exception:
+            logger.exception("Self-role /iam failed for guild %s", guild.id)
+            try:
+                await _reply(interaction, "An error occurred while updating roles.")
+            except Exception:
+                logger.exception("Failed to send /iam error reply for guild %s", guild.id)
 
     # --- PANEL COMMANDS ---
 
@@ -1163,7 +1330,7 @@ class SelfRolesCog(commands.Cog):
 
     @menu_group.command(
         name="add",
-        description="Add a dropdown menu to a panel.",
+        description="Add a dropdown or button menu to a panel.",
     )
     @modules_runtime.require_module(SELFROLES_MODULE_ID)
     @_admin_required
@@ -1174,8 +1341,9 @@ class SelfRolesCog(commands.Cog):
         mode="Selection mode: toggle (multi) or single (exclusive).",
         min_values="Minimum selections (default 0).",
         max_values="Maximum selections (default: all for toggle, 1 for single).",
+        display="How roles are shown: dropdown or buttons (default: dropdown).",
     )
-    @app_commands.choices(mode=MENU_MODE_CHOICES)
+    @app_commands.choices(mode=MENU_MODE_CHOICES, display=MENU_DISPLAY_CHOICES)
     async def menu_add(
         self,
         interaction: discord.Interaction,
@@ -1185,6 +1353,7 @@ class SelfRolesCog(commands.Cog):
         mode: str = "toggle",
         min_values: int = 0,
         max_values: int = None,
+        display: str = "dropdown",
     ):
         guild = interaction.guild
         if guild is None:
@@ -1198,6 +1367,10 @@ class SelfRolesCog(commands.Cog):
 
         if len(name) > _MAX_NAME_LENGTH:
             await _reply(interaction, f"Name must be {_MAX_NAME_LENGTH} characters or fewer.")
+            return
+
+        if display not in ("dropdown", "buttons"):
+            await _reply(interaction, "display must be 'dropdown' or 'buttons'.")
             return
 
         if placeholder is not None:
@@ -1237,6 +1410,7 @@ class SelfRolesCog(commands.Cog):
                 mode,
                 min_values,
                 max_values,
+                display,
             )
         except ValueError as e:
             await _reply(interaction, str(e))
@@ -1257,7 +1431,7 @@ class SelfRolesCog(commands.Cog):
 
     @menu_group.command(
         name="edit",
-        description="Edit a menu's placeholder or selection mode.",
+        description="Edit a menu's placeholder, selection mode, or display.",
     )
     @modules_runtime.require_module(SELFROLES_MODULE_ID)
     @_admin_required
@@ -1267,8 +1441,9 @@ class SelfRolesCog(commands.Cog):
         mode="New selection mode.",
         min_values="New minimum selections.",
         max_values="New maximum selections.",
+        display="How roles are shown: dropdown or buttons (default: keep current).",
     )
-    @app_commands.choices(mode=MENU_MODE_CHOICES)
+    @app_commands.choices(mode=MENU_MODE_CHOICES, display=MENU_DISPLAY_CHOICES)
     async def menu_edit(
         self,
         interaction: discord.Interaction,
@@ -1277,6 +1452,7 @@ class SelfRolesCog(commands.Cog):
         mode: str = None,
         min_values: int = None,
         max_values: int = None,
+        display: str = None,
     ):
         guild = interaction.guild
         if guild is None:
@@ -1312,6 +1488,10 @@ class SelfRolesCog(commands.Cog):
             await _reply(interaction, "Minimum values cannot exceed maximum values.")
             return
 
+        if display is not None and display not in ("dropdown", "buttons"):
+            await _reply(interaction, "display must be 'dropdown' or 'buttons'.")
+            return
+
         try:
             menu = await asyncio.to_thread(
                 db.update_selfrole_menu_config,
@@ -1321,7 +1501,11 @@ class SelfRolesCog(commands.Cog):
                 mode=mode if mode is not None else db._UNSET,
                 min_values=min_values if min_values is not None else db._UNSET,
                 max_values=max_values if max_values is not None else db._UNSET,
+                display=display if display is not None else db._UNSET,
             )
+        except ValueError as e:
+            await _reply(interaction, str(e))
+            return
         except Exception:
             logger.exception("Failed to update menu for guild %s", guild.id)
             await _reply(interaction, "Failed to update menu.")

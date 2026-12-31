@@ -406,15 +406,15 @@ class TestSelfRolesRegistryAndTree(SelfRolesTestCase):
             "/selfrole option edit",
             "/selfrole option remove",
             "/selfrole option reorder",
+            "/iam",
         })
-        self.assertEqual(set(spec.admin_commands), set(spec.commands))
-        self.assertEqual(spec.member_commands, ())
+        self.assertEqual(set(spec.admin_commands), set(spec.commands) - {"/iam"})
+        self.assertEqual(spec.member_commands, ("/iam",))
 
         for command in spec.commands:
             description = spec.description_for(command)
             self.assertTrue(description, command)
             self.assertTrue(description.isascii(), command)
-            self.assertNotIn("button", description.lower(), command)
             self.assertNotIn("reaction", description.lower(), command)
 
         self.assertEqual(registry.PRESET_VERSION, 1)
@@ -514,7 +514,9 @@ class TestSelfRolesRegistryAndTree(SelfRolesTestCase):
 
         self.assertIn("**Self Roles**", admin_text)
         self.assertIn("/selfrole panel create", admin_text)
-        self.assertNotIn("**Self Roles**", member_text)
+        self.assertIn("/iam", admin_text)
+        self.assertIn("**Self Roles**", member_text)
+        self.assertIn("/iam", member_text)
         self.assertNotIn("/selfrole", member_text)
 
         for embed in admin_embeds + member_embeds:
@@ -577,6 +579,7 @@ class TestSelfRolesDatabase(SelfRolesTestCase):
                 "position",
                 "created_at",
                 "updated_at",
+                "display",
             ],
         )
         pk_columns = [row[1] for row in sorted(info, key=lambda item: item[5]) if row[5]]

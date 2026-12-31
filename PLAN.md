@@ -1,7 +1,7 @@
 # i-GENTIC — SaaS Roadmap & Execution Plan
 
-**Last updated:** 2026-12-31
-**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12, 13–16, 17, 18, 19, 20 implemented locally; PAWS deployment & live verification pending. Phase 20 (`community.welcome` + Pillow banner card, `Pillow>=12.3.0`) completed at `b19db9a` with **794 passed, 5 warnings, 62 subtests passed**; Milestone 2 (docs & registry hygiene) at `49d3bad` brings baseline to **795 passed, 5 warnings, 62 subtests passed**.
+**Last updated:** 2027-01-01
+**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12, 13–16, 17, 18, 19, 20, 21, 22, 23 implemented locally; PAWS deployment & live verification pending. Phase 20 (`community.welcome` + Pillow banner card, `Pillow>=12.3.0`) completed at `b19db9a` with **794 passed, 5 warnings, 62 subtests passed**; Milestone 2 (docs & registry hygiene) at `49d3bad` brings baseline to **795 passed, 5 warnings, 62 subtests passed**. Phase 21 (`community.auto_roles`, `653ec71`) and Phase 22 (`community.reaction_roles` Self Roles panels, `1c5a7db`) are in place; Phase 23 (self-role buttons + `/iam`) brings the full suite to **914 passed, 5 warnings, 88 subtests passed**.
 **Target:** Single-server study bot → public multi-server Discord SaaS.
 
 ---
@@ -695,6 +695,18 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 - **Live Discord preview verified:** `/welcome test event:welcome` renders and attaches the Pillow banner card correctly; real `on_member_join`/`on_member_remove` alt test optional if not yet run.
 - Tests: `tests/test_phase20_welcome.py` (48 tests, 9 card-rendering tests) covers registry/tree, DB isolation/rollback/close, commands, rendering anti-chaining, title no-backslash/no-mention, default embed fallback, `_UNSET` vs `""`, onboarding suppression note, guild-mismatch channel guard, listener safety, card PNG bytes/dimensions, avatar/icon failure fallback, long/Unicode names, missing `attach_files`, Pillow-absent guard, test defer + suppression notice.
 - Full suite: **794 passed, 5 warnings, 62 subtests passed** (after Phase 20); Milestone 2 (`49d3bad`) brings baseline to **795 passed, 5 warnings, 62 subtests passed**.
+
+---
+
+## 20.1 Phase 23 — Self-Role Buttons + `/iam` (implemented locally)
+
+**Status 2027-01-01**: code and offline tests in place; full suite passing (914 passed, 5 warnings, 88 subtests passed).
+
+- Registry: `community.reaction_roles` description/tagline updated; `/iam` added as the only member-facing command (`member_commands == ("/iam",)`); the 13 admin `/selfrole` leaves are unchanged. No new registry slot; presets unchanged. Self Roles help descriptions compacted so all-enabled `/help` stays within 3 embeds.
+- `db.py`: `guild_selfrole_menus.display TEXT NOT NULL DEFAULT 'dropdown'` appended as the last column; idempotent `PRAGMA table_info` + `ALTER TABLE` migration for legacy DBs; `SelfroleMenu.display`, `_validate_selfrole_display`, create/update CRUD updated; `list_guild_selfrole_options(guild_id)` returns configured options in menu/option order for `/iam` autocomplete.
+- `cogs/self_roles.py`: `/selfrole menu add|edit` accept `display: dropdown|buttons` (validated). Buttons render via `discord.ui.Button` in `ActionRow` (≤5 per row) with custom IDs `sr_btn:{panel_id}:{menu_id}:{option_id}`, chunked at 25 buttons per message (5 rows) for both Components V2 and classic views; mixed dropdown/button menus preserve order; labels truncate to 80 chars. Shared `_compute_role_diff`, `_apply_and_reply_role_diff`, and `_resolve_selfrole_runtime`; `on_interaction` routes `sr_sel:` and `sr_btn:`. Toggle mode toggles only the clicked option; single mode adds the selected role and removes assignable siblings. Managed roles, roles above the bot's top role, deleted roles, and failed API batches are skipped/reported; batch failures fall back per role.
+- `/iam`: member-facing slash command with autocomplete over existing guild self-role options (label/role-name filter, deduped by role, capped at 25, choice name `Label (@Role)`, value = `option_id`); rejects arbitrary role IDs, non-option values, and cross-guild options; reuses the same role-diff and batch-fallback logic; autocomplete and the command check are gated by `community.reaction_roles`.
+- Tests: `tests/test_phase23_self_role_buttons_iam.py` (43 tests, 26 subtests) covers registry/tree, `/iam` binding/checks/help, DB `display` default/update/validation/migration + `list_guild_selfrole_options` ordering/isolation, V2/classic button builders/chunking/mixed menus/truncation, button toggle/single/routing/rejections/skips/batch fallback/errors, `/iam` flows/autocomplete, and `menu add|edit` display validation. Updated `tests/test_phase22_self_roles.py` for `/iam` and the `display` column.
 
 ---
 

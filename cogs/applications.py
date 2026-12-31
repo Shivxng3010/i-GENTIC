@@ -1,9 +1,13 @@
-"""Community applications: form builder, questions, and persistent panels."""
+"""Community applications: form builder, questions, panels, and submissions."""
 
 import asyncio
+import datetime
 import functools
 import logging
 import re
+import time
+import uuid
+from dataclasses import dataclass
 from typing import Literal, Optional
 
 import discord
@@ -31,6 +35,43 @@ CHOICE_MIN_OPTIONS = db.APPLICATION_CHOICE_MIN_OPTIONS
 CHOICE_MAX_OPTIONS = db.APPLICATION_CHOICE_MAX_OPTIONS
 MIN_ACCOUNT_DAYS_MAX = 3650
 COOLDOWN_HOURS_MAX = 8760
+DIRECT_MODAL_MAX_QUESTIONS = 5
+DIRECT_MODAL_PROMPT_MAX_LENGTH = 45
+MODAL_TITLE_MAX_LENGTH = 45
+MODAL_LABEL_MAX_LENGTH = 45
+MODAL_PLACEHOLDER_MAX_LENGTH = 100
+MODAL_INPUT_MAX_LENGTH = 4000
+WIZARD_DRAFT_TIMEOUT_SECONDS = 900
+WIZARD_TEXT_BATCH_SIZE = 5
+WIZARD_ANSWER_PREVIEW_LENGTH = 80
+WIZARD_SELECT_PLACEHOLDER = "Choose an option"
+WIZARD_STEP_FOOTER = "Expires in 15 minutes. Use Back or Cancel anytime."
+WIZARD_REVIEW_FOOTER = "Review your answers before submitting."
+SELECT_OPTION_MAX_LENGTH = 100
+STEP_ANSWER = "app_wiz:answer"
+STEP_SKIP = "app_wiz:skip"
+STEP_YES = "app_wiz:yes"
+STEP_NO = "app_wiz:no"
+STEP_SELECT = "app_wiz:select"
+STEP_CONTINUE = "app_wiz:continue"
+STEP_BACK = "app_wiz:back"
+STEP_CANCEL = "app_wiz:cancel"
+STEP_SUBMIT = "app_wiz:submit"
+
+TICKETS_MODULE_ID = "community.tickets"
+REVIEW_ACCEPT_PREFIX = "app_rev:accept:"
+REVIEW_DENY_PREFIX = "app_rev:deny:"
+REVIEW_HOLD_PREFIX = "app_rev:hold:"
+REVIEW_INTERVIEW_PREFIX = "app_rev:interview:"
+REVIEW_REASON_MAX_LENGTH = 500
+REVIEW_OPEN_STATUSES = ("pending", "hold")
+REVIEW_STATUS_META = {
+    "pending": ("Pending", discord.Color.blurple()),
+    "hold": ("On Hold", discord.Color.gold()),
+    "accepted": ("Accepted", discord.Color.green()),
+    "denied": ("Denied", discord.Color.red()),
+    "withdrawn": ("Withdrawn", discord.Color.light_grey()),
+}
 
 
 def _has_permission(user, permission):
@@ -116,6 +157,154 @@ def _clean_emoji_text(value):
         raise ValueError("invalid emoji")
 
     return text
+
+
+def _get_guild_role(guild, role_id):
+    if guild is None or role_id is None:
+        return None
+
+    getter = getattr(guild, "get_role", None)
+
+    if callable(getter):
+        role = getter(role_id)
+
+        if role is not None:
+            return role
+
+    roles = getattr(guild, "roles", None)
+
+    if isinstance(roles, dict):
+        return roles.get(role_id)
+
+    if roles:
+        for role in roles:
+            if getattr(role, "id", None) == role_id:
+                return role
+
+    return None
+
+
+def _as_utc(value):
+    if not isinstance(value, datetime.datetime):
+        return None
+
+    if value.tzinfo is None:
+        return value.replace(tzinfo=datetime.timezone.utc)
+
+    return value.astimezone(datetime.timezone.utc)
+
+
+def _parse_application_datetime(value):
+    if value is None:
+        return None
+
+    if isinstance(value, datetime.datetime):
+        return _as_utc(value)
+
+    text = str(value).strip()
+
+    if not text:
+        return None
+
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+
+    return _as_utc(parsed)
+
+
+def _format_duration(delta):
+    total_seconds = max(1, int(delta.total_seconds()))
+    days, remainder = divmod(total_seconds, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    parts = []
+
+    if days:
+        parts.append(f"{days} day{'s' if days != 1 else ''}")
+
+    if hours:
+        parts.append(f"{hours} hour{'s' if hours != 1 else ''}")
+
+    if minutes and not days:
+        parts.append(f"{minutes} minute{'s' if minutes != 1 else ''}")
+
+    if not parts:
+        parts.append(f"{seconds} second{'s' if seconds != 1 else ''}")
+
+    return ", ".join(parts[:2])
+
+
+def _clamp_question_max_length(value):
+    if value is None:
+        return MODAL_INPUT_MAX_LENGTH
+
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return MODAL_INPUT_MAX_LENGTH
+
+    return max(1, min(MODAL_INPUT_MAX_LENGTH, number))
+
+
+def _clamp_modal_label(value, fallback="Question"):
+    text = " ".join(str(value or "").split())
+
+    if not text:
+        text = str(fallback or "Question")
+
+    return text[:MODAL_LABEL_MAX_LENGTH]
+
+
+def _clamp_placeholder(value):
+    text = str(value).strip() if value is not None else ""
+
+    if not text:
+        return None
+
+    return text[:MODAL_PLACEHOLDER_MAX_LENGTH]
+
+
+def _trim_text_to_budget(text, limit):
+    text = str(text or "")
+
+    if limit <= 3:
+        return text[: max(0, limit)]
+
+    if len(text) <= limit:
+        return text
+
+    return text[: limit - 3].rstrip() + "..."
+
+
+def _selected_values(interaction, select):
+    data = getattr(interaction, "data", None)
+
+    if isinstance(data, dict):
+        values = data.get("values")
+
+        if values:
+            return [str(value) for value in values]
+
+    values = getattr(select, "values", None) if select is not None else None
+    return [str(value) for value in (values or [])]
+
+
+def _disable_view_items(view):
+    for child in getattr(view, "children", ()):
+        try:
+            child.disabled = True
+        except Exception:
+            pass
+
+    try:
+        view.stop()
+    except Exception:
+        pass
 
 
 def _get_guild_channel(guild, channel_id):
@@ -276,6 +465,2224 @@ def _build_application_panel_view(form, *, bot=None):
     )
 
 
+_APPLICATION_DRAFTS_FALLBACK = {}
+
+
+def _draft_store(bot):
+    if bot is None:
+        return _APPLICATION_DRAFTS_FALLBACK
+
+    return _view_cache(bot, "_application_drafts")
+
+
+def _cleanup_expired_drafts(store, now=None):
+    current_time = time.monotonic() if now is None else now
+    expired_keys = [
+        key
+        for key, draft in list(store.items())
+        if current_time >= draft.expires_at
+    ]
+
+    for key in expired_keys:
+        store.pop(key, None)
+
+
+def _draft_key(guild_id, form_id, user_id):
+    return (int(guild_id), int(form_id), int(user_id))
+
+
+def _remove_draft(bot, draft):
+    store = _draft_store(bot)
+    key = _draft_key(draft.guild_id, draft.form_id, draft.applicant_id)
+    current = store.get(key)
+
+    if current is not None and current.draft_id == draft.draft_id:
+        store.pop(key, None)
+
+
+@dataclass
+class _ApplicationDraft:
+    draft_id: str
+    guild_id: int
+    form_id: int
+    applicant_id: int
+    form_slug: str
+    form_title: str
+    questions: tuple
+    steps: tuple
+    answers: dict
+    step_index: int
+    review_page: int
+    expires_at: float
+    created_at: float
+
+
+def _user_has_role(guild, user, role_id):
+    if user is None or role_id is None:
+        return False
+
+    roles = getattr(user, "roles", None)
+
+    if roles is None and guild is not None:
+        get_member = getattr(guild, "get_member", None)
+        user_id = getattr(user, "id", None)
+
+        if callable(get_member) and user_id is not None:
+            member = get_member(user_id)
+            roles = (
+                getattr(member, "roles", None) if member is not None else None
+            )
+
+    for role in roles or ():
+        if getattr(role, "id", None) == role_id or role == role_id:
+            return True
+
+    return False
+
+
+async def _check_application_eligibility(guild, user, form_id, *, now=None):
+    """Return (form, questions, error_text); caller checks module enabled."""
+    form = await asyncio.to_thread(db.get_application_form, form_id)
+
+    if form is None or form.guild_id != guild.id:
+        return (
+            None,
+            (),
+            "❌ This application form is no longer available. Ask an "
+            "admin to refresh the panel.",
+        )
+
+    if not form.is_open:
+        return (
+            form,
+            (),
+            f"❌ Applications for **{form.title}** are currently closed.",
+        )
+
+    questions = await asyncio.to_thread(
+        db.list_application_questions, form.form_id
+    )
+
+    if not questions:
+        return (
+            form,
+            (),
+            f"❌ **{form.title}** has no questions configured yet. Ask an "
+            "admin to add questions first.",
+        )
+
+    if form.required_role_id:
+        role = _get_guild_role(guild, form.required_role_id)
+
+        if role is None:
+            return (
+                form,
+                (),
+                "❌ This form requires a role that no longer exists. Ask an "
+                "admin to update the form configuration.",
+            )
+
+        if not _user_has_role(guild, user, form.required_role_id):
+            role_name = getattr(role, "name", "required role")
+            return (
+                form,
+                (),
+                f"❌ You need the **{role_name}** role to apply for "
+                f"**{form.title}**.",
+            )
+
+    now_utc = _as_utc(now) or datetime.datetime.now(datetime.timezone.utc)
+    min_days = int(form.min_account_days or 0)
+
+    if min_days > 0:
+        created_at = _as_utc(getattr(user, "created_at", None))
+
+        if created_at is None:
+            return (
+                form,
+                (),
+                "❌ I could not verify your Discord account age right now. "
+                "Please try again later.",
+            )
+
+        required_age = datetime.timedelta(days=min_days)
+        account_age = now_utc - created_at
+
+        if account_age < required_age:
+            remaining = required_age - account_age
+            eligible_ts = int((created_at + required_age).timestamp())
+            return (
+                form,
+                (),
+                f"❌ Your Discord account must be at least **{min_days} "
+                f"day(s)** old to apply for **{form.title}**. Please wait "
+                f"**{_format_duration(remaining)}** (eligible "
+                f"<t:{eligible_ts}:R>).",
+            )
+
+    active = await asyncio.to_thread(
+        db.get_active_submission, guild.id, form.form_id, user.id
+    )
+
+    if active is not None:
+        return (
+            form,
+            (),
+            f"❌ You already have an active submission "
+            f"(**#{active.submission_id}**, status: **{active.status}**) "
+            f"for **{form.title}**.",
+        )
+
+    cooldown_hours = int(form.cooldown_hours or 0)
+
+    if cooldown_hours > 0:
+        latest = await asyncio.to_thread(
+            db.get_latest_submission, guild.id, form.form_id, user.id
+        )
+
+        if latest is not None and latest.status in (
+            "accepted",
+            "denied",
+            "withdrawn",
+        ):
+            reference_ts = _parse_application_datetime(
+                latest.reviewed_at or latest.created_at
+            )
+
+            if reference_ts is not None:
+                cooldown_end = reference_ts + datetime.timedelta(
+                    hours=cooldown_hours
+                )
+
+                if now_utc < cooldown_end:
+                    remaining = cooldown_end - now_utc
+                    end_ts = int(cooldown_end.timestamp())
+                    return (
+                        form,
+                        (),
+                        f"⏳ You are on cooldown for **{form.title}** after "
+                        f"submission **#{latest.submission_id}** "
+                        f"({latest.status}). You can apply again in "
+                        f"**{_format_duration(remaining)}** "
+                        f"(<t:{end_ts}:R>).",
+                    )
+
+    return form, tuple(questions), None
+
+
+def _can_use_direct_modal(questions):
+    if not (1 <= len(questions) <= DIRECT_MODAL_MAX_QUESTIONS):
+        return False
+
+    for question in questions:
+        if question.field_type not in ("short", "paragraph"):
+            return False
+
+        prompt = str(question.prompt or "").strip()
+
+        if len(prompt) > DIRECT_MODAL_PROMPT_MAX_LENGTH or "\n" in prompt:
+            return False
+
+    return True
+
+
+def _build_wizard_steps(questions):
+    steps = []
+    text_batch = []
+
+    for question in questions:
+        if question.field_type in ("short", "paragraph"):
+            text_batch.append(question)
+
+            if len(text_batch) >= WIZARD_TEXT_BATCH_SIZE:
+                steps.append(tuple(text_batch))
+                text_batch = []
+        else:
+            if text_batch:
+                steps.append(tuple(text_batch))
+                text_batch = []
+
+            steps.append((question,))
+
+    if text_batch:
+        steps.append(tuple(text_batch))
+
+    return tuple(steps)
+
+
+def _create_application_draft(bot, guild_id, user_id, form, questions):
+    store = _draft_store(bot)
+    now_mono = time.monotonic()
+    _cleanup_expired_drafts(store, now_mono)
+    draft = _ApplicationDraft(
+        draft_id=uuid.uuid4().hex,
+        guild_id=int(guild_id),
+        form_id=int(form.form_id),
+        applicant_id=int(user_id),
+        form_slug=form.slug,
+        form_title=form.title,
+        questions=tuple(questions),
+        steps=_build_wizard_steps(questions),
+        answers={},
+        step_index=0,
+        review_page=0,
+        expires_at=now_mono + WIZARD_DRAFT_TIMEOUT_SECONDS,
+        created_at=now_mono,
+    )
+    store[_draft_key(guild_id, form.form_id, user_id)] = draft
+    return draft
+
+
+def _build_answer_rows(questions, answers_by_qid):
+    rows = []
+
+    for index, question in enumerate(questions, start=1):
+        raw_value = answers_by_qid.get(question.question_id)
+        cleaned = str(raw_value).strip() if raw_value is not None else ""
+        rows.append(
+            {
+                "question_id": question.question_id,
+                "question_snapshot": question.prompt,
+                "answer_text": cleaned or None,
+                "position": index,
+            }
+        )
+
+    return rows
+
+
+def _step_can_continue(draft):
+    if draft.step_index >= len(draft.steps):
+        return False
+
+    for question in draft.steps[draft.step_index]:
+        if question.is_required:
+            value = draft.answers.get(question.question_id)
+
+            if not value or not str(value).strip():
+                return False
+        elif question.question_id not in draft.answers:
+            return False
+
+    return True
+
+
+def _wizard_step_embed(draft):
+    step_questions = draft.steps[draft.step_index]
+    total_questions = len(draft.questions)
+
+    if len(step_questions) == 1:
+        progress = f"Question {step_questions[0].position} / {total_questions}"
+    else:
+        progress = (
+            f"Questions {step_questions[0].position}-"
+            f"{step_questions[-1].position} / {total_questions}"
+        )
+
+    title = _trim_text_to_budget(
+        f"{draft.form_title} - Step {draft.step_index + 1}/{len(draft.steps)}",
+        256,
+    )
+    overhead = len(title) + len(WIZARD_STEP_FOOTER) + 16
+    description_budget = min(
+        4096, max(256, APPLICATION_EMBED_TOTAL_BUDGET - overhead)
+    )
+    lines = [f"**{progress}**"]
+
+    for question in step_questions:
+        requirement = "Required" if question.is_required else "Optional"
+        lines.append(
+            f"\n**#{question.position}** ({requirement}) - {question.prompt}"
+        )
+
+        if question.question_id in draft.answers:
+            value = draft.answers[question.question_id]
+
+            if value:
+                preview = _trim_text_to_budget(
+                    discord.utils.escape_markdown(str(value)),
+                    WIZARD_ANSWER_PREVIEW_LENGTH,
+                )
+                lines.append(f"Current answer: {preview}")
+            else:
+                lines.append("Current answer: *Skipped*")
+        else:
+            lines.append("Current answer: *Not answered yet*")
+
+    first_type = step_questions[0].field_type
+
+    if first_type in ("short", "paragraph"):
+        lines.append(
+            "\nClick **Answer** below to open the modal for this step."
+        )
+    elif first_type == "yes_no":
+        lines.append("\nChoose **Yes** or **No** below.")
+    else:
+        lines.append("\nSelect an option from the dropdown below.")
+
+    description = _trim_text_to_budget("\n".join(lines), description_budget)
+    embed = discord.Embed(
+        title=title,
+        description=description,
+        color=discord.Color.blurple(),
+    )
+    embed.set_footer(text=WIZARD_STEP_FOOTER)
+    return embed
+
+
+def _wizard_review_embeds(draft):
+    title = _trim_text_to_budget(
+        f"Review Application - {draft.form_title}", 256
+    )
+    footer_reserve = len(f"{WIZARD_REVIEW_FOOTER} | Page 9999/9999")
+    overhead = len(title) + footer_reserve + 16
+    description_budget = min(
+        4096, max(256, APPLICATION_EMBED_TOTAL_BUDGET - overhead)
+    )
+    blocks = []
+
+    for question in draft.questions:
+        requirement = "required" if question.is_required else "optional"
+        raw_answer = draft.answers.get(question.question_id)
+
+        if raw_answer:
+            rendered = discord.utils.escape_markdown(str(raw_answer))
+            max_answer_chars = min(600, max(120, description_budget - 120))
+            rendered = _trim_text_to_budget(rendered, max_answer_chars)
+        elif question.question_id in draft.answers:
+            rendered = "*Skipped*"
+        else:
+            rendered = "*Not answered*"
+
+        prompt = _trim_text_to_budget(
+            discord.utils.escape_markdown(str(question.prompt)),
+            min(300, max(80, description_budget - 80)),
+        )
+        block = (
+            f"**#{question.position}.** {prompt} *({requirement})*\n"
+            f"> {rendered}"
+        )
+        blocks.append(_trim_text_to_budget(block, description_budget))
+
+    pages = []
+    current = []
+    current_length = 0
+
+    for block in blocks:
+        extra = len(block) + (2 if current else 0)
+
+        if current and current_length + extra > description_budget:
+            pages.append("\n\n".join(current))
+            current = []
+            current_length = 0
+            extra = len(block)
+
+        current.append(block)
+        current_length += extra
+
+    if current:
+        pages.append("\n\n".join(current))
+
+    if not pages:
+        pages.append("No answers recorded.")
+
+    embeds = []
+    total = len(pages)
+
+    for index, description in enumerate(pages, start=1):
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=discord.Color.green(),
+        )
+        footer_text = (
+            WIZARD_REVIEW_FOOTER
+            if total == 1
+            else f"{WIZARD_REVIEW_FOOTER} | Page {index}/{total}"
+        )
+        embed.set_footer(text=footer_text)
+        embeds.append(embed)
+
+    return embeds
+
+
+async def _update_wizard_message(
+    interaction,
+    *,
+    content=None,
+    embed=None,
+    view=None,
+    fallback_message=None,
+):
+    response = getattr(interaction, "response", None)
+    is_done = response.is_done() if response is not None else True
+    edit_message = getattr(response, "edit_message", None)
+
+    if not is_done and callable(edit_message):
+        try:
+            await edit_message(content=content, embed=embed, view=view)
+            return
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+    if fallback_message is not None:
+        editor = getattr(fallback_message, "edit", None)
+
+        if callable(editor):
+            try:
+                await editor(content=content, embed=embed, view=view)
+
+                if response is not None and not response.is_done():
+                    await response.defer()
+
+                return
+            except (
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException,
+                AttributeError,
+            ):
+                pass
+
+    await _reply(interaction, content, embed=embed, view=view)
+
+
+class ApplicationDirectModal(discord.ui.Modal):
+    """One-shot modal for 1-5 short/paragraph questions with <=45-char prompts."""
+
+    def __init__(self, form, questions, *, bot=None):
+        super().__init__(
+            title=_trim_text_to_budget(
+                form.title or "Application", MODAL_TITLE_MAX_LENGTH
+            )
+        )
+        self.form_id = int(form.form_id)
+        self.form_slug = form.slug
+        self.form_title = form.title
+        self.questions = tuple(questions)
+        self.bot = bot
+        self._inputs = {}
+
+        for question in self.questions:
+            style = (
+                discord.TextStyle.paragraph
+                if question.field_type == "paragraph"
+                else discord.TextStyle.short
+            )
+            input_kwargs = {
+                "label": _clamp_modal_label(
+                    question.prompt,
+                    fallback=f"Question {question.position}",
+                ),
+                "style": style,
+                "required": bool(question.is_required),
+                "max_length": _clamp_question_max_length(question.max_length),
+            }
+            placeholder = _clamp_placeholder(question.placeholder)
+
+            if placeholder is not None:
+                input_kwargs["placeholder"] = placeholder
+
+            field = discord.ui.TextInput(**input_kwargs)
+            self._inputs[question.question_id] = field
+            self.add_item(field)
+
+    async def on_submit(self, interaction):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction,
+                "❌ Applications can only be submitted inside a server.",
+            )
+            return
+
+        if not modules_runtime.is_module_enabled(
+            guild.id, APPLICATION_MODULE_ID
+        ):
+            await modules_runtime.send_module_disabled(
+                interaction, APPLICATION_MODULE_ID
+            )
+            return
+
+        form, _current_questions, error = await _check_application_eligibility(
+            guild, interaction.user, self.form_id
+        )
+
+        if error is not None:
+            await _reply(interaction, error)
+            return
+
+        answers_by_qid = {}
+
+        for question in self.questions:
+            field = self._inputs[question.question_id]
+            value = str(getattr(field, "value", "") or "").strip()
+
+            if question.is_required and not value:
+                await _reply(
+                    interaction,
+                    f"❌ Question #{question.position} is required. Please "
+                    "click **Apply** again and provide an answer.",
+                )
+                return
+
+            answers_by_qid[question.question_id] = value or None
+
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
+
+        try:
+            submission = await asyncio.to_thread(
+                db.create_submission_with_answers,
+                form.form_id,
+                guild.id,
+                interaction.user.id,
+                _build_answer_rows(self.questions, answers_by_qid),
+            )
+        except ValueError as err:
+            await _reply(
+                interaction,
+                f"❌ Could not submit your application: {err}.",
+            )
+            return
+
+        answers = await asyncio.to_thread(
+            db.list_submission_answers, submission.submission_id
+        )
+        posted, review_warning = await _post_application_review_card(
+            guild,
+            self.bot or getattr(interaction, "client", None),
+            submission,
+            form,
+            answers,
+            applicant=interaction.user,
+        )
+        text = (
+            f"✅ Application submitted! Your submission ID is "
+            f"**#{submission.submission_id}** for **{form.title}** "
+            f"(`{form.slug}`). Use `/application status` to track it."
+        )
+
+        if posted:
+            text += " Staff have been notified for review."
+        elif review_warning:
+            text += f" (Note: {review_warning})"
+
+        await _reply(interaction, text)
+
+    async def on_error(self, interaction, error):
+        logger.error(
+            "Direct application modal failed: %s", type(error).__name__
+        )
+        await _reply(
+            interaction,
+            "❌ Something went wrong while submitting your application. "
+            "Please try again.",
+        )
+
+
+class ApplicationWizardBatchModal(discord.ui.Modal):
+    """Chained modal for up to 5 consecutive short/paragraph wizard questions."""
+
+    def __init__(self, draft, *, bot=None, origin_message=None):
+        super().__init__(
+            title=_trim_text_to_budget(
+                f"Step {draft.step_index + 1}/{len(draft.steps)} - "
+                f"{draft.form_title}",
+                MODAL_TITLE_MAX_LENGTH,
+            )
+        )
+        self.draft_id = draft.draft_id
+        self.guild_id = draft.guild_id
+        self.form_id = draft.form_id
+        self.applicant_id = draft.applicant_id
+        self.step_questions = tuple(draft.steps[draft.step_index])
+        self.bot = bot
+        self.origin_message = origin_message
+        self._inputs = {}
+
+        for question in self.step_questions:
+            max_length = _clamp_question_max_length(question.max_length)
+            style = (
+                discord.TextStyle.paragraph
+                if question.field_type == "paragraph"
+                else discord.TextStyle.short
+            )
+            input_kwargs = {
+                "label": _clamp_modal_label(
+                    f"#{question.position} {question.prompt}",
+                    fallback=f"Question {question.position}",
+                ),
+                "style": style,
+                "required": bool(question.is_required),
+                "max_length": max_length,
+            }
+            placeholder = _clamp_placeholder(question.placeholder)
+
+            if placeholder is not None:
+                input_kwargs["placeholder"] = placeholder
+
+            existing = draft.answers.get(question.question_id)
+
+            if existing:
+                input_kwargs["default"] = str(existing)[:max_length]
+
+            field = discord.ui.TextInput(**input_kwargs)
+            self._inputs[question.question_id] = field
+            self.add_item(field)
+
+    async def on_submit(self, interaction):
+        store = _draft_store(self.bot)
+        key = _draft_key(self.guild_id, self.form_id, self.applicant_id)
+        draft = store.get(key)
+
+        if (
+            draft is None
+            or draft.draft_id != self.draft_id
+            or time.monotonic() >= draft.expires_at
+        ):
+            if draft is not None and draft.draft_id == self.draft_id:
+                store.pop(key, None)
+
+            await _reply(
+                interaction,
+                "❌ This application draft has expired or was replaced. "
+                "Click **Apply** on the panel to start again.",
+            )
+            return
+
+        pending_updates = {}
+
+        for question in self.step_questions:
+            field = self._inputs[question.question_id]
+            value = str(getattr(field, "value", "") or "").strip()
+
+            if question.is_required and not value:
+                await _reply(
+                    interaction,
+                    f"❌ Question #{question.position} is required. Please "
+                    "click **Answer** again and provide an answer.",
+                )
+                return
+
+            pending_updates[question.question_id] = value or None
+
+        draft.answers.update(pending_updates)
+        draft.step_index += 1
+
+        if draft.step_index >= len(draft.steps):
+            draft.review_page = 0
+            embeds = _wizard_review_embeds(draft)
+            embed = embeds[draft.review_page]
+            review_page_count = len(embeds)
+        else:
+            embed = _wizard_step_embed(draft)
+            review_page_count = 1
+
+        view = ApplicationWizardView(
+            draft, bot=self.bot, review_page_count=review_page_count
+        )
+        await _update_wizard_message(
+            interaction,
+            content=None,
+            embed=embed,
+            view=view,
+            fallback_message=self.origin_message,
+        )
+
+    async def on_error(self, interaction, error):
+        logger.error(
+            "Wizard modal step failed: %s", type(error).__name__
+        )
+        await _reply(
+            interaction,
+            "❌ Something went wrong while saving that step. Please try "
+            "again.",
+        )
+
+
+class ApplicationWizardView(discord.ui.View):
+    """Ephemeral multi-step application wizard with 15-minute draft timeout."""
+
+    def __init__(self, draft, *, bot=None, review_page_count=1):
+        super().__init__(timeout=WIZARD_DRAFT_TIMEOUT_SECONDS)
+        self.draft_id = draft.draft_id
+        self.guild_id = draft.guild_id
+        self.form_id = draft.form_id
+        self.applicant_id = draft.applicant_id
+        self.bot = bot
+        self._choice_map = {}
+
+        if draft.step_index >= len(draft.steps):
+            submit_btn = discord.ui.Button(
+                label="Submit Application",
+                style=discord.ButtonStyle.success,
+                custom_id=STEP_SUBMIT,
+                row=0,
+            )
+            submit_btn.callback = self._on_submit
+            self.add_item(submit_btn)
+
+            back_btn = discord.ui.Button(
+                label="Back",
+                style=discord.ButtonStyle.secondary,
+                custom_id=STEP_BACK,
+                row=0,
+            )
+            back_btn.callback = self._on_back
+            self.add_item(back_btn)
+
+            cancel_btn = discord.ui.Button(
+                label="Cancel",
+                style=discord.ButtonStyle.danger,
+                custom_id=STEP_CANCEL,
+                row=0,
+            )
+            cancel_btn.callback = self._on_cancel
+            self.add_item(cancel_btn)
+
+            if review_page_count > 1:
+                prev_btn = discord.ui.Button(
+                    label="Prev Page",
+                    style=discord.ButtonStyle.secondary,
+                    custom_id="app_wiz:prev",
+                    disabled=draft.review_page <= 0,
+                    row=1,
+                )
+                prev_btn.callback = self._on_review_prev
+                self.add_item(prev_btn)
+
+                next_btn = discord.ui.Button(
+                    label="Next Page",
+                    style=discord.ButtonStyle.secondary,
+                    custom_id="app_wiz:next",
+                    disabled=draft.review_page >= review_page_count - 1,
+                    row=1,
+                )
+                next_btn.callback = self._on_review_next
+                self.add_item(next_btn)
+
+            return
+
+        step_questions = draft.steps[draft.step_index]
+        first_type = step_questions[0].field_type
+        nav_row = 1
+
+        if first_type in ("short", "paragraph"):
+            answer_btn = discord.ui.Button(
+                label="Answer",
+                style=discord.ButtonStyle.primary,
+                custom_id=STEP_ANSWER,
+                row=0,
+            )
+            answer_btn.callback = self._on_answer
+            self.add_item(answer_btn)
+
+            if all(not question.is_required for question in step_questions):
+                skip_btn = discord.ui.Button(
+                    label="Skip",
+                    style=discord.ButtonStyle.secondary,
+                    custom_id=STEP_SKIP,
+                    row=0,
+                )
+                skip_btn.callback = self._on_skip
+                self.add_item(skip_btn)
+        elif first_type == "yes_no":
+            yes_btn = discord.ui.Button(
+                label="Yes",
+                style=discord.ButtonStyle.success,
+                custom_id=STEP_YES,
+                row=0,
+            )
+            yes_btn.callback = self._on_yes
+            self.add_item(yes_btn)
+
+            no_btn = discord.ui.Button(
+                label="No",
+                style=discord.ButtonStyle.danger,
+                custom_id=STEP_NO,
+                row=0,
+            )
+            no_btn.callback = self._on_no
+            self.add_item(no_btn)
+
+            if not step_questions[0].is_required:
+                skip_btn = discord.ui.Button(
+                    label="Skip",
+                    style=discord.ButtonStyle.secondary,
+                    custom_id=STEP_SKIP,
+                    row=0,
+                )
+                skip_btn.callback = self._on_skip
+                self.add_item(skip_btn)
+        else:
+            question = step_questions[0]
+            select_options = []
+            used_values = set()
+
+            for index, raw_option in enumerate(question.options[:25]):
+                label = (
+                    str(raw_option)[:SELECT_OPTION_MAX_LENGTH]
+                    or f"Option {index + 1}"
+                )
+                value = str(raw_option)[:SELECT_OPTION_MAX_LENGTH] or str(
+                    index + 1
+                )
+
+                if value in used_values:
+                    suffix = f"-{index + 1}"
+                    value = (
+                        value[: SELECT_OPTION_MAX_LENGTH - len(suffix)]
+                        + suffix
+                    )
+
+                used_values.add(value)
+                self._choice_map[value] = str(raw_option)
+                select_options.append(
+                    discord.SelectOption(
+                        label=label,
+                        value=value,
+                        default=(
+                            draft.answers.get(question.question_id)
+                            == str(raw_option)
+                        ),
+                    )
+                )
+
+            select = discord.ui.Select(
+                placeholder=WIZARD_SELECT_PLACEHOLDER,
+                min_values=1,
+                max_values=1,
+                options=select_options,
+                custom_id=STEP_SELECT,
+                row=0,
+            )
+            self._choice_select = select
+            select.callback = self._on_select
+            self.add_item(select)
+
+            if not question.is_required:
+                skip_btn = discord.ui.Button(
+                    label="Skip",
+                    style=discord.ButtonStyle.secondary,
+                    custom_id=STEP_SKIP,
+                    row=1,
+                )
+                skip_btn.callback = self._on_skip
+                self.add_item(skip_btn)
+
+        back_btn = discord.ui.Button(
+            label="Back",
+            style=discord.ButtonStyle.secondary,
+            custom_id=STEP_BACK,
+            disabled=draft.step_index <= 0,
+            row=nav_row,
+        )
+        back_btn.callback = self._on_back
+        self.add_item(back_btn)
+
+        if _step_can_continue(draft):
+            continue_btn = discord.ui.Button(
+                label="Continue",
+                style=discord.ButtonStyle.success,
+                custom_id=STEP_CONTINUE,
+                row=nav_row,
+            )
+            continue_btn.callback = self._on_continue
+            self.add_item(continue_btn)
+
+        cancel_btn = discord.ui.Button(
+            label="Cancel",
+            style=discord.ButtonStyle.danger,
+            custom_id=STEP_CANCEL,
+            row=nav_row,
+        )
+        cancel_btn.callback = self._on_cancel
+        self.add_item(cancel_btn)
+
+    async def interaction_check(self, interaction):
+        user_id = getattr(getattr(interaction, "user", None), "id", None)
+
+        if user_id != self.applicant_id:
+            await _reply(
+                interaction,
+                "❌ Only the member who started this application can use "
+                "these controls.",
+            )
+            return False
+
+        return True
+
+    async def on_timeout(self):
+        store = _draft_store(self.bot)
+        key = _draft_key(self.guild_id, self.form_id, self.applicant_id)
+        current = store.get(key)
+
+        if current is not None and current.draft_id == self.draft_id:
+            store.pop(key, None)
+
+        _disable_view_items(self)
+
+    async def _load_active_draft(self, interaction):
+        store = _draft_store(self.bot)
+        key = _draft_key(self.guild_id, self.form_id, self.applicant_id)
+        draft = store.get(key)
+
+        if (
+            draft is None
+            or draft.draft_id != self.draft_id
+            or time.monotonic() >= draft.expires_at
+        ):
+            if draft is not None and draft.draft_id == self.draft_id:
+                store.pop(key, None)
+
+            _disable_view_items(self)
+            await _reply(
+                interaction,
+                "❌ This application draft has expired or was replaced. "
+                "Click **Apply** on the panel to start again.",
+            )
+            return None
+
+        return draft
+
+    async def _render_current_state(self, interaction, draft):
+        if draft.step_index >= len(draft.steps):
+            embeds = _wizard_review_embeds(draft)
+            draft.review_page = max(
+                0, min(draft.review_page, len(embeds) - 1)
+            )
+            embed = embeds[draft.review_page]
+            review_page_count = len(embeds)
+        else:
+            embed = _wizard_step_embed(draft)
+            review_page_count = 1
+
+        view = ApplicationWizardView(
+            draft, bot=self.bot, review_page_count=review_page_count
+        )
+        await _update_wizard_message(
+            interaction,
+            content=None,
+            embed=embed,
+            view=view,
+            fallback_message=getattr(interaction, "message", None),
+        )
+
+    async def _on_answer(self, interaction):
+        draft = await self._load_active_draft(interaction)
+
+        if draft is None or draft.step_index >= len(draft.steps):
+            return
+
+        modal = ApplicationWizardBatchModal(
+            draft,
+            bot=self.bot,
+            origin_message=getattr(interaction, "message", None),
+        )
+        await interaction.response.send_modal(modal)
+
+    async def _on_yes(self, interaction):
+        await self._save_single_and_advance(interaction, "Yes")
+
+    async def _on_no(self, interaction):
+        await self._save_single_and_advance(interaction, "No")
+
+    async def _on_select(self, interaction):
+        draft = await self._load_active_draft(interaction)
+
+        if draft is None or draft.step_index >= len(draft.steps):
+            return
+
+        values = _selected_values(
+            interaction, getattr(self, "_choice_select", None)
+        )
+
+        if not values:
+            await _reply(interaction, "❌ Please select an option first.")
+            return
+
+        chosen = self._choice_map.get(values[0], values[0])
+        question = draft.steps[draft.step_index][0]
+        draft.answers[question.question_id] = chosen
+        draft.step_index += 1
+
+        if draft.step_index >= len(draft.steps):
+            draft.review_page = 0
+
+        await self._render_current_state(interaction, draft)
+
+    async def _save_single_and_advance(self, interaction, value):
+        draft = await self._load_active_draft(interaction)
+
+        if draft is None or draft.step_index >= len(draft.steps):
+            return
+
+        question = draft.steps[draft.step_index][0]
+        draft.answers[question.question_id] = value
+        draft.step_index += 1
+
+        if draft.step_index >= len(draft.steps):
+            draft.review_page = 0
+
+        await self._render_current_state(interaction, draft)
+
+    async def _on_skip(self, interaction):
+        draft = await self._load_active_draft(interaction)
+
+        if draft is None or draft.step_index >= len(draft.steps):
+            return
+
+        step_questions = draft.steps[draft.step_index]
+
+        if any(question.is_required for question in step_questions):
+            await _reply(
+                interaction,
+                "❌ This step has required questions and cannot be skipped.",
+            )
+            return
+
+        for question in step_questions:
+            draft.answers[question.question_id] = None
+
+        draft.step_index += 1
+
+        if draft.step_index >= len(draft.steps):
+            draft.review_page = 0
+
+        await self._render_current_state(interaction, draft)
+
+    async def _on_continue(self, interaction):
+        draft = await self._load_active_draft(interaction)
+
+        if draft is None or draft.step_index >= len(draft.steps):
+            return
+
+        if not _step_can_continue(draft):
+            await _reply(
+                interaction,
+                "❌ Please answer the required questions before continuing.",
+            )
+            return
+
+        draft.step_index += 1
+
+        if draft.step_index >= len(draft.steps):
+            draft.review_page = 0
+
+        await self._render_current_state(interaction, draft)
+
+    async def _on_back(self, interaction):
+        draft = await self._load_active_draft(interaction)
+
+        if draft is None:
+            return
+
+        if draft.step_index > 0:
+            draft.step_index -= 1
+
+        await self._render_current_state(interaction, draft)
+
+    async def _on_review_prev(self, interaction):
+        draft = await self._load_active_draft(interaction)
+
+        if draft is None:
+            return
+
+        draft.review_page = max(0, draft.review_page - 1)
+        await self._render_current_state(interaction, draft)
+
+    async def _on_review_next(self, interaction):
+        draft = await self._load_active_draft(interaction)
+
+        if draft is None:
+            return
+
+        draft.review_page += 1
+        await self._render_current_state(interaction, draft)
+
+    async def _on_cancel(self, interaction):
+        store = _draft_store(self.bot)
+        key = _draft_key(self.guild_id, self.form_id, self.applicant_id)
+        current = store.get(key)
+
+        if current is not None and current.draft_id == self.draft_id:
+            store.pop(key, None)
+
+        _disable_view_items(self)
+        await _update_wizard_message(
+            interaction,
+            content="Application cancelled. No submission was saved.",
+            embed=None,
+            view=self,
+            fallback_message=getattr(interaction, "message", None),
+        )
+
+    async def _on_submit(self, interaction):
+        draft = await self._load_active_draft(interaction)
+
+        if draft is None:
+            return
+
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction,
+                "❌ Applications can only be submitted inside a server.",
+            )
+            return
+
+        if not modules_runtime.is_module_enabled(
+            guild.id, APPLICATION_MODULE_ID
+        ):
+            await modules_runtime.send_module_disabled(
+                interaction, APPLICATION_MODULE_ID
+            )
+            return
+
+        form, _current_questions, error = await _check_application_eligibility(
+            guild, interaction.user, draft.form_id
+        )
+
+        if error is not None:
+            await _reply(interaction, error)
+            return
+
+        missing_step = None
+        missing_question = None
+
+        for step_index, step_questions in enumerate(draft.steps):
+            for question in step_questions:
+                if question.is_required:
+                    value = draft.answers.get(question.question_id)
+
+                    if not value or not str(value).strip():
+                        missing_step = step_index
+                        missing_question = question
+                        break
+
+            if missing_question is not None:
+                break
+
+        if missing_question is not None:
+            draft.step_index = missing_step
+            await self._render_current_state(interaction, draft)
+            await _reply(
+                interaction,
+                f"❌ Question #{missing_question.position} is required. "
+                "Please answer it before submitting.",
+            )
+            return
+
+        try:
+            submission = await asyncio.to_thread(
+                db.create_submission_with_answers,
+                form.form_id,
+                guild.id,
+                interaction.user.id,
+                _build_answer_rows(draft.questions, draft.answers),
+            )
+        except ValueError as err:
+            await _reply(
+                interaction,
+                f"❌ Could not submit your application: {err}.",
+            )
+            return
+
+        _remove_draft(self.bot, draft)
+        _disable_view_items(self)
+        embed = discord.Embed(
+            title="Application Submitted",
+            description=(
+                f"Your submission ID is **#{submission.submission_id}** for "
+                f"**{form.title}** (`{form.slug}`).\n\n"
+                "Use `/application status` to track it. Staff will review "
+                "your submission shortly."
+            ),
+            color=discord.Color.green(),
+        )
+        await _update_wizard_message(
+            interaction,
+            content=None,
+            embed=embed,
+            view=self,
+            fallback_message=getattr(interaction, "message", None),
+        )
+
+        answers = await asyncio.to_thread(
+            db.list_submission_answers, submission.submission_id
+        )
+        posted, review_warning = await _post_application_review_card(
+            guild,
+            self.bot or getattr(interaction, "client", None),
+            submission,
+            form,
+            answers,
+            applicant=interaction.user,
+        )
+
+        if not posted and review_warning:
+            await _reply(
+                interaction,
+                f"⚠️ Submission **#{submission.submission_id}** saved, but "
+                f"the staff review card could not be posted: {review_warning}",
+            )
+
+
+def _submission_list_embeds(submissions, forms_by_id):
+    lines = []
+
+    for sub in submissions:
+        form = forms_by_id.get(sub.form_id)
+
+        if form is not None:
+            slug = discord.utils.escape_markdown(str(form.slug))[:80]
+            title = discord.utils.escape_markdown(str(form.title))[:120]
+            form_label = f"**{title}** (`{slug}`)"
+        else:
+            form_label = f"Deleted form #{sub.form_id}"
+
+        line = (
+            f"• **#{sub.submission_id}** - {form_label} | "
+            f"Status: **{sub.status}**"
+        )
+        created_at = _parse_application_datetime(sub.created_at)
+
+        if created_at is not None:
+            line += f" | Submitted: <t:{int(created_at.timestamp())}:R>"
+
+        if sub.review_reason:
+            reason = _trim_text_to_budget(
+                discord.utils.escape_markdown(str(sub.review_reason)), 200
+            )
+            line += f" | Reason: {reason}"
+
+        if sub.interview_ticket_id:
+            line += f" | Interview ticket: `#{int(sub.interview_ticket_id)}`"
+
+        lines.append(line)
+
+    return _paginated_text_embed_pages(
+        "Your Applications",
+        "Your Applications (cont.)",
+        lines,
+    )
+
+
+def _is_reviewer(user, form, guild=None):
+    if _has_permission(user, "manage_guild"):
+        return True
+
+    if form is not None and form.reviewer_role_id:
+        return _user_has_role(guild, user, form.reviewer_role_id)
+
+    return False
+
+
+def _status_display(status):
+    return REVIEW_STATUS_META.get(
+        str(status or "").lower(),
+        (str(status or "unknown").title(), discord.Color.blurple()),
+    )
+
+
+def _build_review_embed(submission, form, answers, *, applicant=None):
+    status_label, color = _status_display(submission.status)
+
+    if form is not None:
+        title = _trim_text_to_budget(
+            f"Application #{submission.submission_id} - {form.title}", 256
+        )
+        form_line = (
+            f"**Form:** {discord.utils.escape_markdown(str(form.title))[:120]} "
+            f"(`{discord.utils.escape_markdown(str(form.slug))[:80]}`)"
+        )
+    else:
+        title = f"Application #{submission.submission_id} - Deleted Form"
+        form_line = f"**Form:** Deleted form #{submission.form_id}"
+
+    header_lines = [
+        form_line,
+        f"**Status:** {status_label}",
+        f"**Applicant:** <@{submission.applicant_id}> "
+        f"(`{submission.applicant_id}`)",
+    ]
+    created_at = _parse_application_datetime(submission.created_at)
+
+    if created_at is not None:
+        header_lines.append(
+            f"**Submitted:** <t:{int(created_at.timestamp())}:R>"
+        )
+
+    if applicant is not None:
+        acct_created = _as_utc(getattr(applicant, "created_at", None))
+
+        if acct_created is not None:
+            header_lines.append(
+                f"**Account Created:** <t:{int(acct_created.timestamp())}:R>"
+            )
+
+    decision_lines = []
+
+    if submission.reviewer_id:
+        decision_lines.append(f"**Reviewer:** <@{submission.reviewer_id}>")
+
+    reviewed_at = _parse_application_datetime(submission.reviewed_at)
+
+    if reviewed_at is not None:
+        decision_lines.append(
+            f"**Reviewed:** <t:{int(reviewed_at.timestamp())}:R>"
+        )
+
+    if submission.review_reason:
+        reason_text = _trim_text_to_budget(
+            discord.utils.escape_markdown(str(submission.review_reason)), 300
+        )
+        decision_lines.append(f"**Reason:** {reason_text}")
+
+    if submission.interview_ticket_id:
+        decision_lines.append(
+            f"**Interview Ticket:** `#{int(submission.interview_ticket_id)}`"
+        )
+
+    footer_text = f"Submission #{submission.submission_id}"
+    overhead = len(title) + len(footer_text) + 16
+    description_budget = min(
+        4096, max(400, APPLICATION_EMBED_TOTAL_BUDGET - overhead)
+    )
+    header_block = "\n".join(header_lines)
+    decision_block = (
+        "\n\n" + "\n".join(decision_lines) if decision_lines else ""
+    )
+    fixed_len = len(header_block) + len(decision_block) + 48
+    answers_budget = max(0, description_budget - fixed_len)
+    answer_blocks = []
+    used = 0
+    truncated = 0
+
+    for index, answer in enumerate(answers or (), start=1):
+        prompt = _trim_text_to_budget(
+            discord.utils.escape_markdown(
+                str(getattr(answer, "question_snapshot", "") or "Question")
+            ),
+            140,
+        )
+        raw_text = getattr(answer, "answer_text", None)
+
+        if raw_text and str(raw_text).strip():
+            rendered = _trim_text_to_budget(
+                discord.utils.escape_markdown(str(raw_text).strip()), 320
+            )
+        else:
+            rendered = "*Skipped*"
+
+        pos = int(getattr(answer, "position", index) or index)
+        block = f"**#{pos}.** {prompt}\n> {rendered}"
+        extra = len(block) + (2 if answer_blocks else 0)
+
+        if answers_budget <= 0 or used + extra > answers_budget:
+            truncated = len(answers) - (index - 1)
+            break
+
+        answer_blocks.append(block)
+        used += extra
+
+    if answer_blocks:
+        answers_section = "\n\n**Answers**\n" + "\n\n".join(answer_blocks)
+
+        if truncated:
+            answers_section += (
+                f"\n\n*...and {truncated} more answer(s) truncated.*"
+            )
+    elif truncated:
+        answers_section = (
+            f"\n\n**Answers**\n*{truncated} answer(s) omitted due to size "
+            "limit.*"
+        )
+    else:
+        answers_section = "\n\n**Answers**\n*No answers recorded.*"
+
+    description = _trim_text_to_budget(
+        header_block + decision_block + answers_section, description_budget
+    )
+    embed = discord.Embed(title=title, description=description, color=color)
+    embed.set_footer(text=footer_text)
+    return embed
+
+
+def _build_review_view(submission, *, bot=None):
+    return ApplicationReviewView(
+        submission.submission_id,
+        status=submission.status,
+        has_interview_ticket=bool(submission.interview_ticket_id),
+        bot=bot,
+    )
+
+
+def _install_application_review_view(bot, view, *, old_view=None):
+    if bot is None:
+        return view
+
+    cache = _view_cache(bot, "_application_review_views")
+    cache[view.submission_id] = view
+
+    if old_view is not None and old_view is not view:
+        try:
+            old_view.stop()
+        except Exception:
+            logger.debug(
+                "Could not stop previous application review view %s",
+                view.submission_id,
+            )
+
+    add_view = getattr(bot, "add_view", None)
+
+    if callable(add_view):
+        add_view(view)
+
+    return view
+
+
+def register_application_review_view(bot, submission, *, view=None):
+    if bot is None:
+        return None
+
+    cache = _view_cache(bot, "_application_review_views")
+    existing = cache.get(submission.submission_id)
+
+    if existing is not None:
+        return existing
+
+    if view is None:
+        view = _build_review_view(submission, bot=bot)
+
+    cache[submission.submission_id] = view
+    add_view = getattr(bot, "add_view", None)
+
+    if callable(add_view):
+        add_view(view)
+
+    return view
+
+
+def _stop_application_review_view(bot, submission_id):
+    if bot is None:
+        return
+
+    cache = getattr(bot, "_application_review_views", None)
+
+    if not isinstance(cache, dict):
+        return
+
+    view = cache.pop(submission_id, None)
+
+    if view is not None:
+        try:
+            view.stop()
+        except Exception:
+            logger.debug(
+                "Could not stop application review view %s", submission_id
+            )
+
+
+async def _fetch_guild_member(guild, user_id):
+    if guild is None or user_id is None:
+        return None
+
+    getter = getattr(guild, "get_member", None)
+
+    if callable(getter):
+        member = getter(user_id)
+
+        if member is not None:
+            return member
+
+    fetcher = getattr(guild, "fetch_member", None)
+
+    if callable(fetcher):
+        try:
+            return await fetcher(user_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+
+    return None
+
+
+async def _apply_accept_roles(guild, submission, form, *, reviewer_id=None):
+    if form is None:
+        return ["Form was deleted; no roles were changed."]
+
+    if not form.accept_role_id and not form.remove_role_id:
+        return []
+
+    member = await _fetch_guild_member(guild, submission.applicant_id)
+
+    if member is None:
+        return ["Applicant is no longer in the server; roles were skipped."]
+
+    audit_reason = (
+        f"Application #{submission.submission_id} accepted"
+        + (f" by {reviewer_id}" if reviewer_id else "")
+    )
+    notes = []
+
+    if form.accept_role_id:
+        accept_role = _get_guild_role(guild, form.accept_role_id)
+
+        if accept_role is None:
+            notes.append("Accept role no longer exists.")
+        elif _user_has_role(guild, member, form.accept_role_id):
+            notes.append(
+                f"Applicant already had **{getattr(accept_role, 'name', 'accept role')}**."
+            )
+        else:
+            try:
+                await member.add_roles(accept_role, reason=audit_reason)
+                notes.append(
+                    f"Granted **{getattr(accept_role, 'name', 'accept role')}**."
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                notes.append(
+                    f"Could not grant **{getattr(accept_role, 'name', 'accept role')}** "
+                    "(check bot permissions/role hierarchy)."
+                )
+
+    if (
+        form.remove_role_id
+        and form.remove_role_id != form.accept_role_id
+    ):
+        remove_role = _get_guild_role(guild, form.remove_role_id)
+
+        if remove_role is None:
+            notes.append("Remove role no longer exists.")
+        elif _user_has_role(guild, member, form.remove_role_id):
+            try:
+                await member.remove_roles(remove_role, reason=audit_reason)
+                notes.append(
+                    f"Removed **{getattr(remove_role, 'name', 'remove role')}**."
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                notes.append(
+                    f"Could not remove **{getattr(remove_role, 'name', 'remove role')}** "
+                    "(check bot permissions/role hierarchy)."
+                )
+
+    return notes
+
+
+async def _dm_applicant_decision(
+    bot, guild, submission, form, status, *, reason=None
+):
+    target = await _fetch_guild_member(guild, submission.applicant_id)
+
+    if target is None and bot is not None:
+        getter = getattr(bot, "get_user", None)
+
+        if callable(getter):
+            target = getter(submission.applicant_id)
+
+        if target is None:
+            fetcher = getattr(bot, "fetch_user", None)
+
+            if callable(fetcher):
+                try:
+                    target = await fetcher(submission.applicant_id)
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                ):
+                    target = None
+
+    sender = getattr(target, "send", None)
+
+    if not callable(sender):
+        return False
+
+    status_label, color = _status_display(status)
+    form_name = (
+        form.title if form is not None else f"Deleted form #{submission.form_id}"
+    )
+    guild_name = getattr(guild, "name", "this server")
+    lines = [
+        f"Your application **#{submission.submission_id}** for "
+        f"**{form_name}** in **{guild_name}** is now **{status_label}**."
+    ]
+
+    if reason:
+        lines.append(
+            f"\n**Reason:** {_trim_text_to_budget(str(reason), 500)}"
+        )
+
+    embed = discord.Embed(
+        title=f"Application Update - {status_label}",
+        description="\n".join(lines),
+        color=color,
+    )
+
+    try:
+        await sender(embed=embed)
+        return True
+    except (discord.Forbidden, discord.HTTPException, AttributeError):
+        return False
+
+
+async def _post_application_review_card(
+    guild, bot, submission, form, answers, *, applicant=None
+):
+    if form is None or not form.review_channel_id:
+        return False, "No review channel is configured on this form."
+
+    channel = _get_guild_channel(guild, form.review_channel_id)
+
+    if channel is None and bot is not None:
+        getter = getattr(bot, "get_channel", None)
+
+        if callable(getter):
+            channel = getter(form.review_channel_id)
+
+    if channel is None or not callable(getattr(channel, "send", None)):
+        return False, "The configured review channel could not be found."
+
+    embed = _build_review_embed(submission, form, answers, applicant=applicant)
+    view = _build_review_view(submission, bot=bot)
+
+    if form.reviewer_role_id:
+        role_id = int(form.reviewer_role_id)
+        content = f"<@&{role_id}>"
+        allowed_mentions = discord.AllowedMentions(
+            roles=[discord.Object(id=role_id)],
+            users=False,
+            everyone=False,
+        )
+    else:
+        content = None
+        allowed_mentions = discord.AllowedMentions.none()
+
+    try:
+        message = await channel.send(
+            content=content,
+            embed=embed,
+            view=view,
+            allowed_mentions=allowed_mentions,
+        )
+    except (discord.Forbidden, discord.HTTPException) as error:
+        logger.warning(
+            "Could not post application review card %s: %s",
+            submission.submission_id,
+            type(error).__name__,
+        )
+        return (
+            False,
+            "Check my Send Messages and Embed Links permissions in the "
+            "review channel.",
+        )
+
+    message_id = getattr(message, "id", None)
+
+    if message_id is None:
+        return False, "Discord did not return the review card message ID."
+
+    await asyncio.to_thread(
+        db.set_submission_review_message,
+        submission.submission_id,
+        channel.id,
+        message_id,
+    )
+    _install_application_review_view(bot, view)
+    return True, None
+
+
+async def _refresh_application_review_message(guild, bot, submission_id):
+    submission = await asyncio.to_thread(db.get_submission, submission_id)
+
+    if submission is None:
+        return False
+
+    if not submission.review_channel_id or not submission.review_message_id:
+        return False
+
+    channel = _get_guild_channel(guild, submission.review_channel_id)
+
+    if channel is None and bot is not None:
+        getter = getattr(bot, "get_channel", None)
+
+        if callable(getter):
+            channel = getter(submission.review_channel_id)
+
+    if channel is None:
+        return False
+
+    fetcher = getattr(channel, "fetch_message", None)
+
+    if not callable(fetcher):
+        return False
+
+    try:
+        message = await fetcher(submission.review_message_id)
+    except (
+        discord.NotFound,
+        discord.Forbidden,
+        discord.HTTPException,
+        AttributeError,
+    ) as error:
+        logger.warning(
+            "Could not fetch application review message %s: %s",
+            submission_id,
+            type(error).__name__,
+        )
+        return False
+
+    form = await asyncio.to_thread(db.get_application_form, submission.form_id)
+    answers = await asyncio.to_thread(
+        db.list_submission_answers, submission.submission_id
+    )
+    embed = _build_review_embed(submission, form, answers)
+    view = _build_review_view(submission, bot=bot)
+
+    try:
+        await message.edit(embed=embed, view=view)
+    except (
+        discord.NotFound,
+        discord.Forbidden,
+        discord.HTTPException,
+        AttributeError,
+    ) as error:
+        logger.warning(
+            "Could not edit application review message %s: %s",
+            submission_id,
+            type(error).__name__,
+        )
+        return False
+
+    if bot is not None:
+        if submission.status in REVIEW_OPEN_STATUSES:
+            cache = getattr(bot, "_application_review_views", None)
+            old_view = (
+                cache.get(submission.submission_id)
+                if isinstance(cache, dict)
+                else None
+            )
+            _install_application_review_view(bot, view, old_view=old_view)
+        else:
+            _stop_application_review_view(bot, submission.submission_id)
+
+    return True
+
+
+async def _create_interview_ticket_for_submission(
+    interaction, bot, guild, submission, form
+):
+    applicant = await _fetch_guild_member(guild, submission.applicant_id)
+
+    if applicant is None:
+        return (
+            None,
+            "❌ Applicant is no longer in this server, so an interview "
+            "ticket cannot be opened.",
+        )
+
+    answers = await asyncio.to_thread(
+        db.list_submission_answers, submission.submission_id
+    )
+    from cogs import tickets as tickets_module
+
+    async def _link_ticket(new_ticket_id):
+        return await asyncio.to_thread(
+            db.set_submission_interview_ticket,
+            submission.submission_id,
+            guild.id,
+            new_ticket_id,
+        )
+
+    result = await tickets_module.create_interview_ticket(
+        guild,
+        bot,
+        actor=interaction.user,
+        applicant=applicant,
+        submission_id=submission.submission_id,
+        form_title=form.title if form is not None else None,
+        reviewer_role_id=form.reviewer_role_id if form is not None else None,
+        answers=answers,
+        before_announce=_link_ticket,
+    )
+
+    if not result.get("ok"):
+        if result.get("already_linked"):
+            latest = await asyncio.to_thread(
+                db.get_submission, submission.submission_id
+            )
+            await _refresh_application_review_message(
+                guild, bot, submission.submission_id
+            )
+            existing_id = (
+                latest.interview_ticket_id if latest is not None else None
+            )
+            if existing_id:
+                return (
+                    existing_id,
+                    f"ℹ️ Interview ticket **#{existing_id}** is already "
+                    "linked to this submission.",
+                )
+
+        return (
+            None,
+            result.get("error") or "❌ Could not create the interview ticket.",
+        )
+
+    await _refresh_application_review_message(
+        guild, bot, submission.submission_id
+    )
+    ticket_id = result["ticket_id"]
+    ticket_number = result["ticket_number"]
+    mention = result["channel_mention"]
+    jump_url = result["jump_url"]
+    return (
+        ticket_id,
+        f"✅ Interview ticket **#{ticket_number:04d}** (ID `{ticket_id}`) "
+        f"created for application **#{submission.submission_id}**: "
+        f"{mention}\n{jump_url}",
+    )
+
+
+async def _process_review_decision(
+    interaction, bot, submission_id, new_status, *, reason=None
+):
+    guild = getattr(interaction, "guild", None)
+
+    if guild is None:
+        await _reply(
+            interaction,
+            "❌ Applications can only be reviewed inside a server.",
+        )
+        return
+
+    if not modules_runtime.is_module_enabled(
+        guild.id, APPLICATION_MODULE_ID
+    ):
+        await modules_runtime.send_module_disabled(
+            interaction, APPLICATION_MODULE_ID
+        )
+        return
+
+    submission = await asyncio.to_thread(db.get_submission, submission_id)
+
+    if submission is None or submission.guild_id != guild.id:
+        await _reply(
+            interaction,
+            f"❌ Submission **#{submission_id}** was not found in this server.",
+        )
+        return
+
+    form = await asyncio.to_thread(db.get_application_form, submission.form_id)
+
+    if not _is_reviewer(interaction.user, form, guild):
+        await _reply(
+            interaction,
+            "❌ You need **Manage Server** or the configured reviewer role "
+            "to review this application.",
+        )
+        return
+
+    allowed_from = (
+        ("pending",) if new_status == "hold" else REVIEW_OPEN_STATUSES
+    )
+
+    if submission.status not in allowed_from:
+        await _reply(
+            interaction,
+            f"❌ Submission **#{submission.submission_id}** cannot be marked "
+            f"**{new_status}** because its status is **{submission.status}**.",
+        )
+        return
+
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+
+    cleaned_reason = (
+        str(reason).strip()[:REVIEW_REASON_MAX_LENGTH] if reason else ""
+    ) or None
+    updated_ok = await asyncio.to_thread(
+        db.review_submission,
+        submission.submission_id,
+        guild.id,
+        new_status,
+        reviewer_id=interaction.user.id,
+        reason=cleaned_reason,
+    )
+
+    if not updated_ok:
+        latest = await asyncio.to_thread(
+            db.get_submission, submission.submission_id
+        )
+        status_now = latest.status if latest is not None else "changed"
+        await _refresh_application_review_message(
+            guild, bot, submission.submission_id
+        )
+        await _reply(
+            interaction,
+            f"⚠️ Submission **#{submission.submission_id}** was already "
+            f"updated (current status: **{status_now}**).",
+        )
+        return
+
+    updated = await asyncio.to_thread(
+        db.get_submission, submission.submission_id
+    )
+    role_notes = []
+
+    if new_status == "accepted":
+        role_notes = await _apply_accept_roles(
+            guild, updated, form, reviewer_id=interaction.user.id
+        )
+
+    dm_sent = await _dm_applicant_decision(
+        bot, guild, updated, form, new_status, reason=cleaned_reason
+    )
+    refreshed = await _refresh_application_review_message(
+        guild, bot, submission.submission_id
+    )
+    status_label, _ = _status_display(new_status)
+    lines = [
+        f"✅ Submission **#{submission.submission_id}** marked "
+        f"**{status_label}**."
+    ]
+    lines.extend(f"• {note}" for note in role_notes)
+    lines.append(
+        "• Applicant DM sent."
+        if dm_sent
+        else "• Could not DM the applicant (DMs may be closed)."
+    )
+
+    if not refreshed and updated.review_message_id:
+        lines.append("• Live review card could not be refreshed.")
+
+    await _reply(interaction, "\n".join(lines))
+
+
+class ApplicationReviewReasonModal(discord.ui.Modal):
+    """Optional reason prompt for Accept, Deny, or Hold actions."""
+
+    def __init__(self, submission_id, target_status, *, bot=None):
+        status_label, _ = _status_display(target_status)
+        super().__init__(
+            title=_trim_text_to_budget(
+                f"{status_label} Application #{int(submission_id)}",
+                MODAL_TITLE_MAX_LENGTH,
+            )
+        )
+        self.submission_id = int(submission_id)
+        self.target_status = str(target_status)
+        self.bot = bot
+        self.reason_input = discord.ui.TextInput(
+            label="Reason (optional)",
+            style=discord.TextStyle.paragraph,
+            required=False,
+            max_length=REVIEW_REASON_MAX_LENGTH,
+            placeholder=f"Optional note for marking this {status_label.lower()}.",
+        )
+        self.add_item(self.reason_input)
+
+    async def on_submit(self, interaction):
+        bot = self.bot or getattr(interaction, "client", None)
+        await _process_review_decision(
+            interaction,
+            bot,
+            self.submission_id,
+            self.target_status,
+            reason=getattr(self.reason_input, "value", None),
+        )
+
+    async def on_error(self, interaction, error):
+        logger.error(
+            "Review reason modal failed: %s", type(error).__name__
+        )
+        await _reply(
+            interaction,
+            "❌ Something went wrong while processing that review action.",
+        )
+
+
+class ApplicationReviewView(discord.ui.View):
+    """Persistent staff review buttons for one application submission."""
+
+    def __init__(
+        self,
+        submission_id,
+        *,
+        status="pending",
+        has_interview_ticket=False,
+        bot=None,
+    ):
+        super().__init__(timeout=None)
+        self.submission_id = int(submission_id)
+        self.status = str(status or "pending")
+        self.has_interview_ticket = bool(has_interview_ticket)
+        self.bot = bot
+        is_open = self.status in REVIEW_OPEN_STATUSES
+
+        accept_btn = discord.ui.Button(
+            label="Accept",
+            style=discord.ButtonStyle.success,
+            custom_id=f"{REVIEW_ACCEPT_PREFIX}{self.submission_id}",
+            disabled=not is_open,
+            row=0,
+        )
+        accept_btn.callback = self._accept_callback
+        self.add_item(accept_btn)
+
+        deny_btn = discord.ui.Button(
+            label="Deny",
+            style=discord.ButtonStyle.danger,
+            custom_id=f"{REVIEW_DENY_PREFIX}{self.submission_id}",
+            disabled=not is_open,
+            row=0,
+        )
+        deny_btn.callback = self._deny_callback
+        self.add_item(deny_btn)
+
+        hold_btn = discord.ui.Button(
+            label="Hold",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"{REVIEW_HOLD_PREFIX}{self.submission_id}",
+            disabled=self.status != "pending",
+            row=0,
+        )
+        hold_btn.callback = self._hold_callback
+        self.add_item(hold_btn)
+
+        interview_btn = discord.ui.Button(
+            label="Open Interview",
+            style=discord.ButtonStyle.primary,
+            custom_id=f"{REVIEW_INTERVIEW_PREFIX}{self.submission_id}",
+            disabled=(not is_open) or self.has_interview_ticket,
+            row=0,
+        )
+        interview_btn.callback = self._interview_callback
+        self.add_item(interview_btn)
+
+    def _resolve_bot(self, interaction):
+        return self.bot or getattr(interaction, "client", None)
+
+    async def _guard_reviewer_action(self, interaction, allowed_statuses):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction,
+                "❌ Applications can only be reviewed inside a server.",
+            )
+            return None, None, None
+
+        if not modules_runtime.is_module_enabled(
+            guild.id, APPLICATION_MODULE_ID
+        ):
+            await modules_runtime.send_module_disabled(
+                interaction, APPLICATION_MODULE_ID
+            )
+            return None, None, None
+
+        submission = await asyncio.to_thread(
+            db.get_submission, self.submission_id
+        )
+
+        if submission is None or submission.guild_id != guild.id:
+            await _reply(
+                interaction,
+                f"❌ Submission **#{self.submission_id}** was not found in "
+                "this server.",
+            )
+            return None, None, None
+
+        form = await asyncio.to_thread(
+            db.get_application_form, submission.form_id
+        )
+
+        if not _is_reviewer(interaction.user, form, guild):
+            await _reply(
+                interaction,
+                "❌ You need **Manage Server** or the configured reviewer "
+                "role to review this application.",
+            )
+            return None, None, None
+
+        if submission.status not in allowed_statuses:
+            await _reply(
+                interaction,
+                f"❌ Submission **#{self.submission_id}** is currently "
+                f"**{submission.status}** and cannot use this action.",
+            )
+            return None, None, None
+
+        return guild, submission, form
+
+    async def _open_reason_modal(
+        self, interaction, target_status, allowed_statuses
+    ):
+        checked = await self._guard_reviewer_action(
+            interaction, allowed_statuses
+        )
+
+        if checked[0] is None:
+            return
+
+        modal = ApplicationReviewReasonModal(
+            self.submission_id,
+            target_status,
+            bot=self._resolve_bot(interaction),
+        )
+        await interaction.response.send_modal(modal)
+
+    async def _accept_callback(self, interaction):
+        await self._open_reason_modal(
+            interaction, "accepted", REVIEW_OPEN_STATUSES
+        )
+
+    async def _deny_callback(self, interaction):
+        await self._open_reason_modal(
+            interaction, "denied", REVIEW_OPEN_STATUSES
+        )
+
+    async def _hold_callback(self, interaction):
+        await self._open_reason_modal(interaction, "hold", ("pending",))
+
+    async def _interview_callback(self, interaction):
+        guild, submission, form = await self._guard_reviewer_action(
+            interaction, REVIEW_OPEN_STATUSES
+        )
+
+        if guild is None:
+            return
+
+        if submission.interview_ticket_id:
+            await _reply(
+                interaction,
+                f"ℹ️ Interview ticket **#{submission.interview_ticket_id}** is "
+                "already linked to this submission.",
+            )
+            return
+
+        if not modules_runtime.is_module_enabled(guild.id, TICKETS_MODULE_ID):
+            await modules_runtime.send_module_disabled(
+                interaction, TICKETS_MODULE_ID
+            )
+            return
+
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
+
+        _ticket_id, msg = await _create_interview_ticket_for_submission(
+            interaction,
+            self._resolve_bot(interaction),
+            guild,
+            submission,
+            form,
+        )
+        await _reply(interaction, msg)
+
+
 class ApplicationPanelView(discord.ui.View):
     """Persistent Apply panel button for one application form."""
 
@@ -345,31 +2752,27 @@ class ApplicationPanelView(discord.ui.View):
             )
             return
 
-        form = await asyncio.to_thread(db.get_application_form, self.form_id)
+        form, questions, error = await _check_application_eligibility(
+            guild, interaction.user, self.form_id
+        )
 
-        if form is None or form.guild_id != guild.id:
-            await _reply(
-                interaction,
-                "❌ This application form is no longer available. Ask an "
-                "admin to refresh the panel.",
-            )
+        if error is not None:
+            await _reply(interaction, error)
             return
 
-        if not form.is_open:
-            await _reply(
-                interaction,
-                f"❌ Applications for **{form.title}** are currently closed.",
-            )
+        bot = self._resolve_bot(interaction)
+
+        if _can_use_direct_modal(questions):
+            modal = ApplicationDirectModal(form, questions, bot=bot)
+            await interaction.response.send_modal(modal)
             return
 
-        question_count = await asyncio.to_thread(
-            db.count_application_questions, form.form_id
+        draft = _create_application_draft(
+            bot, guild.id, interaction.user.id, form, questions
         )
-        await _reply(
-            interaction,
-            f"Applications for {form.title} ({question_count} questions) "
-            "are configured. Submission wizard will be enabled in Step 2.",
-        )
+        embed = _wizard_step_embed(draft)
+        view = ApplicationWizardView(draft, bot=bot)
+        await _reply(interaction, embed=embed, view=view)
 
 
 def _install_application_panel_view(bot, view, *, old_view=None):
@@ -460,6 +2863,28 @@ async def register_application_views(bot):
         except Exception:
             logger.exception(
                 "Could not restore application panel view %s", form.form_id
+            )
+
+    review_submissions = await asyncio.to_thread(
+        db.list_open_review_submissions
+    )
+
+    for submission in review_submissions:
+        if (
+            submission.review_channel_id is not None
+            and not _channel_exists_for_bot(bot, submission.review_channel_id)
+        ):
+            continue
+
+        try:
+            view = register_application_review_view(bot, submission)
+
+            if view is not None:
+                registered += 1
+        except Exception:
+            logger.exception(
+                "Could not restore application review view %s",
+                submission.submission_id,
             )
 
     return registered
@@ -1699,6 +4124,368 @@ class ApplicationsCog(commands.Cog):
             interaction,
             f"✅ Application panel for **{title}** (`{form.slug}`) posted "
             f"in {mention}. [Jump to panel]({jump_url})",
+        )
+
+    @application_group.command(
+            name="status",
+            description="View your recent application submissions.",
+        )
+    @modules_runtime.require_module(APPLICATION_MODULE_ID)
+    async def status(self, interaction: discord.Interaction):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction,
+                "❌ This command can only be used in a server.",
+            )
+            return
+
+        submissions = await asyncio.to_thread(
+            db.list_user_submissions, guild.id, interaction.user.id, limit=25
+        )
+
+        if not submissions:
+            await _reply(
+                interaction,
+                "ℹ️ You have not submitted any applications in this server "
+                "yet.",
+            )
+            return
+
+        forms = await asyncio.to_thread(db.list_application_forms, guild.id)
+        forms_by_id = {form.form_id: form for form in forms}
+        embeds = _submission_list_embeds(submissions, forms_by_id)
+        await _reply(interaction, embed=embeds[0])
+
+        for embed in embeds[1:]:
+            try:
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            except (discord.Forbidden, discord.HTTPException) as error:
+                logger.warning(
+                    "Could not send application status page for guild %s: %s",
+                    guild.id,
+                    type(error).__name__,
+                )
+                break
+
+    @application_group.command(
+        name="withdraw",
+        description="Withdraw one of your pending application submissions.",
+    )
+    @modules_runtime.require_module(APPLICATION_MODULE_ID)
+    @app_commands.describe(
+        submission_id="ID of your pending submission to withdraw."
+    )
+    async def withdraw(
+        self, interaction: discord.Interaction, submission_id: int
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction,
+                "❌ This command can only be used in a server.",
+            )
+            return
+
+        submission_id = int(submission_id)
+
+        if submission_id < 1:
+            await _reply(
+                interaction,
+                "❌ Submission ID must be a positive number.",
+            )
+            return
+
+        submission = await asyncio.to_thread(db.get_submission, submission_id)
+
+        if submission is None or submission.guild_id != guild.id:
+            await _reply(
+                interaction,
+                f"❌ Submission **#{submission_id}** was not found in this "
+                "server.",
+            )
+            return
+
+        if submission.applicant_id != interaction.user.id:
+            await _reply(
+                interaction,
+                "❌ You can only withdraw your own application submissions.",
+            )
+            return
+
+        if submission.status != "pending":
+            await _reply(
+                interaction,
+                f"❌ Submission **#{submission.submission_id}** cannot be "
+                f"withdrawn because its status is **{submission.status}**.",
+            )
+            return
+
+        withdrawn = await asyncio.to_thread(
+            db.withdraw_submission,
+            submission.submission_id,
+            guild.id,
+            interaction.user.id,
+        )
+
+        if not withdrawn:
+            await _reply(
+                interaction,
+                f"❌ Submission **#{submission.submission_id}** could not be "
+                "withdrawn (it may have already been reviewed or withdrawn).",
+            )
+            return
+
+        if submission.review_message_id:
+            await _refresh_application_review_message(
+                guild, self.bot, submission.submission_id
+            )
+
+        await _reply(
+            interaction,
+            f"✅ Submission **#{submission.submission_id}** has been "
+            "withdrawn.",
+        )
+
+    @application_group.command(
+        name="queue",
+        description="List pending submissions for review. Manage Server or reviewer role required.",
+    )
+    @modules_runtime.require_module(APPLICATION_MODULE_ID)
+    @app_commands.describe(
+        status="Filter by status: pending, hold, or all (default: pending).",
+        form="Optional form slug to filter by.",
+    )
+    @app_commands.autocomplete(form=_form_slug_autocomplete)
+    async def queue(
+        self,
+        interaction: discord.Interaction,
+        status: Literal["pending", "hold", "all"] = "pending",
+        form: Optional[str] = None,
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction,
+                "❌ This command can only be used in a server.",
+            )
+            return
+
+        has_manage = _has_permission(interaction.user, "manage_guild")
+
+        if not has_manage:
+            forms = await asyncio.to_thread(db.list_application_forms, guild.id)
+            is_reviewer = any(
+                _is_reviewer(interaction.user, f, guild) for f in forms
+            )
+            if not is_reviewer:
+                await _reply(
+                    interaction,
+                    "❌ You need **Manage Server** or a reviewer role on at least one form to view the queue.",
+                )
+                return
+
+        statuses = None
+        if status == "pending":
+            statuses = ("pending",)
+        elif status == "hold":
+            statuses = ("hold",)
+
+        form_id = None
+        if form:
+            matched = await asyncio.to_thread(
+                db.get_application_form_by_slug, guild.id, form
+            )
+            if matched is None:
+                await _reply(
+                    interaction,
+                    f"❌ Form `{form}` not found.",
+                )
+                return
+            form_id = matched.form_id
+
+        submissions = await asyncio.to_thread(
+            db.list_guild_submissions,
+            guild.id,
+            statuses=statuses,
+            form_id=form_id,
+            limit=25,
+        )
+
+        if not has_manage:
+            filtered = []
+            for sub in submissions:
+                f = await asyncio.to_thread(db.get_application_form, sub.form_id)
+                if f is not None and _is_reviewer(interaction.user, f, guild):
+                    filtered.append(sub)
+            submissions = filtered
+
+        if not submissions:
+            await _reply(
+                interaction,
+                "ℹ️ No submissions match the given filters.",
+            )
+            return
+
+        forms = await asyncio.to_thread(db.list_application_forms, guild.id)
+        forms_by_id = {f.form_id: f for f in forms}
+
+        lines = []
+        for sub in submissions:
+            f = forms_by_id.get(sub.form_id)
+            slug = f.slug if f else f"deleted-{sub.form_id}"
+            status_label = sub.status
+            applicant_mention = f"<@{sub.applicant_id}>"
+            created_at = _parse_application_datetime(sub.created_at)
+            time_str = (
+                f"<t:{int(created_at.timestamp())}:R>"
+                if created_at
+                else "Unknown"
+            )
+            ticket_part = (
+                f" | Interview: `#{sub.interview_ticket_id}`"
+                if sub.interview_ticket_id
+                else ""
+            )
+            link_part = ""
+            if sub.review_message_id and sub.review_channel_id:
+                link_part = f" | [Review Card](https://discord.com/channels/{guild.id}/{sub.review_channel_id}/{sub.review_message_id})"
+            lines.append(
+                f"• **#{sub.submission_id}** | `{slug}` | {status_label} | {applicant_mention} | {time_str}{ticket_part}{link_part}"
+            )
+
+        embeds = _paginated_text_embed_pages(
+            "Application Review Queue",
+            "Application Review Queue (cont.)",
+            lines,
+        )
+        await _reply(interaction, embed=embeds[0])
+        for embed in embeds[1:]:
+            try:
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            except (discord.Forbidden, discord.HTTPException):
+                break
+
+    @application_group.command(
+        name="review",
+        description="View or act on a submission. Manage Server or reviewer role required.",
+    )
+    @modules_runtime.require_module(APPLICATION_MODULE_ID)
+    @app_commands.describe(
+        submission_id="ID of the submission to review.",
+        action="Action to perform: view, accept, deny, hold, interview (default: view).",
+        reason="Optional reason for accept/deny/hold.",
+    )
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="view", value="view"),
+            app_commands.Choice(name="accept", value="accept"),
+            app_commands.Choice(name="deny", value="deny"),
+            app_commands.Choice(name="hold", value="hold"),
+            app_commands.Choice(name="interview", value="interview"),
+        ]
+    )
+    async def review(
+        self,
+        interaction: discord.Interaction,
+        submission_id: int,
+        action: str = "view",
+        reason: Optional[str] = None,
+    ):
+        guild = getattr(interaction, "guild", None)
+
+        if guild is None:
+            await _reply(
+                interaction,
+                "❌ This command can only be used in a server.",
+            )
+            return
+
+        if submission_id < 1:
+            await _reply(
+                interaction,
+                "❌ Submission ID must be a positive number.",
+            )
+            return
+
+        submission = await asyncio.to_thread(db.get_submission, submission_id)
+
+        if submission is None or submission.guild_id != guild.id:
+            await _reply(
+                interaction,
+                f"❌ Submission **#{submission_id}** was not found in this server.",
+            )
+            return
+
+        form = await asyncio.to_thread(db.get_application_form, submission.form_id)
+
+        if not _is_reviewer(interaction.user, form, guild):
+            await _reply(
+                interaction,
+                "❌ You need **Manage Server** or the configured reviewer role to review this application.",
+            )
+            return
+
+        if action == "view":
+            answers = await asyncio.to_thread(
+                db.list_submission_answers, submission.submission_id
+            )
+            embed = _build_review_embed(submission, form, answers)
+            view = _build_review_view(submission, bot=self.bot)
+            await _reply(interaction, embed=embed, view=view)
+            return
+
+        if action in ("accept", "deny", "hold"):
+            target_status = {"accept": "accepted", "deny": "denied", "hold": "hold"}[action]
+            await _process_review_decision(
+                interaction,
+                self.bot,
+                submission.submission_id,
+                target_status,
+                reason=reason,
+            )
+            return
+
+        if action == "interview":
+            if submission.status not in REVIEW_OPEN_STATUSES:
+                await _reply(
+                    interaction,
+                    f"❌ Submission **#{submission.submission_id}** is currently **{submission.status}** and cannot open an interview.",
+                )
+                return
+
+            if submission.interview_ticket_id:
+                await _reply(
+                    interaction,
+                    f"ℹ️ Interview ticket **#{submission.interview_ticket_id}** is already linked to this submission.",
+                )
+                return
+
+            if not modules_runtime.is_module_enabled(guild.id, TICKETS_MODULE_ID):
+                await modules_runtime.send_module_disabled(
+                    interaction, TICKETS_MODULE_ID
+                )
+                return
+
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
+
+            _ticket_id, msg = await _create_interview_ticket_for_submission(
+                interaction,
+                self.bot,
+                guild,
+                submission,
+                form,
+            )
+            await _reply(interaction, msg)
+            return
+
+        await _reply(
+            interaction,
+            "❌ Invalid action. Use view, accept, deny, hold, or interview.",
         )
 
 

@@ -3213,6 +3213,368 @@ async def _create_ticket_from_context(
         )
 
 
+async def create_interview_ticket(
+    guild,
+    bot,
+    *,
+    actor,
+    applicant,
+    submission_id,
+    form_title=None,
+    reviewer_role_id=None,
+    answers=None,
+    before_announce=None,
+):
+    """Create a private staff-opened interview ticket linked to an application."""
+    if guild is None or applicant is None:
+        return {
+            "ok": False,
+            "error": "❌ Could not resolve the server or applicant for this interview.",
+        }
+
+    if not modules_runtime.is_module_enabled(guild.id, TICKET_MODULE_ID):
+        return {
+            "ok": False,
+            "error": "❌ The Tickets module is disabled on this server.",
+        }
+
+    settings = await asyncio.to_thread(db.get_ticket_settings, guild.id)
+
+    if settings is None:
+        return {
+            "ok": False,
+            "error": (
+                "❌ Tickets are not configured yet. Ask an admin to run "
+                "`/ticket setup` first."
+            ),
+        }
+
+    category = _get_guild_channel(guild, settings.category_id)
+
+    if category is None:
+        return {
+            "ok": False,
+            "error": (
+                "❌ The configured ticket category no longer exists. Ask an "
+                "admin to run `/ticket setup`."
+            ),
+        }
+
+    support_role = (
+        _get_guild_role(guild, reviewer_role_id)
+        if reviewer_role_id is not None
+        else None
+    )
+
+    if support_role is None:
+        support_role = _get_guild_role(guild, settings.support_role_id)
+
+    if support_role is None:
+        return {
+            "ok": False,
+            "error": (
+                "❌ Neither the form reviewer role nor the ticket support role "
+                "could be found. Check `/ticket setup` or `/application form config`."
+            ),
+        }
+
+    me = getattr(guild, "me", None)
+
+    if me is None:
+        return {
+            "ok": False,
+            "error": "❌ I could not resolve my server member. Please try again.",
+        }
+
+    panels = await asyncio.to_thread(db.list_ticket_panels, guild.id)
+    panel_id = panels[0].panel_id if panels else None
+
+    try:
+        ticket_number = await asyncio.to_thread(
+            db.increment_ticket_counter, guild.id
+        )
+    except ValueError:
+        return {
+            "ok": False,
+            "error": (
+                "❌ Tickets are not configured yet. Ask an admin to run "
+                "`/ticket setup`."
+            ),
+        }
+
+    overwrites = {}
+    default_role = getattr(guild, "default_role", None)
+
+    if default_role is not None:
+        overwrites[default_role] = discord.PermissionOverwrite(
+            view_channel=False
+        )
+
+    allowed_permissions = {
+        "view_channel": True,
+        "send_messages": True,
+        "read_message_history": True,
+        "attach_files": True,
+    }
+    seen_targets = set()
+
+    for target in (applicant, support_role, actor, me):
+        if target is None:
+            continue
+
+        target_key = (
+            "role" if isinstance(target, discord.Role) else "member",
+            getattr(target, "id", id(target)),
+        )
+
+        if target_key in seen_targets:
+            continue
+
+        seen_targets.add(target_key)
+        overwrites[target] = discord.PermissionOverwrite(
+            **allowed_permissions
+        )
+
+    channel_name = _ticket_channel_name("interview", ticket_number)
+    reason = (
+        f"Interview ticket for application #{int(submission_id)} "
+        f"opened by {getattr(actor, 'display_name', actor)} "
+        f"({getattr(actor, 'id', 'unknown')})"
+    )[:512]
+
+    try:
+        ticket_channel = await category.create_text_channel(
+            name=channel_name,
+            overwrites=overwrites,
+            reason=reason,
+        )
+    except discord.Forbidden:
+        return {
+            "ok": False,
+            "error": (
+                "❌ I could not create the interview channel. Check my Manage "
+                "Channels permission and ticket category access."
+            ),
+        }
+    except discord.HTTPException as error:
+        logger.warning(
+            "Interview channel creation failed for guild %s: %s",
+            guild.id,
+            type(error).__name__,
+        )
+        return {
+            "ok": False,
+            "error": (
+                "❌ Discord could not create the interview channel. Please try "
+                "again later."
+            ),
+        }
+
+    subject_raw = f"Application #{int(submission_id)}"
+
+    if form_title:
+        subject_raw += f" - {str(form_title).strip()}"
+
+    subject = subject_raw[:SUBJECT_MAX_LENGTH]
+    details = (
+        f"Interview opened by {getattr(actor, 'display_name', actor)} "
+        f"for application #{int(submission_id)}."
+    )[:DETAILS_MAX_LENGTH]
+
+    try:
+        ticket_id = await asyncio.to_thread(
+            db.create_ticket,
+            guild.id,
+            ticket_number,
+            ticket_channel.id,
+            panel_id,
+            applicant.id,
+            category_label="Interview",
+            subject=subject,
+            details=details,
+            support_role_id=getattr(support_role, "id", None),
+        )
+    except Exception:
+        logger.exception(
+            "Could not save interview ticket row for guild %s", guild.id
+        )
+
+        try:
+            await ticket_channel.delete(
+                reason="Interview ticket setup save failed"
+            )
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            pass
+
+        return {
+            "ok": False,
+            "error": (
+                "❌ I could not save the interview ticket. Please try again."
+            ),
+        }
+
+    if callable(before_announce):
+        linked = await before_announce(ticket_id)
+
+        if not linked:
+            try:
+                await asyncio.to_thread(
+                    db.close_ticket, ticket_id, getattr(actor, "id", None)
+                )
+            except Exception:
+                logger.debug(
+                    "Could not close duplicate interview ticket %s", ticket_id
+                )
+
+            try:
+                await ticket_channel.delete(
+                    reason="Application already linked to another interview ticket"
+                )
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                pass
+
+            return {
+                "ok": False,
+                "already_linked": True,
+                "error": (
+                    "ℹ️ An interview ticket is already linked to this "
+                    "application."
+                ),
+            }
+
+    ticket = await asyncio.to_thread(db.get_ticket, ticket_id)
+    control_view = TicketControlView(
+        ticket_id,
+        bot=bot,
+        status=getattr(ticket, "status", "open"),
+        claimed_by=getattr(ticket, "claimed_by", None),
+    )
+    custom_color, _, footer_text = _ticket_customization_values(
+        settings, guild.id
+    )
+    applicant_mention = getattr(applicant, "mention", f"<@{applicant.id}>")
+    role_mention = getattr(
+        support_role, "mention", f"<@&{support_role.id}>"
+    )
+    welcome_embed = discord.Embed(
+        title=f"Interview Ticket #{ticket_number:04d}",
+        description=(
+            f"Welcome {applicant_mention}! {role_mention} opened this private "
+            f"interview channel for **Application #{int(submission_id)}**"
+            + (f" (**{form_title}**)." if form_title else ".")
+        )[:4096],
+        color=_ticket_embed_color(custom_color),
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    _apply_ticket_footer(welcome_embed, footer_text)
+
+    if answers:
+        preview_lines = []
+        used = 0
+
+        for idx, answer in enumerate(answers, start=1):
+            prompt_raw = str(
+                getattr(answer, "question_snapshot", "") or "Question"
+            )
+            prompt = discord.utils.escape_markdown(
+                " ".join(prompt_raw.split())
+            )[:80]
+            raw_text = getattr(answer, "answer_text", None)
+
+            if raw_text and str(raw_text).strip():
+                val = discord.utils.escape_markdown(
+                    " ".join(str(raw_text).split())
+                )[:120]
+            else:
+                val = "*Skipped*"
+
+            pos = int(getattr(answer, "position", idx) or idx)
+            line = f"**#{pos}.** {prompt}: {val}"
+            extra = len(line) + (1 if preview_lines else 0)
+
+            if used + extra > 980:
+                remaining = len(answers) - (idx - 1)
+                preview_lines.append(
+                    f"*...and {remaining} more answer(s).*"
+                )
+                break
+
+            preview_lines.append(line)
+            used += extra
+
+        if preview_lines:
+            welcome_embed.add_field(
+                name="Application Summary",
+                value="\n".join(preview_lines)[:1024],
+                inline=False,
+            )
+
+    mention_users = []
+    seen_user_ids = set()
+
+    for member in (applicant, actor):
+        if member is None:
+            continue
+
+        uid = getattr(member, "id", None)
+
+        if uid in seen_user_ids:
+            continue
+
+        seen_user_ids.add(uid)
+        mention_users.append(member)
+
+    ping_text = f"{applicant_mention} {role_mention}"
+    welcome_sent = False
+
+    try:
+        await ticket_channel.send(
+            content=ping_text,
+            embed=welcome_embed,
+            view=control_view,
+            allowed_mentions=discord.AllowedMentions(
+                users=mention_users, roles=[support_role], everyone=False
+            ),
+        )
+        welcome_sent = True
+    except (discord.Forbidden, discord.HTTPException) as error:
+        logger.warning(
+            "Could not post interview welcome for ticket %s: %s",
+            ticket_id,
+            type(error).__name__,
+        )
+
+    if welcome_sent and ticket is not None:
+        register_ticket_control_view(bot, ticket, view=control_view)
+
+    await _send_ticket_log(
+        guild,
+        bot,
+        settings.log_channel_id,
+        "Interview ticket created",
+        actor=actor,
+        target=applicant,
+        target_label="Applicant",
+        ticket_number=ticket_number,
+        channel=ticket_channel,
+        details=details,
+    )
+
+    mention = getattr(ticket_channel, "mention", f"<#{ticket_channel.id}>")
+    jump_url = getattr(ticket_channel, "jump_url", None) or (
+        f"https://discord.com/channels/{guild.id}/{ticket_channel.id}"
+    )
+    return {
+        "ok": True,
+        "ticket": ticket,
+        "ticket_id": ticket_id,
+        "ticket_number": ticket_number,
+        "channel": ticket_channel,
+        "channel_mention": mention,
+        "jump_url": jump_url,
+    }
+
+
 def _build_ticket_panel_view(panel, *, categories=None, bot=None):
     if categories is None:
         categories = db.list_ticket_panel_categories(panel.panel_id)

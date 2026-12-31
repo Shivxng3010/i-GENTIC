@@ -5409,3 +5409,389 @@ def move_application_question(form_id, position, new_position):
         conn.close()
 
     return True
+
+
+_APPLICATION_SUBMISSION_SELECT = (
+    "SELECT submission_id, form_id, guild_id, applicant_id, status, "
+    "review_channel_id, review_message_id, reviewer_id, review_reason, "
+    "interview_ticket_id, created_at, reviewed_at "
+    "FROM application_submissions"
+)
+
+_APPLICATION_ANSWER_SELECT = (
+    "SELECT answer_id, submission_id, question_id, question_snapshot, "
+    "answer_text, position FROM application_answers"
+)
+
+
+def _application_submission_from_row(row):
+    return ApplicationSubmission(
+        submission_id=int(row[0]),
+        form_id=row[1],
+        guild_id=row[2],
+        applicant_id=row[3],
+        status=row[4],
+        review_channel_id=row[5],
+        review_message_id=row[6],
+        reviewer_id=row[7],
+        review_reason=row[8],
+        interview_ticket_id=row[9],
+        created_at=row[10],
+        reviewed_at=row[11],
+    )
+
+
+def _application_answer_from_row(row):
+    return ApplicationAnswer(
+        answer_id=int(row[0]),
+        submission_id=row[1],
+        question_id=row[2],
+        question_snapshot=row[3],
+        answer_text=row[4],
+        position=int(row[5]),
+    )
+
+
+def _application_answer_parts(item, default_position):
+    if isinstance(item, dict):
+        question_id = item.get("question_id")
+        question_snapshot = item.get("question_snapshot")
+        answer_text = item.get("answer_text")
+        position = item.get("position", default_position)
+    elif hasattr(item, "question_snapshot"):
+        question_id = getattr(item, "question_id", None)
+        question_snapshot = getattr(item, "question_snapshot", None)
+        answer_text = getattr(item, "answer_text", None)
+        position = getattr(item, "position", default_position)
+    else:
+        try:
+            question_id, question_snapshot, answer_text, position = item
+        except (TypeError, ValueError):
+            raise ValueError("invalid application answer row") from None
+
+    question_id = _application_int_or_none(question_id, "question_id")
+    snapshot = _application_text(
+        question_snapshot,
+        "question_snapshot",
+        APPLICATION_PROMPT_MAX_LENGTH,
+        required=True,
+    )
+
+    if answer_text is None:
+        cleaned_answer = None
+    else:
+        cleaned_answer = str(answer_text).strip() or None
+
+        if (
+            cleaned_answer is not None
+            and len(cleaned_answer) > APPLICATION_QUESTION_MAX_LENGTH
+        ):
+            raise ValueError(
+                "answer_text must be "
+                f"{APPLICATION_QUESTION_MAX_LENGTH} characters or fewer"
+            )
+
+    if position is None:
+        position = default_position
+
+    try:
+        position = int(position)
+    except (TypeError, ValueError):
+        raise ValueError("position must be an integer") from None
+
+    if position < 1:
+        raise ValueError("position must be one or greater")
+
+    return question_id, snapshot, cleaned_answer, position
+
+
+def create_submission_with_answers(form_id, guild_id, applicant_id, answers):
+    """Atomically insert a pending submission and its snapshot answers.
+
+    ``answers`` is an iterable of mappings (or 4-tuples) containing
+    ``question_id``, ``question_snapshot``, ``answer_text`` and ``position``.
+    A missing position falls back to the 1-based order of the answers.
+    """
+    try:
+        form_id = int(form_id)
+        guild_id = int(guild_id)
+        applicant_id = int(applicant_id)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "form_id, guild_id, and applicant_id must be integers"
+        ) from None
+
+    try:
+        items = list(answers)
+    except TypeError:
+        raise ValueError("answers must be iterable") from None
+
+    if not items:
+        raise ValueError("at least one answer is required")
+
+    now = _application_now()
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        form = conn.execute(
+            "SELECT guild_id FROM application_forms WHERE form_id = ?",
+            (form_id,),
+        ).fetchone()
+
+        if form is None or form[0] != guild_id:
+            raise ValueError("form not found")
+
+        cursor = conn.execute(
+            "INSERT INTO application_submissions "
+            "(form_id, guild_id, applicant_id, status, created_at) "
+            "VALUES (?, ?, ?, 'pending', ?)",
+            (form_id, guild_id, applicant_id, now),
+        )
+        submission_id = int(cursor.lastrowid)
+        seen_positions = set()
+
+        for index, item in enumerate(items, start=1):
+            question_id, snapshot, answer_text, position = (
+                _application_answer_parts(item, index)
+            )
+
+            if position in seen_positions:
+                raise ValueError("answer positions must be unique")
+
+            seen_positions.add(position)
+            conn.execute(
+                "INSERT INTO application_answers "
+                "(submission_id, question_id, question_snapshot, "
+                "answer_text, position) VALUES (?, ?, ?, ?, ?)",
+                (submission_id, question_id, snapshot, answer_text, position),
+            )
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return get_submission(submission_id)
+
+
+def get_submission(submission_id):
+    conn = db_connect()
+    row = conn.execute(
+        f"{_APPLICATION_SUBMISSION_SELECT} WHERE submission_id = ?",
+        (submission_id,),
+    ).fetchone()
+    conn.close()
+    return _application_submission_from_row(row) if row is not None else None
+
+
+def list_submission_answers(submission_id):
+    conn = db_connect()
+    rows = conn.execute(
+        f"{_APPLICATION_ANSWER_SELECT} WHERE submission_id = ? "
+        "ORDER BY position ASC, answer_id ASC",
+        (submission_id,),
+    ).fetchall()
+    conn.close()
+    return [_application_answer_from_row(row) for row in rows]
+
+
+def get_active_submission(guild_id, form_id, applicant_id):
+    """Latest pending or hold submission for this applicant on this form."""
+    conn = db_connect()
+    row = conn.execute(
+        f"{_APPLICATION_SUBMISSION_SELECT} WHERE guild_id = ? AND "
+        "form_id = ? AND applicant_id = ? AND status IN ('pending', 'hold') "
+        "ORDER BY submission_id DESC LIMIT 1",
+        (guild_id, form_id, applicant_id),
+    ).fetchone()
+    conn.close()
+    return _application_submission_from_row(row) if row is not None else None
+
+
+def get_latest_submission(guild_id, form_id, applicant_id):
+    """Most recent submission in any status.
+
+    All submitted rows are considered, including denied, accepted, withdrawn,
+    pending, and hold. Callers apply cooldowns to finished submissions while
+    pending/hold rows are blocked by :func:`get_active_submission`.
+    """
+    conn = db_connect()
+    row = conn.execute(
+        f"{_APPLICATION_SUBMISSION_SELECT} WHERE guild_id = ? AND "
+        "form_id = ? AND applicant_id = ? "
+        "ORDER BY submission_id DESC LIMIT 1",
+        (guild_id, form_id, applicant_id),
+    ).fetchone()
+    conn.close()
+    return _application_submission_from_row(row) if row is not None else None
+
+
+def list_user_submissions(guild_id, applicant_id, limit=25):
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 25
+
+    if limit <= 0:
+        return []
+
+    limit = min(limit, 100)
+    conn = db_connect()
+    rows = conn.execute(
+        f"{_APPLICATION_SUBMISSION_SELECT} WHERE guild_id = ? AND "
+        "applicant_id = ? ORDER BY submission_id DESC LIMIT ?",
+        (guild_id, applicant_id, limit),
+    ).fetchall()
+    conn.close()
+    return [_application_submission_from_row(row) for row in rows]
+
+
+def withdraw_submission(submission_id, guild_id, applicant_id):
+    """Mark an applicant's own pending submission as withdrawn."""
+    conn = db_connect()
+
+    try:
+        cursor = conn.execute(
+            "UPDATE application_submissions SET status = 'withdrawn' "
+            "WHERE submission_id = ? AND guild_id = ? AND applicant_id = ? "
+            "AND status = 'pending'",
+            (submission_id, guild_id, applicant_id),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def set_submission_review_message(submission_id, channel_id, message_id):
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            "UPDATE application_submissions "
+            "SET review_channel_id = ?, review_message_id = ? "
+            "WHERE submission_id = ?",
+            (int(channel_id), int(message_id), int(submission_id)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def review_submission(
+    submission_id, guild_id, new_status, *, reviewer_id, reason=None
+):
+    if new_status not in ("accepted", "denied", "hold"):
+        raise ValueError(f"invalid review status: {new_status}")
+
+    allowed_from = ("pending",) if new_status == "hold" else ("pending", "hold")
+    placeholders = ", ".join("?" for _ in allowed_from)
+    now_iso = _application_now()
+    cleaned_reason = str(reason).strip() if reason is not None else None
+    cleaned_reason = cleaned_reason or None
+
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            f"UPDATE application_submissions "
+            f"SET status = ?, reviewer_id = ?, review_reason = ?, "
+            f"reviewed_at = ? "
+            f"WHERE submission_id = ? AND guild_id = ? "
+            f"AND status IN ({placeholders})",
+            (
+                new_status,
+                int(reviewer_id),
+                cleaned_reason,
+                now_iso,
+                int(submission_id),
+                int(guild_id),
+                *allowed_from,
+            ),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+    finally:
+        conn.close()
+
+
+def list_open_review_submissions():
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            "SELECT submission_id, form_id, guild_id, applicant_id, status, "
+            "review_channel_id, review_message_id, reviewer_id, review_reason, "
+            "interview_ticket_id, created_at, reviewed_at "
+            "FROM application_submissions "
+            "WHERE status IN ('pending', 'hold') "
+            "AND review_channel_id IS NOT NULL "
+            "AND review_message_id IS NOT NULL "
+            "ORDER BY submission_id ASC"
+        ).fetchall()
+        return [_application_submission_from_row(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def set_submission_interview_ticket(submission_id, guild_id, ticket_id):
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            "UPDATE application_submissions "
+            "SET interview_ticket_id = ? "
+            "WHERE submission_id = ? AND guild_id = ? "
+            "AND interview_ticket_id IS NULL",
+            (int(ticket_id), int(submission_id), int(guild_id)),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+    finally:
+        conn.close()
+
+
+def list_guild_submissions(guild_id, *, statuses=None, form_id=None, limit=25):
+    """Return ApplicationSubmission rows for a guild, optionally filtered.
+
+    Results are ordered oldest-first (submission_id ASC). Returns empty list if
+    limit <= 0.
+    """
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 25
+
+    if limit <= 0:
+        return []
+
+    limit = min(limit, 100)
+
+    conn = db_connect()
+    try:
+        where_clauses = ["guild_id = ?"]
+        params = [int(guild_id)]
+
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            where_clauses.append(f"status IN ({placeholders})")
+            params.extend(statuses)
+
+        if form_id is not None:
+            where_clauses.append("form_id = ?")
+            params.append(int(form_id))
+
+        where_sql = " AND ".join(where_clauses)
+        query = (
+            f"{_APPLICATION_SUBMISSION_SELECT} WHERE {where_sql} "
+            f"ORDER BY submission_id ASC LIMIT ?"
+        )
+        params.append(limit)
+
+        rows = conn.execute(query, params).fetchall()
+        return [_application_submission_from_row(row) for row in rows]
+    finally:
+        conn.close()

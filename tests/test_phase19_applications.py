@@ -7,6 +7,8 @@ import os
 import sqlite3
 import sys
 import tempfile
+import datetime
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -44,7 +46,7 @@ BOT_ID = 19299
 CUSTOM_EMOJI = "<:badge:123456789012345678>"
 CUSTOM_EMOJI_ID = 123456789012345678
 
-APPLICATION_COMMANDS = (
+APPLICATION_ADMIN_COMMANDS = (
     "/application form create",
     "/application form config",
     "/application form list",
@@ -55,6 +57,15 @@ APPLICATION_COMMANDS = (
     "/application question remove",
     "/application question move",
     "/application panel",
+    "/application queue",
+    "/application review",
+)
+APPLICATION_MEMBER_COMMANDS = (
+    "/application status",
+    "/application withdraw",
+)
+APPLICATION_COMMANDS = (
+    APPLICATION_ADMIN_COMMANDS + APPLICATION_MEMBER_COMMANDS
 )
 
 
@@ -72,12 +83,29 @@ class FakeRole:
 
 
 class FakeMember:
-    def __init__(self, user_id, *, permissions=None):
+    def __init__(
+        self,
+        user_id,
+        *,
+        permissions=None,
+        roles=None,
+        created_at=None,
+    ):
         self.id = user_id
         self.guild = None
         self.display_name = f"user-{user_id}"
         self.mention = f"<@{user_id}>"
         self.guild_permissions = permissions or FakePermissions()
+        self.roles = list(roles or ())
+        self.created_at = created_at
+
+    async def add_roles(self, role, reason=None):
+        if role not in self.roles:
+            self.roles.append(role)
+
+    async def remove_roles(self, role, reason=None):
+        if role in self.roles:
+            self.roles.remove(role)
 
 
 class FakeMessage:
@@ -97,6 +125,8 @@ class FakeMessage:
             raise self.edit_error
 
         self.edits.append(kwargs)
+        if "content" in kwargs:
+            self.content = kwargs.get("content")
 
         if "embed" in kwargs:
             embed = kwargs["embed"]
@@ -161,12 +191,26 @@ class FakeChannel:
 
         return message
 
+    async def create_text_channel(self, name, overwrites=None, reason=None):
+        channel_id = self.guild.next_message_id()
+        new_channel = FakeChannel(self.guild, channel_id, name)
+        new_channel.overwrites = overwrites
+        new_channel.create_reason = reason
+        self.guild.add_channel(new_channel)
+        return new_channel
+
+    async def delete(self, reason=None):
+        self.deleted = True
+        self.delete_reason = reason
+
 
 class FakeGuild:
     def __init__(self, guild_id=GUILD_A):
         self.id = guild_id
         self.name = f"Phase 19 Guild {guild_id}"
         self.channels = {}
+        self.roles = {}
+        self.members = {}
         self._next_message_id = 190000000000020000
 
     def next_message_id(self):
@@ -181,11 +225,29 @@ class FakeGuild:
     def get_channel(self, channel_id):
         return self.channels.get(channel_id)
 
+    def add_role(self, role):
+        self.roles[role.id] = role
+        return role
 
+    def get_role(self, role_id):
+        return self.roles.get(role_id)
+
+    def add_member(self, member):
+        member.guild = self
+        self.members[member.id] = member
+        return member
+
+    def get_member(self, user_id):
+        return self.members.get(user_id)
+
+    
 class FakeResponse:
     def __init__(self):
         self.done = False
+        self.deferred = False
         self.messages = []
+        self.modals = []
+        self.edits = []
 
     def is_done(self):
         return self.done
@@ -197,6 +259,28 @@ class FakeResponse:
         self.done = True
         self.messages.append((content, kwargs))
 
+    async def send_modal(self, modal):
+        if self.done:
+            raise AssertionError("response already done")
+
+        self.done = True
+        self.modals.append(modal)
+
+    async def edit_message(self, **kwargs):
+        if self.done:
+            raise AssertionError("response already done")
+
+        self.done = True
+        self.edits.append((kwargs.get("content"), kwargs))
+
+    async def defer(self, **kwargs):
+        if self.done:
+            raise AssertionError("response already done")
+
+        self.done = True
+        self.deferred = True
+
+    
 
 class FakeFollowup:
     def __init__(self):
@@ -233,26 +317,43 @@ class FakeBot:
 
 
 def reset_all():
-    conn = app.db_connect()
-
-    for table in (
-        "application_answers",
-        "application_submissions",
-        "application_questions",
-        "application_forms",
-        "guild_module_state",
-        "guild_modules",
-        "guild_configs",
-        "guild_entitlements",
-    ):
-        conn.execute(f"DELETE FROM {table}")
-
-    conn.commit()
-    conn.close()
+    """Clear all test data with retry logic for SQLite busy errors."""
+    max_retries = 5
+    for attempt in range(max_retries):
+        conn = app.db_connect()
+        try:
+            for table in (
+                "application_answers",
+                "application_submissions",
+                "application_questions",
+                "application_forms",
+                "guild_module_state",
+                "guild_modules",
+                "guild_configs",
+                "guild_entitlements",
+                "tickets",
+                "ticket_panels",
+                "ticket_panel_categories",
+                "ticket_transcripts",
+                "ticket_snippets",
+                "ticket_blacklist",
+            ):
+                conn.execute(f"DELETE FROM {table}")
+            conn.commit()
+            conn.close()
+            break
+        except sqlite3.OperationalError as e:
+            conn.close()
+            if "locked" in str(e).lower() and attempt < max_retries - 1:
+                import time
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            raise
     app.state.module_enabled_cache.clear()
     app.state.module_mode_cache.clear()
     app.state.guild_entitlement_cache.clear()
     app.state.guild_config_cache.clear()
+    app.applications._APPLICATION_DRAFTS_FALLBACK.clear()
 
 
 def enable_applications(guild_id=GUILD_A):
@@ -320,6 +421,10 @@ class ApplicationsTestCase(unittest.TestCase):
             ADMIN_ID, permissions=FakePermissions(administrator=True)
         )
         self.member = FakeMember(MEMBER_ID)
+        # Add members to guild so get_member works
+        self.guild.add_member(self.actor)
+        self.guild.add_member(self.admin)
+        self.guild.add_member(self.member)
         self.bot = FakeBot(self.guild)
         self.cog = app.applications.ApplicationsCog(self.bot)
         self.group = app.bot.tree.get_command("application")
@@ -328,14 +433,16 @@ class ApplicationsTestCase(unittest.TestCase):
 
     def tearDown(self):
         reset_all()
+        self.guild._next_message_id = 190000000000020000
 
-    def interaction(self, user=None, channel=None, message=None):
+    def interaction(self, user=None, channel=None, message=None, data=None):
         return FakeInteraction(
             self.guild,
             user or self.actor,
             channel or self.panel_channel,
             client=self.bot,
             message=message,
+            data=data,
         )
 
     def invoke_app(self, name, interaction, *args, **kwargs):
@@ -2144,10 +2251,10 @@ class TestApplicationPanelPersistence(ApplicationsTestCase):
         self.assertEqual(len(clicked.response.messages), 1)
         content, kwargs = clicked.response.messages[0]
         self.assertTrue(kwargs.get("ephemeral"))
-        self.assertEqual(
-            content,
-            "Applications for Staff Application (2 questions) are "
-            "configured. Submission wizard will be enabled in Step 2.",
+        self.assertIsNone(content)
+        self.assertIn("Step 1/2", kwargs["embed"].title)
+        self.assertIsInstance(
+            kwargs["view"], app.applications.ApplicationWizardView
         )
         self.assertEqual(clicked.followup.messages, [])
         conn = app.db_connect()
@@ -2343,12 +2450,18 @@ class TestApplicationGuards(ApplicationsTestCase):
             "application panel": ("staff-app",),
         }
         leaves = self.leaf_commands()
+        admin_names = set(sample_args)
+        member_names = {"application status", "application withdraw"}
+        reviewer_names = {"application queue", "application review"}
         self.assertEqual(
             {command.qualified_name for command in leaves},
-            set(sample_args),
+            admin_names | member_names | reviewer_names,
         )
 
         for command in leaves:
+            if command.qualified_name not in admin_names:
+                continue
+
             interaction = self.interaction(self.member)
             asyncio.run(
                 command.callback(
@@ -2372,6 +2485,14 @@ class TestApplicationGuards(ApplicationsTestCase):
                 [],
                 command.qualified_name,
             )
+
+        status_ix = self.interaction(self.member)
+        self.invoke_app("status", status_ix)
+        self.assertIn("have not submitted", self.texts(status_ix))
+
+        withdraw_ix = self.interaction(self.member)
+        self.invoke_app("withdraw", withdraw_ix, 999)
+        self.assertIn("was not found", self.texts(withdraw_ix))
 
         self.assertEqual(app.db.list_application_forms(GUILD_A), [])
 
@@ -2449,7 +2570,7 @@ class TestApplicationGuards(ApplicationsTestCase):
         )
 
         leaves = self.leaf_commands()
-        self.assertEqual(len(leaves), 10)
+        self.assertEqual(len(leaves), 14)
 
         for command in leaves:
             self.assertEqual(
@@ -2510,11 +2631,15 @@ class TestApplicationRegistryAndHelp(ApplicationsTestCase):
         self.assertTrue(spec.tagline.strip())
         self.assertTrue(spec.tagline.isascii())
         self.assertEqual(set(spec.commands), set(APPLICATION_COMMANDS))
-        self.assertEqual(set(spec.admin_commands), set(APPLICATION_COMMANDS))
         self.assertEqual(
-            set(spec.admin_only_commands), set(APPLICATION_COMMANDS)
+            set(spec.admin_commands), set(APPLICATION_ADMIN_COMMANDS)
         )
-        self.assertEqual(spec.member_commands, ())
+        self.assertEqual(
+            set(spec.admin_only_commands), set(APPLICATION_ADMIN_COMMANDS)
+        )
+        self.assertEqual(
+            set(spec.member_commands), set(APPLICATION_MEMBER_COMMANDS)
+        )
 
         for command in spec.commands:
             description = spec.description_for(command)
@@ -2539,10 +2664,10 @@ class TestApplicationRegistryAndHelp(ApplicationsTestCase):
         group = self.group
         self.assertIsNotNone(group)
         self.assertEqual(group.name, "application")
-        self.assertLessEqual(len(group.commands), 3)
+        self.assertEqual(len(group.commands), 7)
         self.assertEqual(
             {child.name for child in group.commands},
-            {"form", "question", "panel"},
+            {"form", "question", "panel", "status", "withdraw", "queue", "review"},
         )
         leaves = self.leaf_commands()
         self.assertEqual(
@@ -2558,6 +2683,10 @@ class TestApplicationRegistryAndHelp(ApplicationsTestCase):
                 "application question remove",
                 "application question move",
                 "application panel",
+                "application status",
+                "application withdraw",
+                "application queue",
+                "application review",
             },
         )
         self.assertEqual(
@@ -2616,8 +2745,1379 @@ class TestApplicationRegistryAndHelp(ApplicationsTestCase):
         member_text = "\n".join(
             embed_text(embed) for embed in member_embeds
         )
-        self.assertNotIn("**Applications**", member_text)
-        self.assertNotIn("/application form create", member_text)
+        for embed in member_embeds:
+            self.assertLessEqual(len(embed.description or ""), 4096)
+            self.assertLessEqual(embed_total_chars(embed), 3600)
+
+        self.assertIn("**Applications**", member_text)
+
+        for command in APPLICATION_MEMBER_COMMANDS:
+            self.assertIn(command, member_text)
+
+        for command in APPLICATION_ADMIN_COMMANDS:
+            self.assertNotIn(command, member_text)
+
+def _set_modal_value(modal, question_id, value):
+    field = modal._inputs[question_id]
+
+    if isinstance(getattr(type(field), "value", None), property):
+        field._value = value
+    else:
+        field.value = value
+
+
+def _control(view, custom_id):
+    for child in view.children:
+        if getattr(child, "custom_id", None) == custom_id:
+            return child
+
+    raise AssertionError(f"control {custom_id!r} not found")
+
+
+class TestApplicationSubmissionDB(ApplicationsTestCase):
+    def test_submission_create_atomic_lookup_list_and_withdraw(self):
+        form = self.create_form(slug="staff-app", title="Staff Application")
+        q1 = app.db.add_application_question(
+            form.form_id, GUILD_A, "Why join?", "short"
+        )
+        q2 = app.db.add_application_question(
+            form.form_id, GUILD_A, "Notes?", "paragraph", required=False
+        )
+
+        with self.assertRaises(ValueError):
+            app.db.create_submission_with_answers(
+                form.form_id,
+                GUILD_A,
+                MEMBER_ID,
+                [
+                    {
+                        "question_id": q1,
+                        "question_snapshot": "Why join?",
+                        "answer_text": "To help",
+                        "position": 1,
+                    },
+                    {
+                        "question_id": q2,
+                        "question_snapshot": "Notes?",
+                        "answer_text": "Dup pos",
+                        "position": 1,
+                    },
+                ],
+            )
+
+        self.assertEqual(
+            app.db.list_user_submissions(GUILD_A, MEMBER_ID), []
+        )
+
+        sub = app.db.create_submission_with_answers(
+            form.form_id,
+            GUILD_A,
+            MEMBER_ID,
+            [
+                {
+                    "question_id": q1,
+                    "question_snapshot": "Why join?",
+                    "answer_text": "To help",
+                    "position": 1,
+                },
+                {
+                    "question_id": q2,
+                    "question_snapshot": "Notes?",
+                    "answer_text": None,
+                    "position": 2,
+                },
+            ],
+        )
+        self.assertEqual(sub.status, "pending")
+        answers = app.db.list_submission_answers(sub.submission_id)
+        self.assertEqual([a.position for a in answers], [1, 2])
+        self.assertEqual(answers[0].answer_text, "To help")
+        self.assertIsNone(answers[1].answer_text)
+        self.assertEqual(
+            app.db.get_active_submission(
+                GUILD_A, form.form_id, MEMBER_ID
+            ).submission_id,
+            sub.submission_id,
+        )
+        self.assertEqual(
+            app.db.get_latest_submission(
+                GUILD_A, form.form_id, MEMBER_ID
+            ).submission_id,
+            sub.submission_id,
+        )
+        self.assertEqual(
+            app.db.list_user_submissions(GUILD_A, MEMBER_ID, limit=0), []
+        )
+        self.assertEqual(app.db.list_user_submissions(GUILD_B, MEMBER_ID), [])
+
+        self.assertFalse(
+            app.db.withdraw_submission(sub.submission_id, GUILD_B, MEMBER_ID)
+        )
+        self.assertFalse(
+            app.db.withdraw_submission(sub.submission_id, GUILD_A, ACTOR_ID)
+        )
+        self.assertTrue(
+            app.db.withdraw_submission(sub.submission_id, GUILD_A, MEMBER_ID)
+        )
+        self.assertFalse(
+            app.db.withdraw_submission(sub.submission_id, GUILD_A, MEMBER_ID)
+        )
+        self.assertIsNone(
+            app.db.get_active_submission(GUILD_A, form.form_id, MEMBER_ID)
+        )
+        self.assertEqual(
+            app.db.get_submission(sub.submission_id).status, "withdrawn"
+        )
+        self.assertEqual(
+            app.db.get_latest_submission(
+                GUILD_A, form.form_id, MEMBER_ID
+            ).status,
+            "withdrawn",
+        )
+
+
+class TestApplicationSubmissionEngine(ApplicationsTestCase):
+    def test_direct_modal_routing_and_submit(self):
+        form = self.create_form(slug="direct-app", title="Direct App")
+        q1 = app.db.add_application_question(
+            form.form_id, GUILD_A, "Your timezone?", "short"
+        )
+        q2 = app.db.add_application_question(
+            form.form_id, GUILD_A, "Why join?", "paragraph", required=False
+        )
+        form, message, view, _ = self.post_panel(form)
+
+        clicked = self.interaction(self.member, message=message)
+        asyncio.run(view.apply_button.callback(clicked))
+        self.assertEqual(clicked.response.messages, [])
+        self.assertEqual(len(clicked.response.modals), 1)
+        modal = clicked.response.modals[0]
+        self.assertIsInstance(modal, app.applications.ApplicationDirectModal)
+
+        _set_modal_value(modal, q1, "IST")
+        _set_modal_value(modal, q2, "")
+        submitted = self.interaction(self.member, message=message)
+        asyncio.run(modal.on_submit(submitted))
+        text = self.texts(submitted)
+        self.assertIn("Application submitted!", text)
+        subs = app.db.list_user_submissions(GUILD_A, MEMBER_ID)
+        self.assertEqual(len(subs), 1)
+        self.assertIn(f"**#{subs[0].submission_id}**", text)
+        answers = app.db.list_submission_answers(subs[0].submission_id)
+        self.assertEqual([a.answer_text for a in answers], ["IST", None])
+
+        # Long prompt (>45 chars) routes to wizard instead of direct modal.
+        long_form = self.create_form(slug="long-prompt", title="Long Prompt")
+        app.db.add_application_question(
+            long_form.form_id, GUILD_A, "P" * 46, "short"
+        )
+        qs = app.db.list_application_questions(long_form.form_id)
+        self.assertFalse(app.applications._can_use_direct_modal(qs))
+
+        # 6 short questions route to wizard (2 modal steps: 5 + 1).
+        six_form = self.create_form(slug="six-app", title="Six App")
+        for idx in range(1, 7):
+            app.db.add_application_question(
+                six_form.form_id, GUILD_A, f"Q{idx}", "short"
+            )
+        six_qs = app.db.list_application_questions(six_form.form_id)
+        self.assertFalse(app.applications._can_use_direct_modal(six_qs))
+        self.assertEqual(
+            [len(s) for s in app.applications._build_wizard_steps(six_qs)],
+            [5, 1],
+        )
+
+    def test_wizard_full_flow_back_cancel_wrong_user_and_expiry(self):
+        form = self.create_form(slug="wiz-app", title="Wizard App")
+        q1 = app.db.add_application_question(
+            form.form_id, GUILD_A, "Timezone?", "short"
+        )
+        q2 = app.db.add_application_question(
+            form.form_id, GUILD_A, "Notes?", "paragraph", required=False
+        )
+        q3 = app.db.add_application_question(
+            form.form_id, GUILD_A, "Can you use voice?", "yes_no"
+        )
+        q4 = app.db.add_application_question(
+            form.form_id,
+            GUILD_A,
+            "Pick team",
+            "choice",
+            options="Alpha, Beta, Gamma",
+        )
+        form, message, panel_view, _ = self.post_panel(form)
+
+        start = self.interaction(self.member, message=message)
+        asyncio.run(panel_view.apply_button.callback(start))
+        view0 = start.response.messages[0][1]["view"]
+        embed0 = start.response.messages[0][1]["embed"]
+        self.assertIn("Step 1/3", embed0.title)
+
+        # Another member cannot operate someone else's wizard.
+        intruder = self.interaction(self.actor, message=message)
+        self.assertFalse(asyncio.run(view0.interaction_check(intruder)))
+        self.assertIn("Only the member", self.texts(intruder))
+
+        # Step 1: text batch modal.
+        open_modal = self.interaction(self.member, message=message)
+        asyncio.run(_control(view0, "app_wiz:answer").callback(open_modal))
+        modal = open_modal.response.modals[0]
+        _set_modal_value(modal, q1, "IST")
+        _set_modal_value(modal, q2, "")
+        step1_done = self.interaction(self.member, message=message)
+        asyncio.run(modal.on_submit(step1_done))
+        embed1 = step1_done.response.edits[0][1]["embed"]
+        view1 = step1_done.response.edits[0][1]["view"]
+        self.assertIn("Step 2/3", embed1.title)
+
+        # Step 2: yes_no -> Yes.
+        step2_done = self.interaction(self.member, message=message)
+        asyncio.run(_control(view1, "app_wiz:yes").callback(step2_done))
+        view2 = step2_done.response.edits[0][1]["view"]
+        self.assertIn("Step 3/3", step2_done.response.edits[0][1]["embed"].title)
+
+        # Back keeps previous answer and exposes Continue.
+        backed = self.interaction(self.member, message=message)
+        asyncio.run(_control(view2, "app_wiz:back").callback(backed))
+        backed_view = backed.response.edits[0][1]["view"]
+        continued = self.interaction(self.member, message=message)
+        asyncio.run(
+            _control(backed_view, "app_wiz:continue").callback(continued)
+        )
+        view2_again = continued.response.edits[0][1]["view"]
+
+        # Step 3: choice select -> review.
+        selected = self.interaction(
+            self.member, message=message, data={"values": ["Beta"]}
+        )
+        asyncio.run(
+            _control(view2_again, "app_wiz:select").callback(selected)
+        )
+        review_embed = selected.response.edits[0][1]["embed"]
+        review_view = selected.response.edits[0][1]["view"]
+        self.assertTrue(review_embed.title.startswith("Review Application"))
+
+        # Submit.
+        finished = self.interaction(self.member, message=message)
+        asyncio.run(_control(review_view, "app_wiz:submit").callback(finished))
+        done_embed = finished.response.edits[0][1]["embed"]
+        self.assertEqual(done_embed.title, "Application Submitted")
+        subs = app.db.list_user_submissions(GUILD_A, MEMBER_ID)
+        self.assertEqual(len(subs), 1)
+        self.assertEqual(
+            [
+                a.answer_text
+                for a in app.db.list_submission_answers(subs[0].submission_id)
+            ],
+            ["IST", None, "Yes", "Beta"],
+        )
+        self.assertEqual(self.bot._application_drafts, {})
+
+        # Cancel flow clears draft without saving.
+        other_user = FakeMember(19255)
+        start_cancel = self.interaction(other_user, message=message)
+        asyncio.run(panel_view.apply_button.callback(start_cancel))
+        cancel_view = start_cancel.response.messages[0][1]["view"]
+        cancelled = self.interaction(other_user, message=message)
+        asyncio.run(_control(cancel_view, "app_wiz:cancel").callback(cancelled))
+        self.assertEqual(
+            cancelled.response.edits[0][0],
+            "Application cancelled. No submission was saved.",
+        )
+        self.assertEqual(app.db.list_user_submissions(GUILD_A, 19255), [])
+        self.assertEqual(self.bot._application_drafts, {})
+
+        # Expired draft rejects interaction and cleans itself up.
+        exp_user = FakeMember(19256)
+        start_exp = self.interaction(exp_user, message=message)
+        asyncio.run(panel_view.apply_button.callback(start_exp))
+        exp_view = start_exp.response.messages[0][1]["view"]
+        key = app.applications._draft_key(GUILD_A, form.form_id, exp_user.id)
+        self.bot._application_drafts[key].expires_at = time.monotonic() - 1
+        expired_ix = self.interaction(exp_user, message=message)
+        asyncio.run(_control(exp_view, "app_wiz:answer").callback(expired_ix))
+        self.assertIn("expired", self.texts(expired_ix))
+        self.assertNotIn(key, self.bot._application_drafts)
+
+    def test_eligibility_guards(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        empty_form = self.create_form(slug="empty-app", title="Empty App")
+        _, _, err = asyncio.run(
+            app.applications._check_application_eligibility(
+                self.guild, self.member, empty_form.form_id, now=now
+            )
+        )
+        self.assertIn("no questions configured", err)
+
+        gated = self.create_form(
+            slug="gated-app",
+            title="Gated App",
+            required_role_id=REQUIRED_ROLE_ID,
+            min_account_days=7,
+            cooldown_hours=24,
+        )
+        q1 = app.db.add_application_question(
+            gated.form_id, GUILD_A, "Why?", "short"
+        )
+
+        # Required role deleted from guild.
+        _, _, err = asyncio.run(
+            app.applications._check_application_eligibility(
+                self.guild, self.member, gated.form_id, now=now
+            )
+        )
+        self.assertIn("role that no longer exists", err)
+
+        # Add role to guild; member lacks it.
+        self.guild.add_role(self.required_role)
+        _, _, err = asyncio.run(
+            app.applications._check_application_eligibility(
+                self.guild, self.member, gated.form_id, now=now
+            )
+        )
+        self.assertIn("Verified", err)
+
+        # Unknown account age.
+        no_age = FakeMember(MEMBER_ID, roles=[self.required_role])
+        _, _, err = asyncio.run(
+            app.applications._check_application_eligibility(
+                self.guild, no_age, gated.form_id, now=now
+            )
+        )
+        self.assertIn("account age", err)
+
+        # Account too young.
+        young = FakeMember(
+            MEMBER_ID,
+            roles=[self.required_role],
+            created_at=now - datetime.timedelta(days=2),
+        )
+        _, _, err = asyncio.run(
+            app.applications._check_application_eligibility(
+                self.guild, young, gated.form_id, now=now
+            )
+        )
+        self.assertIn("at least **7 day(s)**", err)
+
+        # Eligible member passes.
+        eligible = FakeMember(
+            MEMBER_ID,
+            roles=[self.required_role],
+            created_at=now - datetime.timedelta(days=10),
+        )
+        _, qs, err = asyncio.run(
+            app.applications._check_application_eligibility(
+                self.guild, eligible, gated.form_id, now=now
+            )
+        )
+        self.assertIsNone(err)
+        self.assertEqual(len(qs), 1)
+
+        # Pending submission locks re-apply.
+        sub = app.db.create_submission_with_answers(
+            gated.form_id,
+            GUILD_A,
+            MEMBER_ID,
+            [{"question_id": q1, "question_snapshot": "Why?", "answer_text": "A", "position": 1}],
+        )
+        _, _, err = asyncio.run(
+            app.applications._check_application_eligibility(
+                self.guild, eligible, gated.form_id, now=now
+            )
+        )
+        self.assertIn("active submission", err)
+
+        # Hold submission also locks re-apply.
+        conn = app.db_connect()
+        try:
+            conn.execute(
+                "UPDATE application_submissions SET status = 'hold' "
+                "WHERE submission_id = ?",
+                (sub.submission_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        _, _, err = asyncio.run(
+            app.applications._check_application_eligibility(
+                self.guild, eligible, gated.form_id, now=now
+            )
+        )
+        self.assertIn("hold", err)
+
+        # Denied 1 hour ago triggers cooldown; 25 hours ago clears it.
+        conn = app.db_connect()
+        try:
+            conn.execute(
+                "UPDATE application_submissions SET status = 'denied', "
+                "reviewed_at = ? WHERE submission_id = ?",
+                ((now - datetime.timedelta(hours=1)).isoformat(), sub.submission_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        _, _, err = asyncio.run(
+            app.applications._check_application_eligibility(
+                self.guild, eligible, gated.form_id, now=now
+            )
+        )
+        self.assertIn("cooldown", err)
+
+        conn = app.db_connect()
+        try:
+            conn.execute(
+                "UPDATE application_submissions SET reviewed_at = ? "
+                "WHERE submission_id = ?",
+                ((now - datetime.timedelta(hours=25)).isoformat(), sub.submission_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        _, _, err = asyncio.run(
+            app.applications._check_application_eligibility(
+                self.guild, eligible, gated.form_id, now=now
+            )
+        )
+        self.assertIsNone(err)
+
+    def test_status_and_withdraw_commands_and_pagination(self):
+        empty = self.interaction(self.member)
+        self.invoke_app("status", empty)
+        self.assertIn("have not submitted", self.texts(empty))
+
+        form = self.create_form(slug="staff-app", title="Staff Application")
+        q1 = app.db.add_application_question(
+            form.form_id, GUILD_A, "Why?", "short"
+        )
+        sub = app.db.create_submission_with_answers(
+            form.form_id,
+            GUILD_A,
+            MEMBER_ID,
+            [{"question_id": q1, "question_snapshot": "Why?", "answer_text": "Hi", "position": 1}],
+        )
+
+        # Withdraw validation guards.
+        for bad_id, expected in (
+            (0, "positive number"),
+            (999999, "was not found"),
+        ):
+            ix = self.interaction(self.member)
+            self.invoke_app("withdraw", ix, bad_id)
+            self.assertIn(expected, self.texts(ix))
+
+        wrong_owner = self.interaction(self.actor)
+        self.invoke_app("withdraw", wrong_owner, sub.submission_id)
+        self.assertIn("only withdraw your own", self.texts(wrong_owner))
+
+        # Status shows pending submission.
+        status_ix = self.interaction(self.member)
+        self.invoke_app("status", status_ix)
+        status_text = embed_text(all_embeds(status_ix)[0])
+        self.assertIn(f"#{sub.submission_id}", status_text)
+        self.assertIn("pending", status_text)
+        self.assertIn("staff-app", status_text)
+
+        # Withdraw succeeds, repeating fails as withdrawn.
+        ok = self.interaction(self.member)
+        self.invoke_app("withdraw", ok, sub.submission_id)
+        self.assertIn("has been withdrawn", self.texts(ok))
+        again = self.interaction(self.member)
+        self.invoke_app("withdraw", again, sub.submission_id)
+        self.assertIn("withdrawn", self.texts(again))
+        self.assertIn("cannot be withdrawn", self.texts(again))
+
+        # Pagination stays under 3600 budget across 25 submissions.
+        pager_user = FakeMember(19288)
+        for idx in range(25):
+            f = self.create_form(
+                slug=f"page-{idx:02d}-" + "x" * 35,
+                title=f"Form {idx:02d} " + "T" * 70,
+            )
+            fq = app.db.add_application_question(
+                f.form_id, GUILD_A, "Why?", "short"
+            )
+            s = app.db.create_submission_with_answers(
+                f.form_id,
+                GUILD_A,
+                pager_user.id,
+                [{"question_id": fq, "question_snapshot": "Why?", "answer_text": "Ok", "position": 1}],
+            )
+            conn = app.db_connect()
+            try:
+                conn.execute(
+                    "UPDATE application_submissions SET review_reason = ? "
+                    "WHERE submission_id = ?",
+                    ("R" * 180, s.submission_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        paged_ix = self.interaction(pager_user)
+        self.invoke_app("status", paged_ix)
+        embeds = all_embeds(paged_ix)
+        self.assertGreaterEqual(len(embeds), 2)
+        for index, embed in enumerate(embeds, start=1):
+            self.assertLessEqual(len(embed.description or ""), 4096)
+            self.assertLessEqual(embed_total_chars(embed), 3600, index)
+            self.assertEqual(
+                getattr(embed.footer, "text", None),
+                f"Page {index}/{len(embeds)}",
+            )
+
+
+class TestApplicationReviewStep3(ApplicationsTestCase):
+    """Step 3: Review flow, role updates, DMs, interview tickets, and startup restore."""
+
+    def setUp(self):
+        super().setUp()
+        # Enable tickets module for interview ticket tests
+        app.set_guild_mode(
+            GUILD_A, "custom", {"core", "community.applications", "community.tickets"}
+        )
+        app.state.module_enabled_cache.pop(GUILD_A, None)
+        app.state.module_mode_cache.pop(GUILD_A, None)
+        # Set up ticket category and support role
+        self.ticket_category = self.guild.add_channel(
+            FakeChannel(self.guild, 190000000000006001, "tickets-category")
+        )
+        self.support_role = FakeRole(19105, "Support")
+        self.guild.add_role(self.support_role)
+        # Add bot as guild member (me) for interview ticket creation
+        self.bot_member = FakeMember(BOT_ID)
+        self.guild.add_member(self.bot_member)
+        self.guild.me = self.bot_member
+        app.db.save_ticket_settings(
+            app.db.TicketSettings(
+                guild_id=GUILD_A,
+                category_id=self.ticket_category.id,
+                support_role_id=self.support_role.id,
+                log_channel_id=None,
+                ticket_counter=0,
+            )
+        )
+
+    def _make_form_with_review(
+        self,
+        slug="staff-app",
+        title="Staff Application",
+        reviewer_role_id=REVIEWER_ROLE_ID,
+        accept_role_id=ACCEPT_ROLE_ID,
+        remove_role_id=REMOVE_ROLE_ID,
+    ):
+        return self.create_form(
+            slug=slug,
+            title=title,
+            review_channel_id=REVIEW_CHANNEL_ID,
+            reviewer_role_id=reviewer_role_id,
+            accept_role_id=accept_role_id,
+            remove_role_id=remove_role_id,
+        )
+
+    def _submit_application(self, form, applicant=None, answers=None):
+        applicant = applicant or self.member
+        if answers is None:
+            q1 = app.db.add_application_question(
+                form.form_id, GUILD_A, "Why?", "short"
+            )
+            answers = [
+                {
+                    "question_id": q1,
+                    "question_snapshot": "Why?",
+                    "answer_text": "I want to help.",
+                    "position": 1,
+                }
+            ]
+        return app.db.create_submission_with_answers(
+            form.form_id, GUILD_A, applicant.id, answers
+        )
+
+    # --- db.review_submission atomic transitions ---
+    def test_review_submission_atomic_transitions(self):
+        form = self._make_form_with_review()
+        sub = self._submit_application(form)
+
+        # pending -> hold
+        ok = app.db.review_submission(
+            sub.submission_id, GUILD_A, "hold", reviewer_id=ACTOR_ID, reason="Need more info"
+        )
+        self.assertTrue(ok)
+        held = app.db.get_submission(sub.submission_id)
+        self.assertEqual(held.status, "hold")
+        self.assertEqual(held.reviewer_id, ACTOR_ID)
+        self.assertEqual(held.review_reason, "Need more info")
+
+        # hold -> accepted
+        ok = app.db.review_submission(
+            held.submission_id, GUILD_A, "accepted", reviewer_id=ACTOR_ID, reason="Good"
+        )
+        self.assertTrue(ok)
+        accepted = app.db.get_submission(held.submission_id)
+        self.assertEqual(accepted.status, "accepted")
+
+        # New pending submission -> denied
+        sub2 = self._submit_application(form)
+        ok = app.db.review_submission(
+            sub2.submission_id, GUILD_A, "denied", reviewer_id=ACTOR_ID, reason="Not qualified"
+        )
+        self.assertTrue(ok)
+        denied = app.db.get_submission(sub2.submission_id)
+        self.assertEqual(denied.status, "denied")
+
+        # Invalid transition: accepted -> hold (should fail, not from pending/hold)
+        ok = app.db.review_submission(
+            accepted.submission_id, GUILD_A, "hold", reviewer_id=ACTOR_ID, reason="Oops"
+        )
+        self.assertFalse(ok)
+        still_accepted = app.db.get_submission(accepted.submission_id)
+        self.assertEqual(still_accepted.status, "accepted")
+
+        # Invalid transition: denied -> accepted (should fail)
+        ok = app.db.review_submission(
+            denied.submission_id, GUILD_A, "accepted", reviewer_id=ACTOR_ID, reason="Changed mind"
+        )
+        self.assertFalse(ok)
+        still_denied = app.db.get_submission(denied.submission_id)
+        self.assertEqual(still_denied.status, "denied")
+
+        # Invalid transition: withdrawn -> anything
+        sub3 = self._submit_application(form)
+        app.db.withdraw_submission(sub3.submission_id, GUILD_A, sub3.applicant_id)
+        ok = app.db.review_submission(
+            sub3.submission_id, GUILD_A, "accepted", reviewer_id=ACTOR_ID
+        )
+        self.assertFalse(ok)
+
+        # Invalid status value
+        with self.assertRaises(ValueError):
+            app.db.review_submission(
+                sub.submission_id, GUILD_A, "invalid", reviewer_id=ACTOR_ID
+            )
+
+    # --- db.list_open_review_submissions ---
+    def test_list_open_review_submissions_filters_correctly(self):
+        form = self._make_form_with_review()
+
+        # pending with review message
+        sub1 = self._submit_application(form)
+        app.db.set_submission_review_message(sub1.submission_id, REVIEW_CHANNEL_ID, 1001)
+
+        # hold with review message
+        sub2 = self._submit_application(form)
+        app.db.set_submission_review_message(sub2.submission_id, REVIEW_CHANNEL_ID, 1002)
+        app.db.review_submission(sub2.submission_id, GUILD_A, "hold", reviewer_id=ACTOR_ID)
+
+        # pending WITHOUT review message (should not appear)
+        sub3 = self._submit_application(form)
+
+        # accepted with review message (should not appear)
+        sub4 = self._submit_application(form)
+        app.db.set_submission_review_message(sub4.submission_id, REVIEW_CHANNEL_ID, 1004)
+        app.db.review_submission(sub4.submission_id, GUILD_A, "accepted", reviewer_id=ACTOR_ID)
+
+        # denied with review message (should not appear)
+        sub5 = self._submit_application(form)
+        app.db.set_submission_review_message(sub5.submission_id, REVIEW_CHANNEL_ID, 1005)
+        app.db.review_submission(sub5.submission_id, GUILD_A, "denied", reviewer_id=ACTOR_ID)
+
+        # withdrawn with review message (should not appear)
+        sub6 = self._submit_application(form)
+        app.db.set_submission_review_message(sub6.submission_id, REVIEW_CHANNEL_ID, 1006)
+        app.db.withdraw_submission(sub6.submission_id, GUILD_A, sub6.applicant_id)
+
+        open_subs = app.db.list_open_review_submissions()
+        ids = {s.submission_id for s in open_subs}
+        self.assertEqual(ids, {sub1.submission_id, sub2.submission_id})
+        for s in open_subs:
+            self.assertIn(s.status, ("pending", "hold"))
+            self.assertIsNotNone(s.review_channel_id)
+            self.assertIsNotNone(s.review_message_id)
+
+    # --- db.set_submission_interview_ticket linking once ---
+    def test_set_submission_interview_ticket_atomic(self):
+        form = self._make_form_with_review()
+        sub = self._submit_application(form)
+
+        # First link succeeds
+        ok = app.db.set_submission_interview_ticket(sub.submission_id, GUILD_A, 42)
+        self.assertTrue(ok)
+        linked = app.db.get_submission(sub.submission_id)
+        self.assertEqual(linked.interview_ticket_id, 42)
+
+        # Second link on same submission fails (already linked)
+        ok = app.db.set_submission_interview_ticket(sub.submission_id, GUILD_A, 99)
+        self.assertFalse(ok)
+        still_42 = app.db.get_submission(sub.submission_id)
+        self.assertEqual(still_42.interview_ticket_id, 42)
+
+        # Link on different submission succeeds
+        sub2 = self._submit_application(form)
+        ok = app.db.set_submission_interview_ticket(sub2.submission_id, GUILD_A, 99)
+        self.assertTrue(ok)
+
+        # Link on wrong guild fails
+        ok = app.db.set_submission_interview_ticket(sub2.submission_id, GUILD_B, 100)
+        self.assertFalse(ok)
+
+    # --- ApplicationReviewView permission guards + ApplicationReviewReasonModal ---
+    def _make_review_view(self, submission, status="pending", has_interview=False):
+        return app.applications.ApplicationReviewView(
+            submission.submission_id,
+            status=status,
+            has_interview_ticket=has_interview,
+            bot=self.bot,
+        )
+
+    def _make_modal(self, submission_id, target_status, bot=None):
+        return app.applications.ApplicationReviewReasonModal(
+            submission_id, target_status, bot=bot or self.bot
+        )
+
+    async def _guard_reviewer_action(
+        self, interaction, allowed_statuses, submission_id=None
+    ):
+        # Mirrors ApplicationReviewView._guard_reviewer_action
+        guild = getattr(interaction, "guild", None)
+        if guild is None:
+            return None, None, None
+        if not app.modules_runtime.is_module_enabled(guild.id, app.applications.APPLICATION_MODULE_ID):
+            return None, None, None
+        submission = await asyncio.to_thread(app.db.get_submission, submission_id or self.submission_id)
+        if submission is None or submission.guild_id != guild.id:
+            return None, None, None
+        form = await asyncio.to_thread(app.db.get_application_form, submission.form_id)
+        if not app.applications._is_reviewer(interaction.user, form, guild):
+            return None, None, None
+        if submission.status not in allowed_statuses:
+            return None, None, None
+        return guild, submission, form
+
+    def test_review_view_permission_guards(self):
+        form = self._make_form_with_review(reviewer_role_id=REVIEWER_ROLE_ID)
+        self.guild.add_role(FakeRole(REVIEWER_ROLE_ID, "Reviewer"))
+        sub = self._submit_application(form)
+
+        # Member without reviewer role or manage_guild -> blocked
+        member_ix = self.interaction(self.member)
+        asyncio.run(member_ix.response.defer())  # defer for modal
+        view = self._make_review_view(sub)
+        # Simulate Accept button press -> should be blocked
+        # The callback checks permissions, so we test via _is_reviewer directly
+        self.assertFalse(app.applications._is_reviewer(self.member, form, self.guild))
+
+        # Reviewer role -> allowed
+        reviewer = FakeMember(19210, roles=[FakeRole(REVIEWER_ROLE_ID, "Reviewer")])
+        self.assertTrue(app.applications._is_reviewer(reviewer, form, self.guild))
+
+        # Manage Server -> allowed
+        manager = FakeMember(19211, permissions=FakePermissions(manage_guild=True))
+        self.assertTrue(app.applications._is_reviewer(manager, form, self.guild))
+
+        # Administrator -> allowed
+        admin = FakeMember(19212, permissions=FakePermissions(administrator=True))
+        self.assertTrue(app.applications._is_reviewer(admin, form, self.guild))
+
+        # No reviewer role configured -> only manage_guild works
+        form2 = self._make_form_with_review(slug="other-form", reviewer_role_id=None)
+        plain = FakeMember(19213)
+        self.assertFalse(app.applications._is_reviewer(plain, form2, self.guild))
+        self.assertTrue(app.applications._is_reviewer(manager, form2, self.guild))
+
+    def test_review_reason_modal_submit(self):
+        form = self._make_form_with_review()
+        sub = self._submit_application(form)
+
+        # Accept modal
+        modal = self._make_modal(sub.submission_id, "accepted")
+        interaction = self.interaction(self.actor)
+        asyncio.run(interaction.response.defer())
+        asyncio.run(modal.on_submit(interaction))
+        updated = app.db.get_submission(sub.submission_id)
+        self.assertEqual(updated.status, "accepted")
+        self.assertEqual(updated.reviewer_id, ACTOR_ID)
+
+        # Deny modal
+        sub2 = self._submit_application(form)
+        modal2 = self._make_modal(sub2.submission_id, "denied")
+        interaction2 = self.interaction(self.actor)
+        asyncio.run(interaction2.response.defer())
+        asyncio.run(modal2.on_submit(interaction2))
+        denied = app.db.get_submission(sub2.submission_id)
+        self.assertEqual(denied.status, "denied")
+
+        # Hold modal
+        sub3 = self._submit_application(form)
+        modal3 = self._make_modal(sub3.submission_id, "hold")
+        interaction3 = self.interaction(self.actor)
+        asyncio.run(interaction3.response.defer())
+        asyncio.run(modal3.on_submit(interaction3))
+        held = app.db.get_submission(sub3.submission_id)
+        self.assertEqual(held.status, "hold")
+
+    # --- _apply_accept_roles ---
+    def test_apply_accept_roles_grants_and_removes(self):
+        form = self._make_form_with_review(
+            accept_role_id=ACCEPT_ROLE_ID, remove_role_id=REMOVE_ROLE_ID
+        )
+        self.guild.add_role(self.accept_role)
+        self.guild.add_role(self.remove_role)
+        sub = self._submit_application(form)
+
+        # Member has remove_role initially
+        applicant_member = FakeMember(
+            sub.applicant_id,
+            roles=[FakeRole(REMOVE_ROLE_ID, "Applicant")],
+            created_at=datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30),
+        )
+        self.guild.add_member(applicant_member)
+
+        notes = asyncio.run(
+            app.applications._apply_accept_roles(self.guild, sub, form, reviewer_id=ACTOR_ID)
+        )
+        self.assertIn(f"Granted **{self.accept_role.name}**.", "\n".join(notes))
+        self.assertIn(f"Removed **{self.remove_role.name}**.", "\n".join(notes))
+
+        # Already has accept role -> notes it
+        sub2 = self._submit_application(form)
+        applicant2 = FakeMember(
+            sub2.applicant_id,
+            roles=[FakeRole(ACCEPT_ROLE_ID, "Member")],
+        )
+        self.guild.add_member(applicant2)
+        notes2 = asyncio.run(
+            app.applications._apply_accept_roles(self.guild, sub2, form, reviewer_id=ACTOR_ID)
+        )
+        self.assertIn("already had **Member**.", "\n".join(notes2))
+
+        # Missing roles -> skipped gracefully
+        form3 = self._make_form_with_review(slug="missing-roles", accept_role_id=99999, remove_role_id=88888)
+        sub3 = self._submit_application(form3)
+        notes3 = asyncio.run(
+            app.applications._apply_accept_roles(self.guild, sub3, form3, reviewer_id=ACTOR_ID)
+        )
+        self.assertIn("Accept role no longer exists.", "\n".join(notes3))
+        self.assertIn("Remove role no longer exists.", "\n".join(notes3))
+
+        # Applicant not in server -> skipped
+        form4 = self._make_form_with_review(slug="not-in-server")
+        # Create submission with a user ID that doesn't exist in the guild
+        q4 = app.db.add_application_question(form4.form_id, GUILD_A, "Why?", "short")
+        sub4 = app.db.create_submission_with_answers(
+            form4.form_id, GUILD_A, 999999,  # Non-existent user ID
+            [{"question_id": q4, "question_snapshot": "Why?", "answer_text": "Test", "position": 1}]
+        )
+        notes4 = asyncio.run(
+            app.applications._apply_accept_roles(self.guild, sub4, form4, reviewer_id=ACTOR_ID)
+        )
+        self.assertIn("no longer in the server", "\n".join(notes4))
+
+        # Form deleted -> no roles changed
+        notes5 = asyncio.run(
+            app.applications._apply_accept_roles(self.guild, sub, None, reviewer_id=ACTOR_ID)
+        )
+        self.assertIn("Form was deleted", "\n".join(notes5))
+
+    # --- _dm_applicant_decision ---
+    def test_dm_applicant_decision_sent_and_forbidden(self):
+        form = self._make_form_with_review()
+        sub = self._submit_application(form)
+
+        # DM succeeds
+        applicant = FakeMember(
+            sub.applicant_id,
+            created_at=datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30),
+        )
+        dm_sent = []
+        async def fake_send(**kwargs):
+            dm_sent.append(kwargs)
+        applicant.send = fake_send
+        self.guild.add_member(applicant)
+
+        sent = asyncio.run(
+            app.applications._dm_applicant_decision(self.bot, self.guild, sub, form, "accepted", reason="Welcome!")
+        )
+        self.assertTrue(sent)
+        self.assertEqual(len(dm_sent), 1)
+        self.assertIn("Accepted", dm_sent[0]["embed"].description)
+
+        # DM forbidden -> returns False
+        applicant2 = FakeMember(sub.applicant_id)
+        async def forbidden_send(**kwargs):
+            raise discord.Forbidden(SimpleNamespace(status=403), "Cannot send")
+        applicant2.send = forbidden_send
+        self.guild.add_member(applicant2)
+
+        sent2 = asyncio.run(
+            app.applications._dm_applicant_decision(self.bot, self.guild, sub, form, "denied")
+        )
+        self.assertFalse(sent2)
+
+        # No send method (user not found) -> returns False
+        sent3 = asyncio.run(
+            app.applications._dm_applicant_decision(self.bot, self.guild, sub, form, "hold")
+        )
+        self.assertFalse(sent3)
+
+    # --- /application withdraw refreshes review card to withdrawn ---
+    def test_withdraw_refreshes_review_card(self):
+        form = self._make_form_with_review()
+        sub = self._submit_application(form)
+
+        # Post review card
+        self.review_channel.send_error = None
+        answers = app.db.list_submission_answers(sub.submission_id)
+        posted, _ = asyncio.run(
+            app.applications._post_application_review_card(
+                self.guild, self.bot, sub, form, answers, applicant=self.member
+            )
+        )
+        self.assertTrue(posted)
+        # Re-fetch submission to get updated review_message_id
+        sub = app.db.get_submission(sub.submission_id)
+        self.assertIsNotNone(sub.review_message_id)
+
+        # Withdraw via command
+        withdraw_ix = self.interaction(self.member)
+        self.invoke_app("withdraw", withdraw_ix, sub.submission_id)
+        self.assertIn("has been withdrawn", self.texts(withdraw_ix))
+
+        # Review card should be refreshed to withdrawn with disabled buttons
+        review_msg = self.review_channel.messages.get(sub.review_message_id)
+        self.assertIsNotNone(review_msg)
+        self.assertTrue(len(review_msg.edits) >= 1)
+        last_edit = review_msg.edits[-1]
+        self.assertIn("view", last_edit)
+        view = last_edit["view"]
+        self.assertIsInstance(view, app.applications.ApplicationReviewView)
+        for child in view.children:
+            self.assertTrue(child.disabled, f"Button {child.label} should be disabled after withdraw")
+
+    # --- register_application_views restores open pending/hold review views ---
+    def test_register_application_views_restores_review_views(self):
+        form = self._make_form_with_review()
+
+        # pending with review message
+        sub1 = self._submit_application(form)
+        app.db.set_submission_review_message(sub1.submission_id, REVIEW_CHANNEL_ID, 2001)
+
+        # hold with review message
+        sub2 = self._submit_application(form)
+        app.db.set_submission_review_message(sub2.submission_id, REVIEW_CHANNEL_ID, 2002)
+        app.db.review_submission(sub2.submission_id, GUILD_A, "hold", reviewer_id=ACTOR_ID)
+
+        # accepted with review message (should NOT restore view)
+        sub3 = self._submit_application(form)
+        app.db.set_submission_review_message(sub3.submission_id, REVIEW_CHANNEL_ID, 2003)
+        app.db.review_submission(sub3.submission_id, GUILD_A, "accepted", reviewer_id=ACTOR_ID)
+
+        # pending WITHOUT review message (should NOT restore)
+        sub4 = self._submit_application(form)
+
+        registered = asyncio.run(app.applications.register_application_views(self.bot))
+        # Should restore 2 views (sub1 pending, sub2 hold)
+        self.assertGreaterEqual(registered, 2)
+
+        # Views should be in bot's added_views
+        review_views = [
+            v for v in self.bot.added_views
+            if isinstance(v, app.applications.ApplicationReviewView)
+        ]
+        self.assertGreaterEqual(len(review_views), 2)
+        restored_ids = {v.submission_id for v in review_views}
+        self.assertIn(sub1.submission_id, restored_ids)
+        self.assertIn(sub2.submission_id, restored_ids)
+        self.assertNotIn(sub3.submission_id, restored_ids)  # accepted -> no view
+        self.assertNotIn(sub4.submission_id, restored_ids)  # no message -> no view
+
+        # Missing channel -> skipped
+        form2 = self._make_form_with_review(slug="other")
+        sub5 = self._submit_application(form2)
+        app.db.set_submission_review_message(sub5.submission_id, 999999999999999999, 3001)
+        # Clear added_views and re-register
+        self.bot.added_views.clear()
+        registered2 = asyncio.run(app.applications.register_application_views(self.bot))
+        # sub5 should be skipped because channel doesn't exist
+        review_views2 = [
+            v for v in self.bot.added_views
+            if isinstance(v, app.applications.ApplicationReviewView)
+        ]
+        restored_ids2 = {v.submission_id for v in review_views2}
+        self.assertNotIn(sub5.submission_id, restored_ids2)
+
+    # --- create_interview_ticket + _create_interview_ticket_for_submission ---
+    def test_create_interview_ticket_and_integration(self):
+        form = self._make_form_with_review(reviewer_role_id=REVIEWER_ROLE_ID)
+        self.guild.add_role(FakeRole(REVIEWER_ROLE_ID, "Reviewer"))
+        sub = self._submit_application(form)
+
+        # Post review card first
+        self.review_channel.send_error = None
+        answers = app.db.list_submission_answers(sub.submission_id)
+        posted, _ = asyncio.run(
+            app.applications._post_application_review_card(
+                self.guild, self.bot, sub, form, answers, applicant=self.member
+            )
+        )
+        self.assertTrue(posted)
+        sub = app.db.get_submission(sub.submission_id)
+        self.assertIsNotNone(sub.review_message_id)
+
+        # Debug
+        print(f"DEBUG: guild.me = {getattr(self.guild, 'me', 'NOT SET')}")
+        if hasattr(self.guild, 'me') and self.guild.me:
+            print(f"DEBUG: guild.me.id = {self.guild.me.id}")
+
+        # Create interview ticket via integration function
+        ticket_id, msg = asyncio.run(
+            app.applications._create_interview_ticket_for_submission(
+                self.interaction(self.actor),
+                self.bot,
+                self.guild,
+                sub,
+                form,
+            )
+        )
+        print(f"DEBUG: ticket_id = {ticket_id}, msg = {msg}")
+        self.assertIsNotNone(ticket_id)
+        self.assertIn("Interview ticket", msg)
+        self.assertIn(str(ticket_id), msg)
+
+        # Ticket linked in DB
+        linked = app.db.get_submission(sub.submission_id)
+        self.assertEqual(linked.interview_ticket_id, ticket_id)
+
+        # Review card refreshed (Open Interview button disabled)
+        review_msg = self.review_channel.messages.get(linked.review_message_id)
+        self.assertIsNotNone(review_msg)
+        last_edit = review_msg.edits[-1]
+        view = last_edit["view"]
+        interview_btn = next(c for c in view.children if c.custom_id.startswith("app_rev:interview:"))
+        self.assertTrue(interview_btn.disabled)
+
+        # Already linked race -> returns existing ticket
+        ticket_id2, msg2 = asyncio.run(
+            app.applications._create_interview_ticket_for_submission(
+                self.interaction(self.actor),
+                self.bot,
+                self.guild,
+                sub,
+                form,
+            )
+        )
+        self.assertEqual(ticket_id2, ticket_id)
+        self.assertIn("already linked", msg2)
+
+        # Tickets module disabled -> fails
+        app.set_guild_mode(GUILD_A, "custom", {"core", "community.applications"})
+        app.state.module_enabled_cache.pop(GUILD_A, None)
+        app.state.module_mode_cache.pop(GUILD_A, None)
+
+        ticket_id3, msg3 = asyncio.run(
+            app.applications._create_interview_ticket_for_submission(
+                self.interaction(self.actor),
+                self.bot,
+                self.guild,
+                sub,
+                form,
+            )
+        )
+        self.assertIsNone(ticket_id3)
+        self.assertIn("disabled", msg3)
+
+        # Re-enable tickets
+        app.set_guild_mode(
+            GUILD_A, "custom", {"core", "community.applications", "community.tickets"}
+        )
+        app.state.module_enabled_cache.pop(GUILD_A, None)
+        app.state.module_mode_cache.pop(GUILD_A, None)
+
+        # Applicant not in server -> fails
+        form2 = self._make_form_with_review(slug="other")
+        # Create submission with applicant not in guild
+        q2 = app.db.add_application_question(form2.form_id, GUILD_A, "Why?", "short")
+        sub2 = app.db.create_submission_with_answers(
+            form2.form_id, GUILD_A, 999999,  # Non-existent user ID
+            [{"question_id": q2, "question_snapshot": "Why?", "answer_text": "Test", "position": 1}]
+        )
+        ticket_id4, msg4 = asyncio.run(
+            app.applications._create_interview_ticket_for_submission(
+                self.interaction(self.actor),
+                self.bot,
+                self.guild,
+                sub2,
+                form2,
+            )
+        )
+        self.assertIsNone(ticket_id4)
+        self.assertIn("no longer in this server", msg4)
+
+    def test_interview_callback_deferred_and_creates_ticket(self):
+        form = self._make_form_with_review(reviewer_role_id=REVIEWER_ROLE_ID)
+        self.guild.add_role(FakeRole(REVIEWER_ROLE_ID, "Reviewer"))
+        sub = self._submit_application(form)
+
+        # Post review card so view exists
+        answers = app.db.list_submission_answers(sub.submission_id)
+        asyncio.run(
+            app.applications._post_application_review_card(
+                self.guild, self.bot, sub, form, answers, applicant=self.member
+            )
+        )
+        # Re-fetch submission to get review_message_id
+        sub = app.db.get_submission(sub.submission_id)
+
+        # Get the view from the review message
+        review_msg = self.review_channel.messages.get(sub.review_message_id)
+        self.assertIsNotNone(review_msg)
+        view = review_msg.view
+        self.assertIsInstance(view, app.applications.ApplicationReviewView)
+
+        # Simulate clicking Open Interview button
+        interaction = self.interaction(self.actor, self.review_channel, review_msg)
+        interaction.message = review_msg
+
+        asyncio.run(view._interview_callback(interaction))
+
+        # Should have deferred and created ticket
+        self.assertTrue(interaction.response.deferred)
+        self.assertIn("Interview ticket", self.texts(interaction))
+        updated = app.db.get_submission(sub.submission_id)
+        self.assertIsNotNone(updated.interview_ticket_id)
+
+    # --- db.list_guild_submissions ---
+    def test_list_guild_submissions_filters(self):
+        form = self._make_form_with_review()
+        sub1 = self._submit_application(form)  # pending
+        sub2 = self._submit_application(form)  # pending
+        app.db.review_submission(sub2.submission_id, GUILD_A, "hold", reviewer_id=ACTOR_ID)
+
+        form2 = self._make_form_with_review(slug="other")
+        sub3 = self._submit_application(form2)
+        app.db.review_submission(sub3.submission_id, GUILD_A, "accepted", reviewer_id=ACTOR_ID)
+
+        # All pending
+        pending = app.db.list_guild_submissions(GUILD_A, statuses=("pending",), limit=25)
+        self.assertEqual({s.submission_id for s in pending}, {sub1.submission_id})
+
+        # All hold
+        hold = app.db.list_guild_submissions(GUILD_A, statuses=("hold",), limit=25)
+        self.assertEqual({s.submission_id for s in hold}, {sub2.submission_id})
+
+        # All pending+hold
+        open_subs = app.db.list_guild_submissions(GUILD_A, statuses=("pending", "hold"), limit=25)
+        self.assertEqual({s.submission_id for s in open_subs}, {sub1.submission_id, sub2.submission_id})
+
+        # Filter by form_id
+        form_only = app.db.list_guild_submissions(GUILD_A, form_id=form.form_id, limit=25)
+        self.assertEqual({s.submission_id for s in form_only}, {sub1.submission_id, sub2.submission_id})
+
+        # Limit <= 0 returns []
+        self.assertEqual(app.db.list_guild_submissions(GUILD_A, limit=0), [])
+        self.assertEqual(app.db.list_guild_submissions(GUILD_A, limit=-5), [])
+
+        # Other guild returns []
+        self.assertEqual(app.db.list_guild_submissions(GUILD_B, limit=25), [])
+
+        # Oldest-first ordering (submission_id ASC)
+        ids = [s.submission_id for s in open_subs]
+        self.assertEqual(ids, sorted(ids))
+
+    # --- /application queue ---
+    def test_queue_member_blocked(self):
+        form = self._make_form_with_review()
+        self._submit_application(form)
+
+        ix = self.interaction(self.member)
+        self.invoke_app("queue", ix)
+        embeds = all_embeds(ix)
+        if len(embeds) == 0:
+            # Blocked member gets content response, not embed
+            self.assertIn("**Manage Server**", self.texts(ix))
+        else:
+            self.assertEqual(len(embeds), 1)
+            self.assertIn("**Manage Server**", embeds[0].description)
+
+    def test_queue_reviewer_role_scoped(self):
+        form = self._make_form_with_review(reviewer_role_id=REVIEWER_ROLE_ID)
+        self.guild.add_role(FakeRole(REVIEWER_ROLE_ID, "Reviewer"))
+        sub = self._submit_application(form)
+
+        form2 = self._make_form_with_review(slug="other-form", reviewer_role_id=19106)
+        self.guild.add_role(FakeRole(19106, "OtherReviewer"))
+        self._submit_application(form2)
+
+        # Reviewer for form only sees form's submissions
+        reviewer = FakeMember(19220, roles=[FakeRole(REVIEWER_ROLE_ID, "Reviewer")])
+        ix = self.interaction(reviewer)
+        self.invoke_app("queue", ix)
+        embeds = all_embeds(ix)
+        self.assertEqual(len(embeds), 1)
+        self.assertIn(f"#{sub.submission_id}", embeds[0].description)
+        self.assertNotIn("other-form", embeds[0].description)
+
+    def test_queue_manage_server_sees_all(self):
+        form = self._make_form_with_review()
+        self._submit_application(form)
+        form2 = self._make_form_with_review(slug="other-form")
+        self._submit_application(form2)
+
+        ix = self.interaction(self.actor)  # has manage_guild
+        self.invoke_app("queue", ix)
+        embeds = all_embeds(ix)
+        self.assertEqual(len(embeds), 1)
+        self.assertIn("staff-app", embeds[0].description)
+        self.assertIn("other-form", embeds[0].description)
+
+    def test_queue_pagination_budget(self):
+        # Test that embeds stay within budget even with many submissions
+        form = self._make_form_with_review(slug="p" * 50, title="T" * 100)
+        q = app.db.add_application_question(form.form_id, GUILD_A, "Why?", "short")
+        for i in range(25):
+            app.db.create_submission_with_answers(
+                form.form_id, GUILD_A, MEMBER_ID + i,
+                [{"question_id": q, "question_snapshot": "Why?", "answer_text": "Test", "position": 1}]
+            )
+
+        ix = self.interaction(self.actor)
+        self.invoke_app("queue", ix)
+        embeds = all_embeds(ix)
+        # Budget should be respected (no embed exceeds 3600 total chars)
+        for embed in embeds:
+            self.assertLessEqual(embed_total_chars(embed), 3600)
+        # Test direct pagination function with long lines forces split
+        long_lines = ["x" * 2000 for _ in range(10)]
+        embeds2 = app.applications._paginated_text_embed_pages(
+            "Test", "Test (cont.)", long_lines, budget=3600
+        )
+        self.assertGreaterEqual(len(embeds2), 2)
+        for embed in embeds2:
+            self.assertLessEqual(embed_total_chars(embed), 3600)
+
+    def test_queue_status_and_form_filters(self):
+        form = self._make_form_with_review()
+        sub1 = self._submit_application(form)
+        sub2 = self._submit_application(form)
+        app.db.review_submission(sub2.submission_id, GUILD_A, "hold", reviewer_id=ACTOR_ID)
+
+        ix = self.interaction(self.actor)
+        self.invoke_app("queue", ix, status="pending")
+        embeds = all_embeds(ix)
+        self.assertEqual(len(embeds), 1)
+        self.assertIn(f"#{sub1.submission_id}", embeds[0].description)
+        self.assertNotIn(f"#{sub2.submission_id}", embeds[0].description)
+
+        ix2 = self.interaction(self.actor)
+        self.invoke_app("queue", ix2, status="hold")
+        embeds2 = all_embeds(ix2)
+        self.assertEqual(len(embeds2), 1)
+        self.assertIn(f"#{sub2.submission_id}", embeds2[0].description)
+        self.assertNotIn(f"#{sub1.submission_id}", embeds2[0].description)
+
+        ix3 = self.interaction(self.actor)
+        self.invoke_app("queue", ix3, status="all")
+        embeds3 = all_embeds(ix3)
+        self.assertEqual(len(embeds3), 1)
+        self.assertIn(f"#{sub1.submission_id}", embeds3[0].description)
+        self.assertIn(f"#{sub2.submission_id}", embeds3[0].description)
+
+    # --- /application review ---
+    def test_review_view_recovers_deleted_review_card(self):
+        form = self._make_form_with_review()
+        sub = self._submit_application(form)
+
+        answers = app.db.list_submission_answers(sub.submission_id)
+        asyncio.run(
+            app.applications._post_application_review_card(
+                self.guild, self.bot, sub, form, answers, applicant=self.member
+            )
+        )
+        sub = app.db.get_submission(sub.submission_id)
+        self.assertIsNotNone(sub.review_message_id)
+
+        # Delete the review message
+        review_msg = self.review_channel.messages.pop(sub.review_message_id, None)
+        self.assertIsNotNone(review_msg)
+
+        # /application review view should show embed with current state
+        ix = self.interaction(self.actor)
+        self.invoke_app("review", ix, sub.submission_id, action="view")
+        embeds = all_embeds(ix)
+        self.assertEqual(len(embeds), 1)
+        self.assertIn(f"Application #{sub.submission_id}", embeds[0].title)
+        self.assertIn("Pending", embeds[0].description)
+
+    def test_review_accept_deny_hold_actions(self):
+        form = self._make_form_with_review()
+        sub1 = self._submit_application(form)
+        sub2 = self._submit_application(form)
+        sub3 = self._submit_application(form)
+
+        # Accept
+        ix = self.interaction(self.actor)
+        self.invoke_app("review", ix, sub1.submission_id, action="accept", reason="Good")
+        self.assertIn("Accepted", self.texts(ix))
+        self.assertEqual(app.db.get_submission(sub1.submission_id).status, "accepted")
+
+        # Deny
+        ix2 = self.interaction(self.actor)
+        self.invoke_app("review", ix2, sub2.submission_id, action="deny", reason="No")
+        self.assertIn("Denied", self.texts(ix2))
+        self.assertEqual(app.db.get_submission(sub2.submission_id).status, "denied")
+
+        # Hold
+        ix3 = self.interaction(self.actor)
+        self.invoke_app("review", ix3, sub3.submission_id, action="hold", reason="Wait")
+        self.assertIn("On Hold", self.texts(ix3))
+        self.assertEqual(app.db.get_submission(sub3.submission_id).status, "hold")
+
+    def test_review_interview_action(self):
+        form = self._make_form_with_review(reviewer_role_id=REVIEWER_ROLE_ID)
+        self.guild.add_role(FakeRole(REVIEWER_ROLE_ID, "Reviewer"))
+        sub = self._submit_application(form)
+
+        # Post review card so interview can work
+        answers = app.db.list_submission_answers(sub.submission_id)
+        asyncio.run(
+            app.applications._post_application_review_card(
+                self.guild, self.bot, sub, form, answers, applicant=self.member
+            )
+        )
+
+        ix = self.interaction(self.actor)
+        self.invoke_app("review", ix, sub.submission_id, action="interview")
+        self.assertTrue(ix.response.deferred)
+        self.assertIn("Interview ticket", self.texts(ix))
+        updated = app.db.get_submission(sub.submission_id)
+        self.assertIsNotNone(updated.interview_ticket_id)
+
+        # Second interview attempt -> already linked
+        ix2 = self.interaction(self.actor)
+        self.invoke_app("review", ix2, sub.submission_id, action="interview")
+        self.assertIn("already linked", self.texts(ix2))
+
+    def test_review_invalid_action(self):
+        form = self._make_form_with_review()
+        sub = self._submit_application(form)
+
+        ix = self.interaction(self.actor)
+        self.invoke_app("review", ix, sub.submission_id, action="invalid")
+        self.assertIn("Invalid action", self.texts(ix))
+
+    def test_review_permission_checks(self):
+        form = self._make_form_with_review(reviewer_role_id=REVIEWER_ROLE_ID)
+        self.guild.add_role(FakeRole(REVIEWER_ROLE_ID, "Reviewer"))
+        sub = self._submit_application(form)
+
+        # Member without role -> blocked
+        ix = self.interaction(self.member)
+        self.invoke_app("review", ix, sub.submission_id, action="view")
+        self.assertIn("reviewer role", self.texts(ix))
+
+        # Reviewer role -> allowed
+        reviewer = FakeMember(19230, roles=[FakeRole(REVIEWER_ROLE_ID, "Reviewer")])
+        ix2 = self.interaction(reviewer)
+        self.invoke_app("review", ix2, sub.submission_id, action="view")
+        self.assertIn("Application #", all_embeds(ix2)[0].title)
 
 
 if __name__ == "__main__":

@@ -1588,6 +1588,23 @@ def _init_db_sync():
         "ON application_answers(submission_id, position)"
     )
 
+    # --- COMMUNITY WELCOME ---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_welcome_settings (
+            guild_id INTEGER NOT NULL,
+            event TEXT NOT NULL CHECK (event IN ('welcome', 'leave')),
+            channel_id INTEGER,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            message_template TEXT,
+            embed_enabled INTEGER NOT NULL DEFAULT 0,
+            embed_title TEXT,
+            embed_description TEXT,
+            embed_color INTEGER,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, event)
+        )
+    """)
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
             guild_id INTEGER NOT NULL,
@@ -6090,3 +6107,345 @@ def get_submission_by_interview_ticket(ticket_id, guild_id=None):
         raise
     finally:
         conn.close()
+
+
+# --- COMMUNITY WELCOME ---
+WELCOME_EVENTS = ("welcome", "leave")
+_UNSET = object()
+
+
+@dataclass
+class WelcomeSettings:
+    guild_id: int
+    event: str = "welcome"
+    channel_id: int = None
+    enabled: bool = True
+    message_template: str = None
+    embed_enabled: bool = False
+    embed_title: str = None
+    embed_description: str = None
+    embed_color: int = None
+    updated_at: str = None
+
+
+def _welcome_now():
+    return datetime.datetime.now(_config.IST).isoformat()
+
+
+def _validate_welcome_event(event):
+    if event not in WELCOME_EVENTS:
+        raise ValueError("event must be 'welcome' or 'leave'")
+    return event
+
+
+def _welcome_parse_color(value):
+    if value is None:
+        return None
+
+    if isinstance(value, bool):
+        raise ValueError("embed_color must be a 24-bit integer")
+
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+
+        if not text:
+            return None
+
+        if text.startswith("#"):
+            text = text[1:]
+
+        if not re.fullmatch(r"[0-9A-Fa-f]{6}", text):
+            raise ValueError("embed_color must be #RRGGBB or RRGGBB")
+
+        parsed = int(text, 16)
+    else:
+        raise ValueError("embed_color must be a 24-bit integer")
+
+    if parsed < 0 or parsed > 0xFFFFFF:
+        raise ValueError("embed_color must be between 0x000000 and 0xFFFFFF")
+
+    return parsed
+
+
+def _welcome_clean_text(value, field_name, max_length):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+
+    if not text:
+        return None
+
+    if len(text) > max_length:
+        raise ValueError(f"{field_name} must be {max_length} characters or fewer")
+
+    return text
+
+
+def _welcome_settings_from_row(guild_id, event, row):
+    return WelcomeSettings(
+        guild_id=guild_id,
+        event=event,
+        channel_id=row[0],
+        enabled=bool(row[1]),
+        message_template=row[2],
+        embed_enabled=bool(row[3]),
+        embed_title=row[4],
+        embed_description=row[5],
+        embed_color=row[6],
+        updated_at=row[7],
+    )
+
+
+def _welcome_upsert_row(conn, settings):
+    conn.execute(
+        "INSERT INTO guild_welcome_settings "
+        "(guild_id, event, channel_id, enabled, message_template, "
+        "embed_enabled, embed_title, embed_description, embed_color, "
+        "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(guild_id, event) DO UPDATE SET "
+        "channel_id = excluded.channel_id, "
+        "enabled = excluded.enabled, "
+        "message_template = excluded.message_template, "
+        "embed_enabled = excluded.embed_enabled, "
+        "embed_title = excluded.embed_title, "
+        "embed_description = excluded.embed_description, "
+        "embed_color = excluded.embed_color, "
+        "updated_at = excluded.updated_at",
+        (
+            settings.guild_id,
+            settings.event,
+            settings.channel_id,
+            1 if settings.enabled else 0,
+            settings.message_template,
+            1 if settings.embed_enabled else 0,
+            settings.embed_title,
+            settings.embed_description,
+            settings.embed_color,
+            settings.updated_at,
+        ),
+    )
+
+
+def get_welcome_settings(guild_id, event):
+    event = _validate_welcome_event(event)
+    conn = db_connect()
+
+    try:
+        row = conn.execute(
+            "SELECT channel_id, enabled, message_template, embed_enabled, "
+            "embed_title, embed_description, embed_color, updated_at "
+            "FROM guild_welcome_settings "
+            "WHERE guild_id = ? AND event = ?",
+            (guild_id, event),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if row is None:
+        return WelcomeSettings(guild_id=guild_id, event=event)
+
+    return _welcome_settings_from_row(guild_id, event, row)
+
+
+def save_welcome_settings(settings):
+    guild_id = settings.guild_id
+    event = _validate_welcome_event(settings.event)
+    channel_id = settings.channel_id
+
+    if channel_id is not None:
+        channel_id = int(channel_id)
+
+    normalized = WelcomeSettings(
+        guild_id=guild_id,
+        event=event,
+        channel_id=channel_id,
+        enabled=bool(settings.enabled),
+        message_template=_welcome_clean_text(
+            settings.message_template, "message_template", 1000
+        ),
+        embed_enabled=bool(settings.embed_enabled),
+        embed_title=_welcome_clean_text(
+            settings.embed_title, "embed_title", 256
+        ),
+        embed_description=_welcome_clean_text(
+            settings.embed_description, "embed_description", 2000
+        ),
+        embed_color=_welcome_parse_color(settings.embed_color),
+        updated_at=_welcome_now(),
+    )
+
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _welcome_upsert_row(conn, normalized)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return normalized
+
+
+def _welcome_update(guild_id, event, mutator):
+    event = _validate_welcome_event(event)
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT channel_id, enabled, message_template, embed_enabled, "
+            "embed_title, embed_description, embed_color, updated_at "
+            "FROM guild_welcome_settings "
+            "WHERE guild_id = ? AND event = ?",
+            (guild_id, event),
+        ).fetchone()
+        settings = (
+            _welcome_settings_from_row(guild_id, event, row)
+            if row is not None
+            else WelcomeSettings(guild_id=guild_id, event=event)
+        )
+        mutator(settings)
+        settings.updated_at = _welcome_now()
+        _welcome_upsert_row(conn, settings)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return settings
+
+
+def set_welcome_channel(guild_id, event, channel_id):
+    def mutate(settings):
+        settings.channel_id = int(channel_id) if channel_id is not None else None
+
+    return _welcome_update(guild_id, event, mutate)
+
+
+def set_welcome_message_template(guild_id, event, template):
+    def mutate(settings):
+        settings.message_template = _welcome_clean_text(
+            template, "message_template", 1000
+        )
+
+    return _welcome_update(guild_id, event, mutate)
+
+
+def set_welcome_message(guild_id, event, template):
+    return set_welcome_message_template(guild_id, event, template)
+
+
+def set_welcome_toggle(guild_id, event, enabled):
+    def mutate(settings):
+        settings.enabled = bool(enabled)
+
+    return _welcome_update(guild_id, event, mutate)
+
+
+def set_welcome_enabled(guild_id, event, enabled):
+    return set_welcome_toggle(guild_id, event, enabled)
+
+
+def _welcome_resolve_config_alias(primary, alias, name):
+    if primary is not _UNSET and alias is not _UNSET:
+        raise ValueError(f"{name} was provided twice")
+
+    return alias if primary is _UNSET else primary
+
+
+def set_welcome_embed_config(
+    guild_id,
+    event,
+    *,
+    embed_enabled=_UNSET,
+    title=_UNSET,
+    description=_UNSET,
+    color=_UNSET,
+    enabled=_UNSET,
+    embed_title=_UNSET,
+    embed_description=_UNSET,
+    embed_color=_UNSET,
+):
+    embed_enabled = _welcome_resolve_config_alias(
+        embed_enabled, enabled, "embed_enabled"
+    )
+    title = _welcome_resolve_config_alias(title, embed_title, "title")
+    description = _welcome_resolve_config_alias(
+        description, embed_description, "description"
+    )
+    color = _welcome_resolve_config_alias(color, embed_color, "color")
+
+    def preserve_or_clean(value, field_name, max_length):
+        if value is _UNSET or value is None:
+            return _UNSET
+
+        return _welcome_clean_text(value, field_name, max_length)
+
+    new_title = preserve_or_clean(title, "embed_title", 256)
+    new_description = preserve_or_clean(
+        description, "embed_description", 2000
+    )
+
+    if color is _UNSET or color is None:
+        new_color = _UNSET
+    else:
+        new_color = _welcome_parse_color(color)
+
+    enabled_value = bool(embed_enabled) if embed_enabled is not _UNSET else _UNSET
+
+    def mutate(settings):
+        if embed_enabled is not _UNSET and embed_enabled is not None:
+            settings.embed_enabled = bool(enabled_value)
+
+        if new_title is not _UNSET:
+            settings.embed_title = new_title
+
+        if new_description is not _UNSET:
+            settings.embed_description = new_description
+
+        if new_color is not _UNSET:
+            settings.embed_color = new_color
+
+    return _welcome_update(guild_id, event, mutate)
+
+
+def reset_welcome_settings(guild_id, event=None):
+    if event == "all":
+        event = None
+    elif event is not None:
+        event = _validate_welcome_event(event)
+
+    conn = db_connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        if event is None:
+            cursor = conn.execute(
+                "DELETE FROM guild_welcome_settings WHERE guild_id = ?",
+                (guild_id,),
+            )
+        else:
+            cursor = conn.execute(
+                "DELETE FROM guild_welcome_settings "
+                "WHERE guild_id = ? AND event = ?",
+                (guild_id, event),
+            )
+
+        conn.commit()
+        deleted = cursor.rowcount
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return deleted

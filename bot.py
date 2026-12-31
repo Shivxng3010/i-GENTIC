@@ -44,6 +44,7 @@ EXTENSIONS = (
     "cogs.moderation",
     "cogs.tickets",
     "cogs.applications",
+    "cogs.welcome",
     "cogs.setup",
     "cogs.knowledge",
     "cogs.onboarding",

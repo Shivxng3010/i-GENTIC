@@ -181,6 +181,7 @@ class TestRegistry(ModuleTestCase):
                     "study.planner",
                     "ai.chat",
                     "ai.knowledge",
+                    "community.welcome",
                 }
             ),
         )
@@ -195,6 +196,7 @@ class TestRegistry(ModuleTestCase):
                     "community.levels",
                     "community.moderation",
                     "community.tickets",
+                    "community.welcome",
                 }
             ),
         )
@@ -230,7 +232,6 @@ class TestRegistry(ModuleTestCase):
 
     def test_unimplemented_modules_are_flagged(self):
         for module_id in (
-            "community.welcome",
             "community.auto_roles",
             "community.mod_logs",
             "community.embeds",
@@ -727,7 +728,7 @@ class TestModulesCog(ModuleTestCase):
 
         self.assertIn("**Study Voice**", text)
         self.assertIn("**AI Chat**", text)
-        self.assertNotIn("**Welcome**", text)
+        self.assertIn("**Welcome**", text)
 
     def test_help_command_values_use_canonical_paths(self):
         asyncio.run(runtime.apply_mode(GUILD_A, "study"))

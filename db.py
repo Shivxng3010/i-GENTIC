@@ -1624,6 +1624,71 @@ def _init_db_sync():
         )
     """)
 
+    # --- COMMUNITY SELF ROLES ---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_selfrole_panels (
+            panel_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER,
+            message_ids_json TEXT NOT NULL DEFAULT '[]',
+            render_mode TEXT,
+            title TEXT NOT NULL,
+            description TEXT,
+            color INTEGER,
+            footer_text TEXT,
+            show_overview INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_selfrole_menus (
+            menu_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            panel_id INTEGER NOT NULL,
+            guild_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            placeholder TEXT,
+            mode TEXT NOT NULL DEFAULT 'toggle' CHECK (mode IN ('toggle', 'single')),
+            min_values INTEGER NOT NULL DEFAULT 0,
+            max_values INTEGER,
+            position INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_selfrole_options (
+            option_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            menu_id INTEGER NOT NULL,
+            guild_id INTEGER NOT NULL,
+            role_id INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            emoji TEXT,
+            description TEXT,
+            position INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            UNIQUE (menu_id, role_id)
+            UNIQUE (menu_id, role_id)
+        )
+    """)
+
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_selfrole_panels_guild "
+        "ON guild_selfrole_panels(guild_id)"
+    )
+
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_selfrole_menus_panel "
+        "ON guild_selfrole_menus(panel_id, position)"
+    )
+
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_selfrole_options_menu "
+        "ON guild_selfrole_options(menu_id, position)"
+    )
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
             guild_id INTEGER NOT NULL,
@@ -6657,3 +6722,833 @@ def clear_auto_roles(guild_id, target=None):
         conn.close()
 
     return deleted
+
+# --- COMMUNITY SELF ROLES ---
+_MAX_SELFROLE_OPTIONS_PER_MENU = 25
+
+
+@dataclass
+class SelfrolePanel:
+    panel_id: int
+    guild_id: int
+    channel_id: int = None
+    message_ids_json: str = "[]"
+    render_mode: str = "v2"
+    title: str = ""
+    description: str = None
+    color: int = None
+    footer_text: str = None
+    show_overview: int = 1
+    created_at: str = None
+    updated_at: str = None
+
+
+@dataclass
+class SelfroleMenu:
+    menu_id: int
+    panel_id: int
+    guild_id: int
+    name: str
+    placeholder: str = None
+    mode: str = "toggle"
+    min_values: int = 0
+    max_values: int = None
+    position: int = 0
+    created_at: str = None
+    updated_at: str = None
+
+
+@dataclass
+class SelfroleOption:
+    option_id: int
+    menu_id: int
+    guild_id: int
+    role_id: int
+    label: str
+    emoji: str = None
+    description: str = None
+    position: int = 0
+    created_at: str = None
+
+
+def _selfrole_now():
+    return datetime.datetime.now(_config.IST).isoformat()
+
+
+def _validate_selfrole_mode(mode):
+    if mode not in ("toggle", "single"):
+        raise ValueError("mode must be 'toggle' or 'single'")
+    return mode
+
+
+def _parse_selfrole_color(value):
+    if value is None:
+        return None
+
+    if isinstance(value, bool):
+        raise ValueError("color must be a 24-bit integer")
+
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+
+        if not text:
+            return None
+
+        if text.startswith("#"):
+            text = text[1:]
+
+        if not re.fullmatch(r"[0-9A-Fa-f]{6}", text):
+            raise ValueError("color must be #RRGGBB or RRGGBB")
+
+        parsed = int(text, 16)
+    else:
+        raise ValueError("color must be a 24-bit integer")
+
+    if parsed < 0 or parsed > 0xFFFFFF:
+        raise ValueError("color must be between 0x000000 and 0xFFFFFF")
+
+    return parsed
+
+
+def _selfrole_clean_text(value, field_name, max_length):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+
+    if not text:
+        return None
+
+    if len(text) > max_length:
+        raise ValueError(f"{field_name} must be {max_length} characters or fewer")
+
+    return text
+
+
+def _selfrole_panel_from_row(row):
+    return SelfrolePanel(
+        panel_id=row[0],
+        guild_id=row[1],
+        channel_id=row[2],
+        message_ids_json=row[3],
+        render_mode=row[4],
+        title=row[5],
+        description=row[6],
+        color=row[7],
+        footer_text=row[8],
+        show_overview=row[9],
+        created_at=row[10],
+        updated_at=row[11],
+    )
+
+
+def _selfrole_menu_from_row(row):
+    return SelfroleMenu(
+        menu_id=row[0],
+        panel_id=row[1],
+        guild_id=row[2],
+        name=row[3],
+        placeholder=row[4],
+        mode=row[5],
+        min_values=row[6],
+        max_values=row[7],
+        position=row[8],
+        created_at=row[9],
+        updated_at=row[10],
+    )
+
+
+def _selfrole_option_from_row(row):
+    return SelfroleOption(
+        option_id=row[0],
+        menu_id=row[1],
+        guild_id=row[2],
+        role_id=row[3],
+        label=row[4],
+        emoji=row[5],
+        description=row[6],
+        position=row[7],
+        created_at=row[8],
+    )
+
+
+def get_selfrole_panel(panel_id, guild_id=None):
+    conn = db_connect()
+    try:
+        if guild_id is not None:
+            row = conn.execute(
+                "SELECT panel_id, guild_id, channel_id, message_ids_json, render_mode, "
+                "title, description, color, footer_text, show_overview, created_at, updated_at "
+                "FROM guild_selfrole_panels WHERE panel_id = ? AND guild_id = ?",
+                (panel_id, guild_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT panel_id, guild_id, channel_id, message_ids_json, render_mode, "
+                "title, description, color, footer_text, show_overview, created_at, updated_at "
+                "FROM guild_selfrole_panels WHERE panel_id = ?",
+                (panel_id,),
+            ).fetchone()
+    finally:
+        conn.close()
+
+    if row is None:
+        return None
+
+    return _selfrole_panel_from_row(row)
+
+
+def list_selfrole_panels(guild_id):
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            "SELECT panel_id, guild_id, channel_id, message_ids_json, render_mode, "
+            "title, description, color, footer_text, show_overview, created_at, updated_at "
+            "FROM guild_selfrole_panels WHERE guild_id = ? ORDER BY panel_id",
+            (guild_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return [_selfrole_panel_from_row(row) for row in rows]
+
+
+def get_selfrole_menu(menu_id, guild_id=None):
+    conn = db_connect()
+    try:
+        if guild_id is not None:
+            row = conn.execute(
+                "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
+                "min_values, max_values, position, created_at, updated_at "
+                "FROM guild_selfrole_menus WHERE menu_id = ? AND guild_id = ?",
+                (menu_id, guild_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
+                "min_values, max_values, position, created_at, updated_at "
+                "FROM guild_selfrole_menus WHERE menu_id = ?",
+                (menu_id,),
+            ).fetchone()
+    finally:
+        conn.close()
+
+    if row is None:
+        return None
+
+    return _selfrole_menu_from_row(row)
+
+
+def list_selfrole_menus(panel_id, guild_id=None):
+    conn = db_connect()
+    try:
+        if guild_id is not None:
+            rows = conn.execute(
+                "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
+                "min_values, max_values, position, created_at, updated_at "
+                "FROM guild_selfrole_menus WHERE panel_id = ? AND guild_id = ? "
+                "ORDER BY position, menu_id",
+                (panel_id, guild_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
+                "min_values, max_values, position, created_at, updated_at "
+                "FROM guild_selfrole_menus WHERE panel_id = ? ORDER BY position, menu_id",
+                (panel_id,),
+            ).fetchall()
+    finally:
+        conn.close()
+
+    return [_selfrole_menu_from_row(row) for row in rows]
+
+
+def get_selfrole_option(option_id, guild_id=None):
+    conn = db_connect()
+    try:
+        if guild_id is not None:
+            row = conn.execute(
+                "SELECT option_id, menu_id, guild_id, role_id, label, emoji, description, "
+                "position, created_at FROM guild_selfrole_options "
+                "WHERE option_id = ? AND guild_id = ?",
+                (option_id, guild_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT option_id, menu_id, guild_id, role_id, label, emoji, description, "
+                "position, created_at FROM guild_selfrole_options WHERE option_id = ?",
+                (option_id,),
+            ).fetchone()
+    finally:
+        conn.close()
+
+    if row is None:
+        return None
+
+    return _selfrole_option_from_row(row)
+
+
+def list_selfrole_options(menu_id, guild_id=None):
+    conn = db_connect()
+    try:
+        if guild_id is not None:
+            rows = conn.execute(
+                "SELECT option_id, menu_id, guild_id, role_id, label, emoji, description, "
+                "position, created_at FROM guild_selfrole_options "
+                "WHERE menu_id = ? AND guild_id = ? ORDER BY position, option_id",
+                (menu_id, guild_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT option_id, menu_id, guild_id, role_id, label, emoji, description, "
+                "position, created_at FROM guild_selfrole_options WHERE menu_id = ? "
+                "ORDER BY position, option_id",
+                (menu_id,),
+            ).fetchall()
+    finally:
+        conn.close()
+
+    return [_selfrole_option_from_row(row) for row in rows]
+
+
+def create_selfrole_panel(
+    guild_id,
+    title,
+    description=None,
+    color=None,
+    footer_text=None,
+    show_overview=True,
+):
+    now = _selfrole_now()
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute(
+            "INSERT INTO guild_selfrole_panels "
+            "(guild_id, title, description, color, footer_text, show_overview, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                guild_id,
+                title,
+                description,
+                color,
+                footer_text,
+                1 if show_overview else 0,
+                now,
+                now,
+            ),
+        )
+        panel_id = cursor.lastrowid
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return get_selfrole_panel(panel_id)
+
+
+def _selfrole_panel_update(guild_id, panel_id, mutator):
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT panel_id, guild_id, channel_id, message_ids_json, render_mode, "
+            "title, description, color, footer_text, show_overview, created_at, updated_at "
+            "FROM guild_selfrole_panels WHERE panel_id = ? AND guild_id = ?",
+            (panel_id, guild_id),
+        ).fetchone()
+        if row is None:
+            return None
+        panel = _selfrole_panel_from_row(row)
+        mutator(panel)
+        panel.updated_at = _selfrole_now()
+        conn.execute(
+            "UPDATE guild_selfrole_panels SET "
+            "channel_id = ?, message_ids_json = ?, render_mode = ?, "
+            "title = ?, description = ?, color = ?, footer_text = ?, "
+            "show_overview = ?, updated_at = ? WHERE panel_id = ? AND guild_id = ?",
+            (
+                panel.channel_id,
+                panel.message_ids_json,
+                panel.render_mode,
+                panel.title,
+                panel.description,
+                panel.color,
+                panel.footer_text,
+                panel.show_overview,
+                panel.updated_at,
+                panel.panel_id,
+                guild_id,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return panel
+
+
+def set_selfrole_panel_channel(guild_id, panel_id, channel_id):
+    def mutate(panel):
+        panel.channel_id = channel_id
+
+    return _selfrole_panel_update(guild_id, panel_id, mutate)
+
+
+def set_selfrole_panel_message_ids(
+    guild_id, panel_id, message_ids, render_mode, channel_id=None
+):
+    import json
+
+    def mutate(panel):
+        panel.message_ids_json = json.dumps(message_ids)
+        panel.render_mode = render_mode
+        if channel_id is not None:
+            panel.channel_id = channel_id
+
+    return _selfrole_panel_update(guild_id, panel_id, mutate)
+
+
+def update_selfrole_panel_config(
+    guild_id,
+    panel_id,
+    *,
+    title=_UNSET,
+    description=_UNSET,
+    color=_UNSET,
+    footer_text=_UNSET,
+    show_overview=_UNSET,
+):
+    def mutate(panel):
+        if title is not _UNSET:
+            panel.title = _selfrole_clean_text(title, "title", 256)
+        if description is not _UNSET:
+            panel.description = _selfrole_clean_text(description, "description", 2000)
+        if color is not _UNSET:
+            panel.color = _parse_selfrole_color(color)
+        if footer_text is not _UNSET:
+            panel.footer_text = _selfrole_clean_text(footer_text, "footer_text", 500)
+        if show_overview is not _UNSET:
+            panel.show_overview = 1 if show_overview else 0
+
+    return _selfrole_panel_update(guild_id, panel_id, mutate)
+
+
+def delete_selfrole_panel(guild_id, panel_id):
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        # Delete options for all menus in this panel
+        menu_rows = conn.execute(
+            "SELECT menu_id FROM guild_selfrole_menus WHERE panel_id = ? AND guild_id = ?",
+            (panel_id, guild_id),
+        ).fetchall()
+        for menu_row in menu_rows:
+            menu_id = menu_row[0]
+            conn.execute(
+                "DELETE FROM guild_selfrole_options WHERE menu_id = ? AND guild_id = ?",
+                (menu_id, guild_id),
+            )
+
+        # Delete menus
+        conn.execute(
+            "DELETE FROM guild_selfrole_menus WHERE panel_id = ? AND guild_id = ?",
+            (panel_id, guild_id),
+        )
+
+        # Delete panel
+        cursor = conn.execute(
+            "DELETE FROM guild_selfrole_panels WHERE panel_id = ? AND guild_id = ?",
+            (panel_id, guild_id),
+        )
+
+        conn.commit()
+        deleted = cursor.rowcount > 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return deleted
+
+
+def create_selfrole_menu(
+    guild_id,
+    panel_id,
+    name,
+    placeholder=None,
+    mode="toggle",
+    min_values=0,
+    max_values=None,
+):
+    mode = _validate_selfrole_mode(mode)
+    now = _selfrole_now()
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        # Verify panel exists and belongs to guild
+        panel = conn.execute(
+            "SELECT panel_id FROM guild_selfrole_panels WHERE panel_id = ? AND guild_id = ?",
+            (panel_id, guild_id),
+        ).fetchone()
+        if panel is None:
+            raise ValueError("Panel not found")
+
+        # Get next position
+        pos_row = conn.execute(
+            "SELECT MAX(position) FROM guild_selfrole_menus WHERE panel_id = ? AND guild_id = ?",
+            (panel_id, guild_id),
+        ).fetchone()
+        next_position = (pos_row[0] or -1) + 1
+
+        cursor = conn.execute(
+            "INSERT INTO guild_selfrole_menus "
+            "(panel_id, guild_id, name, placeholder, mode, min_values, max_values, "
+            "position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                panel_id,
+                guild_id,
+                name,
+                placeholder,
+                mode,
+                min_values,
+                max_values,
+                next_position,
+                now,
+                now,
+            ),
+        )
+        menu_id = cursor.lastrowid
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return get_selfrole_menu(menu_id)
+
+
+def _selfrole_menu_update(guild_id, menu_id, mutator):
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
+            "min_values, max_values, position, created_at, updated_at "
+            "FROM guild_selfrole_menus WHERE menu_id = ? AND guild_id = ?",
+            (menu_id, guild_id),
+        ).fetchone()
+        if row is None:
+            return None
+        menu = _selfrole_menu_from_row(row)
+        mutator(menu)
+        menu.updated_at = _selfrole_now()
+        conn.execute(
+            "UPDATE guild_selfrole_menus SET "
+            "name = ?, placeholder = ?, mode = ?, min_values = ?, max_values = ?, "
+            "position = ?, updated_at = ? WHERE menu_id = ? AND guild_id = ?",
+            (
+                menu.name,
+                menu.placeholder,
+                menu.mode,
+                menu.min_values,
+                menu.max_values,
+                menu.position,
+                menu.updated_at,
+                menu.menu_id,
+                guild_id,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return menu
+
+
+def update_selfrole_menu_config(
+    guild_id,
+    menu_id,
+    *,
+    name=_UNSET,
+    placeholder=_UNSET,
+    mode=_UNSET,
+    min_values=_UNSET,
+    max_values=_UNSET,
+):
+    mode = _validate_selfrole_mode(mode) if mode is not _UNSET else _UNSET
+
+    def mutate(menu):
+        if name is not _UNSET:
+            menu.name = _selfrole_clean_text(name, "name", 80)
+        if placeholder is not _UNSET:
+            menu.placeholder = _selfrole_clean_text(placeholder, "placeholder", 150)
+        if mode is not _UNSET:
+            menu.mode = mode
+        if min_values is not _UNSET:
+            menu.min_values = max(0, int(min_values))
+        if max_values is not _UNSET:
+            menu.max_values = max_values if max_values is None else max(1, int(max_values))
+
+    return _selfrole_menu_update(guild_id, menu_id, mutate)
+
+
+def delete_selfrole_menu(guild_id, menu_id):
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        # Delete options for this menu
+        conn.execute(
+            "DELETE FROM guild_selfrole_options WHERE menu_id = ? AND guild_id = ?",
+            (menu_id, guild_id),
+        )
+
+        # Delete menu
+        cursor = conn.execute(
+            "DELETE FROM guild_selfrole_menus WHERE menu_id = ? AND guild_id = ?",
+            (menu_id, guild_id),
+        )
+
+        conn.commit()
+        deleted = cursor.rowcount > 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return deleted
+
+
+def reorder_selfrole_menus(guild_id, panel_id, menu_ids):
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        # Verify all menus belong to the panel and guild
+        placeholders = ",".join("?" * len(menu_ids))
+        rows = conn.execute(
+            f"SELECT menu_id FROM guild_selfrole_menus "
+            f"WHERE panel_id = ? AND guild_id = ? AND menu_id IN ({placeholders})",
+            (panel_id, guild_id) + tuple(menu_ids),
+        ).fetchall()
+        found_ids = {row[0] for row in rows}
+        if len(found_ids) != len(menu_ids):
+            raise ValueError("One or more menu IDs not found in this panel")
+
+        # Update positions
+        for index, menu_id in enumerate(menu_ids):
+            conn.execute(
+                "UPDATE guild_selfrole_menus SET position = ?, updated_at = ? "
+                "WHERE menu_id = ? AND guild_id = ?",
+                (index, _selfrole_now(), menu_id, guild_id),
+            )
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return True
+
+
+def create_selfrole_option(
+    guild_id,
+    menu_id,
+    role_id,
+    label,
+    emoji=None,
+    description=None,
+):
+    now = _selfrole_now()
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        # Verify menu exists and belongs to guild
+        menu = conn.execute(
+            "SELECT menu_id FROM guild_selfrole_menus WHERE menu_id = ? AND guild_id = ?",
+            (menu_id, guild_id),
+        ).fetchone()
+        if menu is None:
+            raise ValueError("Menu not found")
+
+        # Check role validity will be done at command level
+
+        # Get next position
+        pos_row = conn.execute(
+            "SELECT MAX(position) FROM guild_selfrole_options WHERE menu_id = ? AND guild_id = ?",
+            (menu_id, guild_id),
+        ).fetchone()
+        next_position = (pos_row[0] or -1) + 1
+
+        cursor = conn.execute(
+            "INSERT INTO guild_selfrole_options "
+            "(menu_id, guild_id, role_id, label, emoji, description, position, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                menu_id,
+                guild_id,
+                role_id,
+                label,
+                emoji,
+                description,
+                next_position,
+                now,
+            ),
+        )
+        option_id = cursor.lastrowid
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return get_selfrole_option(option_id)
+
+
+def _selfrole_option_update(guild_id, option_id, mutator):
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT option_id, menu_id, guild_id, role_id, label, emoji, description, "
+            "position, created_at FROM guild_selfrole_options "
+            "WHERE option_id = ? AND guild_id = ?",
+            (option_id, guild_id),
+        ).fetchone()
+        if row is None:
+            return None
+        option = _selfrole_option_from_row(row)
+        mutator(option)
+        conn.execute(
+            "UPDATE guild_selfrole_options SET "
+            "label = ?, emoji = ?, description = ?, position = ? "
+            "WHERE option_id = ? AND guild_id = ?",
+            (
+                option.label,
+                option.emoji,
+                option.description,
+                option.position,
+                option.option_id,
+                guild_id,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return option
+
+
+def update_selfrole_option(
+    guild_id,
+    option_id,
+    *,
+    label=_UNSET,
+    emoji=_UNSET,
+    description=_UNSET,
+):
+    def mutate(option):
+        if label is not _UNSET:
+            option.label = _selfrole_clean_text(label, "label", 100)
+        if emoji is not _UNSET:
+            option.emoji = _selfrole_clean_text(emoji, "emoji", 50)
+        if description is not _UNSET:
+            option.description = _selfrole_clean_text(description, "description", 100)
+
+    return _selfrole_option_update(guild_id, option_id, mutate)
+
+
+def delete_selfrole_option(guild_id, option_id):
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute(
+            "DELETE FROM guild_selfrole_options WHERE option_id = ? AND guild_id = ?",
+            (option_id, guild_id),
+        )
+        conn.commit()
+        deleted = cursor.rowcount > 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return deleted
+
+
+def reorder_selfrole_options(guild_id, menu_id, option_ids):
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        # Verify all options belong to the menu and guild
+        placeholders = ",".join("?" * len(option_ids))
+        rows = conn.execute(
+            f"SELECT option_id FROM guild_selfrole_options "
+            f"WHERE menu_id = ? AND guild_id = ? AND option_id IN ({placeholders})",
+            (menu_id, guild_id) + tuple(option_ids),
+        ).fetchall()
+        found_ids = {row[0] for row in rows}
+        if len(found_ids) != len(option_ids):
+            raise ValueError("One or more option IDs not found in this menu")
+
+        # Update positions
+        for index, option_id in enumerate(option_ids):
+            conn.execute(
+                "UPDATE guild_selfrole_options SET position = ? "
+                "WHERE option_id = ? AND guild_id = ?",
+                (index, option_id, guild_id),
+            )
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return True
+
+
+def count_selfrole_options(menu_id, guild_id=None):
+    conn = db_connect()
+    try:
+        if guild_id is not None:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM guild_selfrole_options "
+                "WHERE menu_id = ? AND guild_id = ?",
+                (menu_id, guild_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM guild_selfrole_options WHERE menu_id = ?",
+                (menu_id,),
+            ).fetchone()
+    finally:
+        conn.close()
+
+    return row[0] if row else 0

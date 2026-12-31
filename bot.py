@@ -46,6 +46,7 @@ EXTENSIONS = (
     "cogs.applications",
     "cogs.welcome",
     "cogs.autoroles",
+    "cogs.self_roles",
     "cogs.setup",
     "cogs.knowledge",
     "cogs.onboarding",

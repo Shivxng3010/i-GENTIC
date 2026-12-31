@@ -1,0 +1,1651 @@
+"""Community self-roles cog: self-assignable role panels with dropdown menus."""
+
+import asyncio
+import functools
+import json
+import logging
+import re
+import sqlite3
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+import db
+import modules_runtime
+
+logger = logging.getLogger("i_GENTIC.self_roles")
+
+SELFROLES_MODULE_ID = "community.reaction_roles"
+_MAX_OPTIONS_PER_SELECT = 25
+_MAX_ACTION_ROWS = 5
+_MAX_LABEL_LENGTH = 100
+_MAX_OPTION_DESCRIPTION_LENGTH = 100
+_MAX_PANEL_DESCRIPTION_LENGTH = 2000
+_MAX_PLACEHOLDER_LENGTH = 150
+_MAX_NAME_LENGTH = 80
+_MAX_TITLE_LENGTH = 256
+_MAX_FOOTER_LENGTH = 500
+_MAX_FIELD_LENGTH = 1024
+
+_CUSTOM_EMOJI_RE = re.compile(r"^<a?:[A-Za-z0-9_]{2,32}:\d{17,20}>$")
+_UNICODE_EMOJI_RE = re.compile(
+    r"^(?:[0-9#*]\uFE0F?\u20E3|"
+    r"[\U0001F000-\U0001FAFF\u2300-\U000023FF\u2600-\U000027BF\u2B00-\U00002BFF\u00A9\u00AE]"
+    r"[\U0001F3FB-\U0001F3FF\uFE0F\u200D\U0001F000-\U0001FAFF\u2300-\U000023FF\u2600-\U000027BF\u2B00-\U00002BFF]*)$"
+)
+_CUSTOM_ID_RE = re.compile(r"^sr_sel:(\d+):(\d+):(\d+)$")
+
+PANEL_RENDER_V2 = "v2"
+PANEL_RENDER_CLASSIC = "classic"
+
+SELFROLE_PANEL_CHOICES = [
+    app_commands.Choice(name="Components V2", value=PANEL_RENDER_V2),
+    app_commands.Choice(name="Classic Embed", value=PANEL_RENDER_CLASSIC),
+]
+
+MENU_MODE_CHOICES = [
+    app_commands.Choice(name="Toggle (multi-select)", value="toggle"),
+    app_commands.Choice(name="Single (exclusive)", value="single"),
+]
+
+
+def _has_permission(user, permission):
+    permissions = getattr(user, "guild_permissions", None)
+    return bool(
+        getattr(permissions, "administrator", False)
+        or getattr(permissions, permission, False)
+    )
+
+
+async def _reply(interaction, text=None, *, embed=None, view=None):
+    kwargs = {
+        "ephemeral": True,
+        "allowed_mentions": discord.AllowedMentions.none(),
+    }
+    if embed is not None:
+        kwargs["embed"] = embed
+    if view is not None:
+        kwargs["view"] = view
+
+    if interaction.response.is_done():
+        return await interaction.followup.send(text, **kwargs)
+
+    return await interaction.response.send_message(text, **kwargs)
+
+
+def _admin_required(callback):
+    @functools.wraps(callback)
+    async def wrapper(self, interaction, *args, **kwargs):
+        if not _has_permission(interaction.user, "manage_guild"):
+            await _reply(
+                interaction,
+                "You need **Manage Server** to use this command.",
+            )
+            return None
+
+        return await callback(self, interaction, *args, **kwargs)
+
+    return wrapper
+
+
+def _parse_emoji(value):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    if _CUSTOM_EMOJI_RE.match(text) or _UNICODE_EMOJI_RE.match(text):
+        return text
+
+    return None
+
+
+def _parse_selfrole_color(value):
+    if value is None:
+        return None
+
+    if isinstance(value, bool):
+        raise ValueError("color must be a 24-bit integer")
+
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.startswith("#"):
+            text = text[1:]
+        if not re.fullmatch(r"[0-9A-Fa-f]{6}", text):
+            raise ValueError("color must be #RRGGBB or RRGGBB")
+        parsed = int(text, 16)
+    else:
+        raise ValueError("color must be a 24-bit integer")
+
+    if parsed < 0 or parsed > 0xFFFFFF:
+        raise ValueError("color must be between 0x000000 and 0xFFFFFF")
+
+    return parsed
+
+
+def _can_assign_role(guild, role, me=None):
+    if me is None:
+        me = getattr(guild, "me", None)
+
+    if me is None:
+        return False, "the bot member is not cached"
+
+    if role.is_default():
+        return False, "`@everyone` cannot be used as a self-role"
+
+    if role.managed:
+        return False, "integration or bot-managed roles cannot be used as self-roles"
+
+    permissions = getattr(me, "guild_permissions", None)
+    if not getattr(permissions, "manage_roles", False):
+        return False, "the bot lacks **Manage Roles**"
+
+    top_role = getattr(me, "top_role", None)
+    if top_role is None or top_role.position <= role.position:
+        return False, "the role is above the bot's highest role"
+
+    return True, ""
+
+
+def _load_message_ids(raw_json):
+    try:
+        parsed = json.loads(raw_json or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    ids = []
+    for item in parsed:
+        try:
+            ids.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
+def _truncate_lines(lines, limit=_MAX_PANEL_DESCRIPTION_LENGTH):
+    output = []
+    total = 0
+    for line in lines:
+        extra = len(line) + (1 if output else 0)
+        if total + extra > limit:
+            break
+        output.append(line)
+        total += extra
+    return "\n".join(output)
+
+
+def _split_text_safely(text, limit=_MAX_FIELD_LENGTH):
+    """Split text along newlines/spaces so role mentions are not cut in half."""
+    chunks = []
+    current = ""
+
+    for line in text.splitlines():
+        if len(line) > limit:
+            parts = line.split(" ")
+        else:
+            parts = [line]
+
+        for idx, part in enumerate(parts):
+            sep = ("\n" if idx == 0 else " ") if current else ""
+            if len(current) + len(sep) + len(part) <= limit:
+                current += sep + part
+            else:
+                if current:
+                    chunks.append(current)
+                current = part[:limit]
+
+    if current:
+        chunks.append(current)
+
+    return chunks
+
+
+def _format_panel_overview(panel, menus, guild, options_by_menu):
+    """Format the overview text for a panel, grouped by menu."""
+    if not panel.show_overview:
+        return None
+
+    lines = []
+    for menu in menus:
+        options = options_by_menu.get(menu.menu_id, [])
+        if not options:
+            continue
+
+        role_mentions = []
+        for opt in options:
+            role = guild.get_role(opt.role_id)
+            if role is not None:
+                role_mentions.append(role.mention)
+            else:
+                role_mentions.append(f"`<@&{opt.role_id}>` (deleted)")
+
+        if role_mentions:
+            lines.append(f"• **{menu.name}:** {' '.join(role_mentions)}")
+
+    if not lines:
+        return None
+
+    return "\n".join(lines)
+
+
+def _chunk_options(options, chunk_size=_MAX_OPTIONS_PER_SELECT):
+    """Split options into chunks of max size."""
+    return [options[i:i + chunk_size] for i in range(0, len(options), chunk_size)]
+
+
+def _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS):
+    """Collect chunked select entries grouped into message-sized batches."""
+    entries = []
+    for menu in menus:
+        options = [opt for opt in options_by_menu.get(menu.menu_id, []) if opt is not None]
+        if not options:
+            continue
+        chunks = _chunk_options(options, _MAX_OPTIONS_PER_SELECT)
+        total_chunks = len(chunks)
+        for chunk_index, chunk in enumerate(chunks):
+            entries.append((menu, chunk_index, total_chunks, chunk))
+
+    if not entries:
+        return [[]]
+
+    return [entries[i:i + batch_size] for i in range(0, len(entries), batch_size)]
+
+
+def _build_select_component(menu, chunk, chunk_index, total_chunks):
+    select_options = []
+    for opt in chunk:
+        emoji = _parse_emoji(opt.emoji) if opt.emoji else None
+        select_options.append(
+            discord.SelectOption(
+                label=opt.label[:_MAX_LABEL_LENGTH],
+                value=str(opt.option_id),
+                description=(opt.description[:_MAX_OPTION_DESCRIPTION_LENGTH] if opt.description else None),
+                emoji=emoji,
+            )
+        )
+
+    base_placeholder = menu.placeholder or f"Select from {menu.name}..."
+    if total_chunks > 1:
+        suffix = f" ({chunk_index + 1}/{total_chunks})"
+        placeholder = f"{base_placeholder[:_MAX_PLACEHOLDER_LENGTH - len(suffix)]}{suffix}"
+    else:
+        placeholder = base_placeholder[:_MAX_PLACEHOLDER_LENGTH]
+
+    if menu.mode == "single":
+        max_values = 1
+    else:
+        requested_max = menu.max_values if menu.max_values is not None else len(chunk)
+        max_values = max(1, min(requested_max, len(chunk), _MAX_OPTIONS_PER_SELECT))
+
+    min_values = max(0, min(menu.min_values, max_values))
+    custom_id = f"sr_sel:{menu.panel_id}:{menu.menu_id}:{chunk_index}"
+
+    return discord.ui.Select(
+        placeholder=placeholder,
+        options=select_options,
+        min_values=min_values,
+        max_values=max_values,
+        custom_id=custom_id,
+    )
+
+
+def _build_v2_components(panel, menus, guild, options_by_menu):
+    """Build Components V2 items for a panel (single-list helper)."""
+    components = []
+
+    if panel.title:
+        components.append(discord.ui.TextDisplay(f"## {panel.title}"))
+    if panel.description:
+        components.append(discord.ui.TextDisplay(panel.description))
+
+    overview = _format_panel_overview(panel, menus, guild, options_by_menu)
+    if overview:
+        components.append(discord.ui.TextDisplay(overview))
+        components.append(discord.ui.Separator())
+
+    batches = _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
+    entries = [entry for batch in batches for entry in batch]
+    for menu, chunk_index, total_chunks, chunk in entries:
+        select = _build_select_component(menu, chunk, chunk_index, total_chunks)
+        components.append(discord.ui.ActionRow(select))
+
+    if panel.footer_text:
+        components.append(discord.ui.TextDisplay(f"-# {panel.footer_text}"))
+
+    return components
+
+
+def _build_v2_views(panel, menus, guild, options_by_menu):
+    """Build one Components V2 LayoutView per batch (max 5 selects per message)."""
+    batches = _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
+    overview = _format_panel_overview(panel, menus, guild, options_by_menu)
+    views = []
+
+    for batch_index, batch in enumerate(batches):
+        children = []
+        if batch_index == 0:
+            if panel.title:
+                children.append(discord.ui.TextDisplay(f"## {panel.title}"))
+            if panel.description:
+                children.append(discord.ui.TextDisplay(panel.description))
+            if overview:
+                children.append(discord.ui.TextDisplay(overview))
+                if batch:
+                    children.append(discord.ui.Separator())
+        else:
+            cont_title = panel.title or "Self Roles"
+            children.append(discord.ui.TextDisplay(f"{cont_title} (cont.)"))
+
+        for menu, chunk_index, total_chunks, chunk in batch:
+            select = _build_select_component(menu, chunk, chunk_index, total_chunks)
+            children.append(discord.ui.ActionRow(select))
+
+        if batch_index == len(batches) - 1 and panel.footer_text:
+            children.append(discord.ui.TextDisplay(f"-# {panel.footer_text}"))
+
+        container_kwargs = {}
+        if panel.color is not None:
+            container_kwargs["accent_colour"] = discord.Colour(panel.color)
+
+        view = discord.ui.LayoutView(timeout=None)
+        view.add_item(discord.ui.Container(*children, **container_kwargs))
+        views.append(view)
+
+    return views
+
+
+def _build_classic_embed(panel, menus, guild, options_by_menu):
+    """Build classic embed for fallback or single-batch preview."""
+    embed = discord.Embed(
+        title=panel.title[:_MAX_TITLE_LENGTH] if panel.title else "Self Roles",
+        description=panel.description[:_MAX_PANEL_DESCRIPTION_LENGTH] if panel.description else None,
+        color=discord.Color(panel.color) if panel.color is not None else discord.Color.blurple(),
+    )
+
+    overview = _format_panel_overview(panel, menus, guild, options_by_menu)
+    if overview:
+        chunks = _split_text_safely(overview, _MAX_FIELD_LENGTH)
+        for i, chunk in enumerate(chunks[:25]):
+            embed.add_field(
+                name="Available Roles" if i == 0 else "Available Roles (cont.)",
+                value=chunk,
+                inline=False,
+            )
+
+    if panel.footer_text:
+        embed.set_footer(text=panel.footer_text[:_MAX_FOOTER_LENGTH])
+
+    return embed
+
+
+class SelfrolePanelView(discord.ui.View):
+    """Classic Embed fallback View (routing handled by SelfRolesCog.on_interaction)."""
+
+    def __init__(self, bot, panel, menus, guild, options_by_menu, *, batch=None):
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.panel = panel
+        self.menus = menus
+        self.guild = guild
+        self.options_by_menu = options_by_menu
+
+        if batch is None:
+            batch = _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)[0]
+
+        for menu, chunk_index, total_chunks, chunk in batch:
+            select = _build_select_component(menu, chunk, chunk_index, total_chunks)
+            self.add_item(select)
+
+
+def _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS):
+    """Collect chunked select entries grouped into message-sized batches."""
+    entries = []
+    for menu in menus:
+        options = [opt for opt in options_by_menu.get(menu.menu_id, []) if opt is not None]
+        if not options:
+            continue
+        chunks = _chunk_options(options, _MAX_OPTIONS_PER_SELECT)
+        total_chunks = len(chunks)
+        for chunk_index, chunk in enumerate(chunks):
+            entries.append((menu, chunk_index, total_chunks, chunk))
+
+    if not entries:
+        return [[]]
+
+    return [entries[i:i + batch_size] for i in range(0, len(entries), batch_size)]
+
+
+def _build_classic_embed(panel, menus, guild, options_by_menu):
+    """Build classic embed for fallback or single-batch preview."""
+    embed = discord.Embed(
+        title=panel.title[:_MAX_TITLE_LENGTH] if panel.title else "Self Roles",
+        description=panel.description[:_MAX_PANEL_DESCRIPTION_LENGTH] if panel.description else None,
+        color=discord.Color(panel.color) if panel.color is not None else discord.Color.blurple(),
+    )
+
+    overview = _format_panel_overview(panel, menus, guild, options_by_menu)
+    if overview:
+        chunks = _split_text_safely(overview, _MAX_FIELD_LENGTH)
+        for i, chunk in enumerate(chunks[:25]):
+            embed.add_field(
+                name="Available Roles" if i == 0 else "Available Roles (cont.)",
+                value=chunk,
+                inline=False,
+            )
+
+    if panel.footer_text:
+        embed.set_footer(text=panel.footer_text[:_MAX_FOOTER_LENGTH])
+
+    return embed
+
+
+class SelfrolePanelView(discord.ui.View):
+    """Classic Embed fallback View (routing handled by SelfRolesCog.on_interaction)."""
+
+    def __init__(self, bot, panel, menus, guild, options_by_menu, *, batch=None):
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.panel = panel
+        self.menus = menus
+        self.guild = guild
+        self.options_by_menu = options_by_menu
+
+        if batch is None:
+            batch = _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)[0]
+
+        for menu, chunk_index, total_chunks, chunk in batch:
+            select = _build_select_component(menu, chunk, chunk_index, total_chunks)
+            self.add_item(select)
+
+
+def _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS):
+    """Collect chunked select entries grouped into message-sized batches."""
+    entries = []
+    for menu in menus:
+        options = [opt for opt in options_by_menu.get(menu.menu_id, []) if opt is not None]
+        if not options:
+            continue
+        chunks = _chunk_options(options, _MAX_OPTIONS_PER_SELECT)
+        total_chunks = len(chunks)
+        for chunk_index, chunk in enumerate(chunks):
+            entries.append((menu, chunk_index, total_chunks, chunk))
+
+    if not entries:
+        return [[]]
+
+    return [entries[i:i + batch_size] for i in range(0, len(entries), batch_size)]
+
+
+def _build_classic_messages(bot, panel, menus, guild, options_by_menu):
+    """Build (embed, view) message pairs for classic fallback (max 5 selects each)."""
+    batches = _collect_select_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
+    messages = []
+
+    for batch_index, batch in enumerate(batches):
+        if batch_index == 0:
+            embed = _build_classic_embed(panel, menus, guild, options_by_menu)
+            if len(batches) > 1:
+                embed.set_footer(text=None)
+        else:
+            title = panel.title or "Self Roles"
+            embed = discord.Embed(
+                title=f"{title[:_MAX_TITLE_LENGTH - 8]} (cont.)",
+                color=discord.Color(panel.color) if panel.color is not None else discord.Color.blurple(),
+            )
+
+        if batch_index == len(batches) - 1 and panel.footer_text:
+            embed.set_footer(text=panel.footer_text[:_MAX_FOOTER_LENGTH])
+
+        view = (
+            SelfrolePanelView(bot, panel, menus, guild, options_by_menu, batch=batch)
+            if batch
+            else None
+        )
+        messages.append((embed, view))
+
+    return messages
+
+
+async def _delete_messages_best_effort(channel, message_ids):
+    for msg_id in message_ids:
+        try:
+            old_msg = await channel.fetch_message(msg_id)
+            await old_msg.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+
+async def _apply_role_changes(member, roles, *, add, guild_id):
+    """Apply add_roles/remove_roles in batch with per-role fallback on any API error."""
+    if not roles:
+        return [], []
+
+    action = member.add_roles if add else member.remove_roles
+    label = "add" if add else "remove"
+
+    try:
+        await action(*roles, reason="Self-role panel")
+        return list(roles), []
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException) as exc:
+        logger.warning(
+            "Self-role batch %s failed in guild %s (%s); falling back per role",
+            label,
+            guild_id,
+            type(exc).__name__,
+        )
+
+    succeeded = []
+    failed = []
+    for role in roles:
+        try:
+            await action(role, reason="Self-role panel")
+            succeeded.append(role)
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException) as exc:
+            logger.warning(
+                "Self-role %s failed for role %s / member %s in guild %s (%s)",
+                label,
+                role.id,
+                member.id,
+                guild_id,
+                type(exc).__name__,
+            )
+            failed.append(role)
+
+    return succeeded, failed
+
+
+class SelfRolesCog(commands.Cog):
+    """Self-assignable role panels with dropdown menus."""
+
+    selfrole_group = app_commands.Group(
+        name="selfrole",
+        description="Self-assignable role panels with dropdown menus.",
+        guild_only=True,
+    )
+
+    panel_group = app_commands.Group(
+        name="panel",
+        description="Manage self-role panels.",
+        parent=selfrole_group,
+    )
+
+    menu_group = app_commands.Group(
+        name="menu",
+        description="Manage dropdown menus in a panel.",
+        parent=selfrole_group,
+    )
+
+    option_group = app_commands.Group(
+        name="option",
+        description="Manage role options in a menu.",
+        parent=selfrole_group,
+    )
+
+    def __init__(self, bot):
+        self.bot = bot
+
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        """Route component interactions for self-role panels across restarts."""
+        if interaction.type != discord.InteractionType.component:
+            return
+
+        if not isinstance(interaction.data, dict):
+            return
+
+        custom_id = interaction.data.get("custom_id", "")
+        if not isinstance(custom_id, str) or not custom_id.startswith("sr_sel:"):
+            return
+
+        match = _CUSTOM_ID_RE.match(custom_id)
+        if not match:
+            return
+
+        panel_id = int(match.group(1))
+        menu_id = int(match.group(2))
+        chunk_index = int(match.group(3))
+        await self.handle_selfrole_select(interaction, panel_id, menu_id, chunk_index)
+
+    async def handle_selfrole_select(
+        self,
+        interaction: discord.Interaction,
+        panel_id: int,
+        menu_id: int,
+        chunk_index: int,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This panel can only be used in a server.")
+            return
+
+        try:
+            module_enabled = await asyncio.to_thread(
+                modules_runtime.is_module_enabled,
+                guild.id,
+                SELFROLES_MODULE_ID,
+            )
+        except Exception:
+            logger.exception("Module check failed for guild %s", guild.id)
+            await _reply(interaction, "Module check failed.")
+            return
+
+        if not module_enabled:
+            await _reply(interaction, "Self roles module is disabled.")
+            return
+
+        try:
+            raw_values = (interaction.data or {}).get("values", [])
+            try:
+                selected_option_ids = {int(v) for v in raw_values}
+            except (TypeError, ValueError):
+                await _reply(interaction, "Invalid selection payload.")
+                return
+
+            panel = await asyncio.to_thread(db.get_selfrole_panel, panel_id, guild.id)
+            if panel is None or panel.guild_id != guild.id:
+                await _reply(interaction, "Panel not found.")
+                return
+
+            menu = await asyncio.to_thread(db.get_selfrole_menu, menu_id, guild.id)
+            if menu is None or menu.guild_id != guild.id or menu.panel_id != panel.panel_id:
+                await _reply(interaction, "Menu not found.")
+                return
+
+            all_options = await asyncio.to_thread(db.list_selfrole_options, menu_id, guild.id)
+            options = [opt for opt in all_options if opt is not None]
+
+            chunks = _chunk_options(options, _MAX_OPTIONS_PER_SELECT)
+            if chunk_index < 0 or chunk_index >= len(chunks):
+                await _reply(interaction, "This menu is out of date. Ask an admin to refresh the panel.")
+                return
+
+            chunk = chunks[chunk_index]
+            selected_options = [opt for opt in chunk if opt.option_id in selected_option_ids]
+            selected_in_chunk_ids = {opt.option_id for opt in selected_options}
+
+            member = interaction.user
+            if not isinstance(member, discord.Member):
+                await _reply(interaction, "Could not resolve member.")
+                return
+
+            me = guild.me
+            if me is None:
+                await _reply(interaction, "Bot member not cached.")
+                return
+
+            permissions = getattr(me, "guild_permissions", None)
+            if not getattr(permissions, "manage_roles", False):
+                await _reply(interaction, "I lack **Manage Roles** permission.")
+                return
+
+            if getattr(me, "top_role", None) is None:
+                await _reply(interaction, "Could not determine the bot's top role.")
+                return
+
+            to_add = []
+            to_remove = []
+            skipped_labels = []
+
+            if menu.mode == "toggle":
+                # Only toggle the options submitted from this chunk; never strip unselected roles.
+                for opt in selected_options:
+                    role = guild.get_role(opt.role_id)
+                    if role is None:
+                        skipped_labels.append(opt.label)
+                        continue
+                    can_assign, _ = _can_assign_role(guild, role, me=me)
+                    if not can_assign:
+                        skipped_labels.append(role.mention)
+                        continue
+                    if role in member.roles:
+                        to_remove.append(role)
+                    else:
+                        to_add.append(role)
+            else:
+                # Single/exclusive mode: add the selected option and remove other roles from this menu.
+                selected_in_chunk_ids = {opt.option_id for opt in selected_options}
+                for opt in options:
+                    role = guild.get_role(opt.role_id)
+                    if role is None:
+                        if opt.option_id in selected_option_ids:
+                            skipped_labels.append(opt.label)
+                        continue
+                    can_assign, _ = _can_assign_role(guild, role, me=me)
+                    if not can_assign:
+                        if opt.option_id in selected_option_ids or role in member.roles:
+                            skipped_labels.append(role.mention)
+                        continue
+                    has_role = role in member.roles
+                    if opt.option_id in selected_option_ids and not has_role:
+                        to_add.append(role)
+                    elif opt.option_id not in selected_option_ids and has_role:
+                        to_remove.append(role)
+
+            added_roles, failed_add = await _apply_role_changes(member, to_add, add=True, guild_id=guild.id)
+            removed_roles, failed_remove = await _apply_role_changes(member, to_remove, add=False, guild_id=guild.id)
+            failed_roles = failed_add + failed_remove
+
+            parts = []
+            if added_roles:
+                parts.append(f"Added: {', '.join(r.mention for r in added_roles)}")
+            if removed_roles:
+                parts.append(f"Removed: {', '.join(r.mention for r in removed_roles)}")
+            if skipped_labels:
+                parts.append(f"Skipped: {', '.join(skipped_labels)}")
+            if failed_roles:
+                parts.append(f"Failed: {', '.join(r.mention for r in failed_roles)}")
+            if not parts:
+                parts.append("No changes.")
+
+            await _reply(interaction, "\n".join(parts))
+
+        except Exception:
+            logger.exception("Self-role interaction failed for guild %s", guild.id)
+            try:
+                await _reply(interaction, "An error occurred while updating roles.")
+            except Exception:
+                logger.exception("Failed to send self-role error reply for guild %s", guild.id)
+
+    # --- PANEL COMMANDS ---
+
+    @panel_group.command(
+        name="create",
+        description="Create a new self-role panel.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        title="Panel title (max 256 chars).",
+        description="Panel description (max 2000 chars).",
+        color="Hex color #RRGGBB or RRGGBB.",
+        footer_text="Footer text (max 500 chars).",
+        show_overview="Show overview of roles grouped by menu (default: True).",
+    )
+    async def panel_create(
+        self,
+        interaction: discord.Interaction,
+        title: str,
+        description: str = None,
+        color: str = None,
+        footer_text: str = None,
+        show_overview: bool = True,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        title = title.strip()
+        if not title:
+            await _reply(interaction, "Title is required.")
+            return
+        if len(title) > _MAX_TITLE_LENGTH:
+            await _reply(interaction, f"Title must be {_MAX_TITLE_LENGTH} characters or fewer.")
+            return
+
+        if description is not None:
+            description = description.strip() or None
+            if description and len(description) > _MAX_PANEL_DESCRIPTION_LENGTH:
+                await _reply(
+                    interaction,
+                    f"Description must be {_MAX_PANEL_DESCRIPTION_LENGTH} characters or fewer.",
+                )
+                return
+
+        parsed_color = None
+        if color is not None:
+            stripped_color = color.strip()
+            if stripped_color:
+                try:
+                    parsed_color = _parse_selfrole_color(stripped_color)
+                except ValueError as e:
+                    await _reply(interaction, str(e))
+                    return
+
+        if footer_text is not None:
+            footer_text = footer_text.strip() or None
+            if footer_text and len(footer_text) > _MAX_FOOTER_LENGTH:
+                await _reply(interaction, f"Footer text must be {_MAX_FOOTER_LENGTH} characters or fewer.")
+                return
+
+        try:
+            panel = await asyncio.to_thread(
+                db.create_selfrole_panel,
+                guild.id,
+                title,
+                description,
+                parsed_color,
+                footer_text,
+                show_overview,
+            )
+        except Exception:
+            logger.exception("Failed to create panel for guild %s", guild.id)
+            await _reply(interaction, "Failed to create panel.")
+            return
+
+        await _reply(
+            interaction,
+            f"Created panel **{panel.title}** (ID: `{panel.panel_id}`). "
+            f"Use `/selfrole panel post` to post it.",
+        )
+
+    @panel_group.command(
+        name="config",
+        description="Edit a panel's title, description, color, or footer.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        panel_id="ID of the panel to edit.",
+        title="New title (max 256 chars).",
+        description="New description (max 2000 chars). Empty to clear.",
+        color="New hex color #RRGGBB or RRGGBB. Empty to clear.",
+        footer_text="New footer text (max 500 chars). Empty to clear.",
+        show_overview="Show/hide overview (default: keep current).",
+    )
+    async def panel_config(
+        self,
+        interaction: discord.Interaction,
+        panel_id: int,
+        title: str = None,
+        description: str = None,
+        color: str = None,
+        footer_text: str = None,
+        show_overview: bool = None,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        try:
+            panel = await asyncio.to_thread(db.get_selfrole_panel, panel_id, guild.id)
+        except Exception:
+            logger.exception("Failed to load panel for guild %s", guild.id)
+            await _reply(interaction, "Failed to load panel.")
+            return
+
+        if panel is None:
+            await _reply(interaction, "Panel not found.")
+            return
+
+        title_arg = db._UNSET
+        if title is not None:
+            title = title.strip()
+            if not title:
+                await _reply(interaction, "Title cannot be empty.")
+                return
+            if len(title) > _MAX_TITLE_LENGTH:
+                await _reply(interaction, f"Title must be {_MAX_TITLE_LENGTH} characters or fewer.")
+                return
+            title_arg = title
+
+        desc_arg = db._UNSET
+        if description is not None:
+            description = description.strip() or None
+            if description and len(description) > _MAX_PANEL_DESCRIPTION_LENGTH:
+                await _reply(
+                    interaction,
+                    f"Description must be {_MAX_PANEL_DESCRIPTION_LENGTH} characters or fewer.",
+                )
+                return
+            desc_arg = description
+
+        color_arg = db._UNSET
+        if color is not None:
+            stripped_color = color.strip()
+            if not stripped_color:
+                color_arg = None
+            else:
+                try:
+                    color_arg = _parse_selfrole_color(stripped_color)
+                except ValueError as e:
+                    await _reply(interaction, str(e))
+                    return
+
+        footer_arg = db._UNSET
+        if footer_text is not None:
+            footer_text = footer_text.strip() or None
+            if footer_text and len(footer_text) > _MAX_FOOTER_LENGTH:
+                await _reply(interaction, f"Footer text must be {_MAX_FOOTER_LENGTH} characters or fewer.")
+                return
+            footer_arg = footer_text
+
+        try:
+            panel = await asyncio.to_thread(
+                db.update_selfrole_panel_config,
+                guild.id,
+                panel_id,
+                title=title_arg,
+                description=desc_arg,
+                color=color_arg,
+                footer_text=footer_arg,
+                show_overview=show_overview if show_overview is not None else db._UNSET,
+            )
+        except Exception:
+            logger.exception("Failed to update panel for guild %s", guild.id)
+            await _reply(interaction, "Failed to update panel.")
+            return
+
+        if panel is None:
+            await _reply(interaction, "Panel not found.")
+            return
+
+        await _reply(interaction, f"Updated panel **{panel.title}** (ID: `{panel.panel_id}`).")
+
+    @panel_group.command(
+        name="post",
+        description="Post or refresh a self-role panel in a channel.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        panel_id="ID of the panel to post.",
+        channel="Channel to post in (default: current channel).",
+        render_mode="Render mode: Components V2 (default) or Classic Embed.",
+    )
+    @app_commands.choices(render_mode=SELFROLE_PANEL_CHOICES)
+    async def panel_post(
+        self,
+        interaction: discord.Interaction,
+        panel_id: int,
+        channel: discord.TextChannel = None,
+        render_mode: str = PANEL_RENDER_V2,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        channel = channel or interaction.channel
+        if channel is None or not isinstance(channel, discord.TextChannel):
+            await _reply(interaction, "Choose a text channel.")
+            return
+
+        if channel.guild.id != guild.id:
+            await _reply(interaction, "Channel must be in this server.")
+            return
+
+        me = guild.me
+        if me is None:
+            await _reply(interaction, "Bot member not cached.")
+            return
+
+        permissions = channel.permissions_for(me)
+        if not permissions.view_channel:
+            await _reply(interaction, "I cannot view that channel.")
+            return
+        if not permissions.send_messages:
+            await _reply(interaction, "I cannot send messages in that channel.")
+            return
+        if not permissions.embed_links:
+            await _reply(interaction, "I need **Embed Links** permission in that channel.")
+            return
+
+        try:
+            panel = await asyncio.to_thread(db.get_selfrole_panel, panel_id, guild.id)
+        except Exception:
+            logger.exception("Failed to load panel for guild %s", guild.id)
+            await _reply(interaction, "Failed to load panel.")
+            return
+
+        if panel is None:
+            await _reply(interaction, "Panel not found.")
+            return
+
+        menus = await asyncio.to_thread(db.list_selfrole_menus, panel_id, guild.id)
+        options_by_menu = {}
+        for menu in menus:
+            options = await asyncio.to_thread(db.list_selfrole_options, menu.menu_id, guild.id)
+            options_by_menu[menu.menu_id] = [opt for opt in options if opt is not None]
+
+        old_message_ids = _load_message_ids(panel.message_ids_json)
+        old_channel = (guild.get_channel(panel.channel_id) if panel.channel_id else None) or channel
+        sent_messages = []
+        actual_mode = render_mode
+
+        try:
+            if render_mode == PANEL_RENDER_V2:
+                views = _build_v2_views(panel, menus, guild, options_by_menu)
+                for view in views:
+                    msg = await channel.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+                    sent_messages.append(msg.id)
+            else:
+                classic_messages = _build_classic_messages(self.bot, panel, menus, guild, options_by_menu)
+                for embed, view in classic_messages:
+                    send_kwargs = {
+                        "embed": embed,
+                        "allowed_mentions": discord.AllowedMentions.none(),
+                    }
+                    if view is not None:
+                        send_kwargs["view"] = view
+                    msg = await channel.send(**send_kwargs)
+                    sent_messages.append(msg.id)
+        except (discord.HTTPException, TypeError, AttributeError) as exc:
+            await _delete_messages_best_effort(channel, sent_messages)
+            sent_messages = []
+
+            if render_mode != PANEL_RENDER_V2:
+                logger.exception("Classic render failed for guild %s", guild.id)
+                await _reply(interaction, "Failed to post panel.")
+                return
+
+            logger.warning("V2 render failed (%s), falling back to classic", type(exc).__name__)
+            try:
+                actual_mode = PANEL_RENDER_CLASSIC
+                classic_messages = _build_classic_messages(self.bot, panel, menus, guild, options_by_menu)
+                for embed, view in classic_messages:
+                    send_kwargs = {
+                        "embed": embed,
+                        "allowed_mentions": discord.AllowedMentions.none(),
+                    }
+                    if view is not None:
+                        send_kwargs["view"] = view
+                    msg = await channel.send(**send_kwargs)
+                    sent_messages.append(msg.id)
+            except discord.HTTPException:
+                await _delete_messages_best_effort(channel, sent_messages)
+                logger.exception("Both V2 and classic render failed for guild %s", guild.id)
+                await _reply(interaction, "Failed to post panel.")
+                return
+
+            actual_mode = PANEL_RENDER_CLASSIC
+
+        if old_message_ids:
+            await _delete_messages_best_effort(old_channel, old_message_ids)
+
+        await asyncio.to_thread(
+            db.set_selfrole_panel_message_ids,
+            guild.id,
+            panel_id,
+            sent_messages,
+            actual_mode,
+            channel.id,
+        )
+
+        await _reply(
+            interaction,
+            f"Posted panel **{panel.title}** in {channel.mention} "
+            f"({len(sent_messages)} message(s), mode: {actual_mode}).",
+        )
+
+    @panel_group.command(
+        name="list",
+        description="List all self-role panels for this server.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    async def panel_list(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        try:
+            panels = await asyncio.to_thread(db.list_selfrole_panels, guild.id)
+        except Exception:
+            logger.exception("Failed to list panels for guild %s", guild.id)
+            await _reply(interaction, "Failed to load panels.")
+            return
+
+        if not panels:
+            await _reply(interaction, "No panels configured.")
+            return
+
+        embed = discord.Embed(
+            title=f"Self-role panels — {guild.name}",
+            color=discord.Color.blurple(),
+        )
+
+        lines = []
+        for panel in panels:
+            menu_count = len(await asyncio.to_thread(db.list_selfrole_menus, panel.panel_id, guild.id))
+            ch = guild.get_channel(panel.channel_id) if panel.channel_id else None
+            ch_mention = ch.mention if ch else "Not set"
+            lines.append(
+                f"**{panel.title}** (ID: `{panel.panel_id}`) — "
+                f"{menu_count} menu(s), channel: {ch_mention}"
+            )
+
+        embed.description = _truncate_lines(lines, _MAX_PANEL_DESCRIPTION_LENGTH)
+        await _reply(interaction, embed=embed)
+
+    @panel_group.command(
+        name="delete",
+        description="Delete a self-role panel (requires confirmation).",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        panel_id="ID of the panel to delete.",
+        confirm="Must be True to delete the panel.",
+    )
+    async def panel_delete(
+        self,
+        interaction: discord.Interaction,
+        panel_id: int,
+        confirm: bool = False,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        if not confirm:
+            await _reply(
+                interaction,
+                "Deletion cancelled. Re-run with `confirm: true` to delete.",
+            )
+            return
+
+        try:
+            deleted = await asyncio.to_thread(db.delete_selfrole_panel, guild.id, panel_id)
+        except Exception:
+            logger.exception("Failed to delete panel for guild %s", guild.id)
+            await _reply(interaction, "Failed to delete panel.")
+            return
+
+        if not deleted:
+            await _reply(interaction, "Panel not found.")
+            return
+
+        await _reply(interaction, f"Deleted panel (ID: `{panel_id}`).")
+
+    # --- MENU COMMANDS ---
+
+    @menu_group.command(
+        name="add",
+        description="Add a dropdown menu to a panel.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        panel_id="ID of the panel to add the menu to.",
+        name="Menu name (max 80 chars).",
+        placeholder="Placeholder text (max 150 chars).",
+        mode="Selection mode: toggle (multi) or single (exclusive).",
+        min_values="Minimum selections (default 0).",
+        max_values="Maximum selections (default: all for toggle, 1 for single).",
+    )
+    @app_commands.choices(mode=MENU_MODE_CHOICES)
+    async def menu_add(
+        self,
+        interaction: discord.Interaction,
+        panel_id: int,
+        name: str,
+        placeholder: str = None,
+        mode: str = "toggle",
+        min_values: int = 0,
+        max_values: int = None,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        name = name.strip()
+        if not name:
+            await _reply(interaction, "Name is required.")
+            return
+
+        if len(name) > _MAX_NAME_LENGTH:
+            await _reply(interaction, f"Name must be {_MAX_NAME_LENGTH} characters or fewer.")
+            return
+
+        if placeholder is not None:
+            placeholder = placeholder.strip() or None
+            if placeholder and len(placeholder) > _MAX_PLACEHOLDER_LENGTH:
+                await _reply(
+                    interaction,
+                    f"Placeholder must be {_MAX_PLACEHOLDER_LENGTH} characters or fewer.",
+                )
+                return
+
+        if min_values < 0:
+            await _reply(interaction, "Minimum values cannot be negative.")
+            return
+
+        if max_values is not None and max_values < 1:
+            await _reply(interaction, "Maximum values must be at least 1.")
+            return
+
+        if mode == "single":
+            if max_values is not None and max_values > 1:
+                await _reply(interaction, "Single mode requires max_values to be 1.")
+                return
+            max_values = 1
+
+        if max_values is not None and min_values > max_values:
+            await _reply(interaction, "Minimum values cannot exceed maximum values.")
+            return
+
+        try:
+            menu = await asyncio.to_thread(
+                db.create_selfrole_menu,
+                guild.id,
+                panel_id,
+                name,
+                placeholder,
+                mode,
+                min_values,
+                max_values,
+            )
+        except ValueError as e:
+            await _reply(interaction, str(e))
+            return
+        except Exception:
+            logger.exception("Failed to create menu for guild %s", guild.id)
+            await _reply(interaction, "Failed to create menu.")
+            return
+
+        if menu is None:
+            await _reply(interaction, "Panel not found.")
+            return
+
+        await _reply(
+            interaction,
+            f"Added menu **{menu.name}** (ID: `{menu.menu_id}`) to panel `{panel_id}`.",
+        )
+
+    @menu_group.command(
+        name="edit",
+        description="Edit a menu's placeholder or selection mode.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        menu_id="ID of the menu to edit.",
+        placeholder="New placeholder text (max 150 chars). Empty to clear.",
+        mode="New selection mode.",
+        min_values="New minimum selections.",
+        max_values="New maximum selections.",
+    )
+    @app_commands.choices(mode=MENU_MODE_CHOICES)
+    async def menu_edit(
+        self,
+        interaction: discord.Interaction,
+        menu_id: int,
+        placeholder: str = None,
+        mode: str = None,
+        min_values: int = None,
+        max_values: int = None,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        placeholder_arg = db._UNSET
+        if placeholder is not None:
+            placeholder = placeholder.strip() or None
+            if placeholder and len(placeholder) > _MAX_PLACEHOLDER_LENGTH:
+                await _reply(
+                    interaction,
+                    f"Placeholder must be {_MAX_PLACEHOLDER_LENGTH} characters or fewer.",
+                )
+                return
+            placeholder_arg = placeholder
+
+        if min_values is not None and min_values < 0:
+            await _reply(interaction, "Minimum values cannot be negative.")
+            return
+
+        if max_values is not None and max_values < 1:
+            await _reply(interaction, "Maximum values must be at least 1.")
+            return
+
+        if mode == "single":
+            if max_values is not None and max_values > 1:
+                await _reply(interaction, "Single mode requires max_values to be 1.")
+                return
+            max_values = 1
+
+        if min_values is not None and max_values is not None and min_values > max_values:
+            await _reply(interaction, "Minimum values cannot exceed maximum values.")
+            return
+
+        try:
+            menu = await asyncio.to_thread(
+                db.update_selfrole_menu_config,
+                guild.id,
+                menu_id,
+                placeholder=placeholder_arg,
+                mode=mode if mode is not None else db._UNSET,
+                min_values=min_values if min_values is not None else db._UNSET,
+                max_values=max_values if max_values is not None else db._UNSET,
+            )
+        except Exception:
+            logger.exception("Failed to update menu for guild %s", guild.id)
+            await _reply(interaction, "Failed to update menu.")
+            return
+
+        if menu is None:
+            await _reply(interaction, "Menu not found.")
+            return
+
+        await _reply(interaction, f"Updated menu **{menu.name}** (ID: `{menu.menu_id}`).")
+
+    @menu_group.command(
+        name="remove",
+        description="Remove a menu from a panel.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(menu_id="ID of the menu to remove.")
+    async def menu_remove(self, interaction: discord.Interaction, menu_id: int):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        try:
+            deleted = await asyncio.to_thread(db.delete_selfrole_menu, guild.id, menu_id)
+        except Exception:
+            logger.exception("Failed to delete menu for guild %s", guild.id)
+            await _reply(interaction, "Failed to delete menu.")
+            return
+
+        if not deleted:
+            await _reply(interaction, "Menu not found.")
+            return
+
+        await _reply(interaction, f"Removed menu (ID: `{menu_id}`).")
+
+    @menu_group.command(
+        name="reorder",
+        description="Reorder menus within a panel.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        panel_id="ID of the panel.",
+        menu_ids="Space-separated list of menu IDs in new order.",
+    )
+    async def menu_reorder(
+        self,
+        interaction: discord.Interaction,
+        panel_id: int,
+        menu_ids: str,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        try:
+            ids = [int(x) for x in menu_ids.split()]
+        except ValueError:
+            await _reply(interaction, "Invalid menu IDs.")
+            return
+
+        try:
+            await asyncio.to_thread(db.reorder_selfrole_menus, guild.id, panel_id, ids)
+        except ValueError as e:
+            await _reply(interaction, str(e))
+            return
+        except Exception:
+            logger.exception("Failed to reorder menus for guild %s", guild.id)
+            await _reply(interaction, "Failed to reorder menus.")
+            return
+
+        await _reply(interaction, "Reordered menus.")
+
+    # --- OPTION COMMANDS ---
+
+    @option_group.command(
+        name="add",
+        description="Add a role option to a menu.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        menu_id="ID of the menu to add the option to.",
+        role="Role to assign.",
+        label="Dropdown option label (max 100 chars).",
+        emoji="Optional emoji (Unicode or custom).",
+        description="Option description (max 100 chars).",
+    )
+    async def option_add(
+        self,
+        interaction: discord.Interaction,
+        menu_id: int,
+        role: discord.Role,
+        label: str,
+        emoji: str = None,
+        description: str = None,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        if role.guild.id != guild.id:
+            await _reply(interaction, "Role must be from this server.")
+            return
+
+        can_assign, reason = _can_assign_role(guild, role)
+        if not can_assign:
+            await _reply(interaction, f"Cannot use that role: {reason}")
+            return
+
+        label = label.strip()
+        if not label:
+            await _reply(interaction, "Label is required.")
+            return
+
+        if len(label) > _MAX_LABEL_LENGTH:
+            await _reply(interaction, f"Label must be {_MAX_LABEL_LENGTH} characters or fewer.")
+            return
+
+        parsed_emoji = None
+        if emoji is not None:
+            emoji = emoji.strip()
+            if emoji:
+                parsed_emoji = _parse_emoji(emoji)
+                if parsed_emoji is None:
+                    await _reply(
+                        interaction,
+                        "Invalid emoji. Use a Unicode emoji or a valid custom emoji like `<:name:id>`.",
+                    )
+                    return
+
+        if description is not None:
+            description = description.strip() or None
+            if description and len(description) > _MAX_OPTION_DESCRIPTION_LENGTH:
+                await _reply(
+                    interaction,
+                    f"Description must be {_MAX_OPTION_DESCRIPTION_LENGTH} characters or fewer.",
+                )
+                return
+
+        try:
+            option = await asyncio.to_thread(
+                db.create_selfrole_option,
+                guild.id,
+                menu_id,
+                role.id,
+                label,
+                parsed_emoji,
+                description,
+            )
+        except ValueError as e:
+            await _reply(interaction, str(e))
+            return
+        except sqlite3.IntegrityError:
+            await _reply(interaction, "That role is already in this menu.")
+            return
+        except Exception as e:
+            if "UNIQUE constraint failed" in str(e):
+                await _reply(interaction, "That role is already in this menu.")
+                return
+            logger.exception("Failed to create option for guild %s", guild.id)
+            await _reply(interaction, "Failed to create option.")
+            return
+
+        if option is None:
+            await _reply(interaction, "Menu not found.")
+            return
+
+        await _reply(
+            interaction,
+            f"Added option **{option.label}** (role: {role.mention}) to menu `{menu_id}`.",
+        )
+
+    @option_group.command(
+        name="edit",
+        description="Edit a role option's label, emoji, or description.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        option_id="ID of the option to edit.",
+        label="New label (max 100 chars).",
+        emoji="New emoji (Unicode or custom). Empty to clear.",
+        description="New description (max 100 chars). Empty to clear.",
+    )
+    async def option_edit(
+        self,
+        interaction: discord.Interaction,
+        option_id: int,
+        label: str = None,
+        emoji: str = None,
+        description: str = None,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        label_arg = db._UNSET
+        if label is not None:
+            label = label.strip()
+            if not label:
+                await _reply(interaction, "Label cannot be empty.")
+                return
+            if len(label) > _MAX_LABEL_LENGTH:
+                await _reply(interaction, f"Label must be {_MAX_LABEL_LENGTH} characters or fewer.")
+                return
+            label_arg = label
+
+        emoji_arg = db._UNSET
+        if emoji is not None:
+            emoji = emoji.strip()
+            if not emoji:
+                emoji_arg = None
+            else:
+                parsed = _parse_emoji(emoji)
+                if parsed is None:
+                    await _reply(
+                        interaction,
+                        "Invalid emoji. Use a Unicode emoji or a valid custom emoji like `<:name:id>`.",
+                    )
+                    return
+                emoji_arg = parsed
+
+        desc_arg = db._UNSET
+        if description is not None:
+            description = description.strip()
+            if len(description) > _MAX_OPTION_DESCRIPTION_LENGTH:
+                await _reply(
+                    interaction,
+                    f"Description must be {_MAX_OPTION_DESCRIPTION_LENGTH} characters or fewer.",
+                )
+                return
+            desc_arg = description or None
+
+        try:
+            option = await asyncio.to_thread(
+                db.update_selfrole_option,
+                guild.id,
+                option_id,
+                label=label_arg,
+                emoji=emoji_arg,
+                description=desc_arg,
+            )
+        except Exception:
+            logger.exception("Failed to update option for guild %s", guild.id)
+            await _reply(interaction, "Failed to update option.")
+            return
+
+        if option is None:
+            await _reply(interaction, "Option not found.")
+            return
+
+        await _reply(interaction, f"Updated option (ID: `{option.option_id}`).")
+
+    @option_group.command(
+        name="remove",
+        description="Remove a role option from a menu.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(option_id="ID of the option to remove.")
+    async def option_remove(self, interaction: discord.Interaction, option_id: int):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        try:
+            deleted = await asyncio.to_thread(db.delete_selfrole_option, guild.id, option_id)
+        except Exception:
+            logger.exception("Failed to delete option for guild %s", guild.id)
+            await _reply(interaction, "Failed to delete option.")
+            return
+
+        if not deleted:
+            await _reply(interaction, "Option not found.")
+            return
+
+        await _reply(interaction, f"Removed option (ID: `{option_id}`).")
+
+    @option_group.command(
+        name="reorder",
+        description="Reorder options within a menu.",
+    )
+    @modules_runtime.require_module(SELFROLES_MODULE_ID)
+    @_admin_required
+    @app_commands.describe(
+        menu_id="ID of the menu.",
+        option_ids="Space-separated list of option IDs in new order.",
+    )
+    async def option_reorder(
+        self,
+        interaction: discord.Interaction,
+        menu_id: int,
+        option_ids: str,
+    ):
+        guild = interaction.guild
+        if guild is None:
+            await _reply(interaction, "This command can only be used in a server.")
+            return
+
+        try:
+            ids = [int(x) for x in option_ids.split()]
+        except ValueError:
+            await _reply(interaction, "Invalid option IDs.")
+            return
+
+        try:
+            await asyncio.to_thread(db.reorder_selfrole_options, guild.id, menu_id, ids)
+        except ValueError as e:
+            await _reply(interaction, str(e))
+            return
+        except Exception:
+            logger.exception("Failed to reorder options for guild %s", guild.id)
+            await _reply(interaction, "Failed to reorder options.")
+            return
+
+        await _reply(interaction, "Reordered options.")
+
+
+async def setup(bot):
+    await bot.add_cog(SelfRolesCog(bot))

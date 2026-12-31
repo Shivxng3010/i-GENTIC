@@ -232,19 +232,22 @@ class TestQuotas(unittest.TestCase):
         self.assertEqual(status.used, app.AI_DAILY_LIMIT_FREE)
 
     def test_cleanup_removes_old_feature_usage_rows(self):
+        today = app.ai_usage_date()
         app.record_usage(7001, "ai_messages", 1001, "2020-01-01")
-        app.record_usage(7001, "ai_messages", 1001, "2026-11-29")
+        app.record_usage(7001, "ai_messages", 1001, today)
 
         app.cleanup_ai_usage(retention_days=30)
 
         conn = app.db_connect()
-        dates = {
-            row[0]
-            for row in conn.execute("SELECT usage_date FROM feature_usage")
-        }
-        conn.close()
+        try:
+            dates = {
+                row[0]
+                for row in conn.execute("SELECT usage_date FROM feature_usage")
+            }
+        finally:
+            conn.close()
 
-        self.assertEqual(dates, {"2026-11-29"})
+        self.assertEqual(dates, {today})
 
 
 class TestTierMigrations(unittest.TestCase):

@@ -532,6 +532,8 @@ MODULE_SPECS = {
             "/application withdraw",
             "/application queue",
             "/application review",
+            "/application export",
+            "/application stats",
         ),
         admin_commands=(
             "/application form create",
@@ -546,6 +548,8 @@ MODULE_SPECS = {
             "/application panel",
             "/application queue",
             "/application review",
+            "/application export",
+            "/application stats",
         ),
         emoji="📝",
         tagline="Application forms with question builders and persistent panels.",
@@ -563,7 +567,9 @@ MODULE_SPECS = {
             "/application question move": "Move a question to a new position and renumber the form",
             "/application panel": "Post or repost a persistent application panel with an Apply button",
             "/application queue": "List pending submissions for review. Manage Server or reviewer role required.",
-            "/application review": "View or act on a submission. Manage Server or reviewer role required.",
+            "/application review": "View or act on a submission, including Pro AI summaries. Manage Server or reviewer role required.",
+            "/application export": "Export application submissions as an HTML file. Manage Server or reviewer role required.",
+            "/application stats": "Show application statistics and top reviewers. Manage Server or reviewer role required.",
         },
     ),
     "community.starboard": ModuleSpec(

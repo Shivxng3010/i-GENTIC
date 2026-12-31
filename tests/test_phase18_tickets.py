@@ -462,6 +462,10 @@ def reset_all():
     conn = app.db_connect()
 
     for table in (
+        "application_answers",
+        "application_submissions",
+        "application_questions",
+        "application_forms",
         "ticket_transcripts",
         "ticket_blacklist",
         "tickets",
@@ -6773,6 +6777,360 @@ class TestTicketAutoTriage(TicketsTestCase):
         self.assertIsNotNone(app.db.get_ticket(free_ticket.ticket_id))
         self.assertEqual(len(free_channel.sent), 1)
         self.assertEqual(app.db.get_guild_usage_monthly(GUILD_A), {})
+
+
+class TestInterviewTicketMetadataPreservation(TicketsTestCase):
+    def _create_linked_interview_ticket(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure()
+        customized = self.interaction(self.actor, self.panel_channel)
+        self.invoke(
+            "customize",
+            customized,
+            embed_color="#12AB34",
+            footer_text="Interview Footer",
+        )
+        self.assertIn("embed color set", self.texts(customized))
+
+        form_id = app.db.create_application_form(
+            GUILD_A,
+            "interview-form",
+            "Interview Application",
+            created_by=ACTOR_ID,
+        )
+        question_id = app.db.add_application_question(
+            form_id, GUILD_A, "Why interview?", "short"
+        )
+        submission = app.db.create_submission_with_answers(
+            form_id,
+            GUILD_A,
+            OPENER_ID,
+            [
+                {
+                    "question_id": question_id,
+                    "question_snapshot": "Why interview?",
+                    "answer_text": "Because I care.",
+                    "position": 1,
+                }
+            ],
+        )
+        answers = app.db.list_submission_answers(submission.submission_id)
+        self.assertTrue(answers)
+
+        async def link(ticket_id):
+            return app.db.set_submission_interview_ticket(
+                submission.submission_id, GUILD_A, ticket_id
+            )
+
+        result = asyncio.run(
+            app.tickets.create_interview_ticket(
+                self.guild,
+                self.bot,
+                actor=self.support,
+                applicant=self.opener,
+                submission_id=submission.submission_id,
+                form_title="Interview Application",
+                answers=answers,
+                before_announce=link,
+            )
+        )
+        self.assertTrue(result.get("ok"), result)
+        ticket = app.db.get_ticket(result["ticket_id"])
+        channel = self.guild.get_channel(ticket.channel_id)
+        self.assertIsNotNone(channel)
+        control_message = channel.sent[0]["message"]
+        control_view = channel.sent[0]["kwargs"]["view"]
+        linked_submission = app.db.get_submission(submission.submission_id)
+        self.assertEqual(linked_submission.interview_ticket_id, ticket.ticket_id)
+        return (
+            ticket,
+            channel,
+            control_message,
+            control_view,
+            control_message.embeds[0],
+        )
+
+    def test_close_claim_unclaim_and_reopen_preserve_interview_metadata(self):
+        (
+            ticket,
+            channel,
+            control_message,
+            control_view,
+            original_embed,
+        ) = self._create_linked_interview_ticket()
+        summary_value = next(
+            field.value
+            for field in original_embed.fields
+            if field.name == "Application Summary"
+        )
+        number = f"{ticket.ticket_number:04d}"
+
+        def assert_preserved(embed, *, title):
+            self.assertEqual(embed.title, title)
+            self.assertEqual(embed.description, original_embed.description)
+            self.assertEqual(embed.color.value, 0x12AB34)
+            self.assertEqual(embed.footer.text, "Interview Footer")
+            fields = {field.name: field.value for field in embed.fields}
+            self.assertEqual(
+                fields.get("Application Summary"), summary_value
+            )
+            self.assertNotIn("Other", fields)
+            self.assertEqual(
+                fields.get("Category"), "Interview"
+            )
+
+        self.assertEqual(original_embed.title, f"Interview Ticket #{number}")
+        self.assertEqual(original_embed.color.value, 0x12AB34)
+        self.assertEqual(original_embed.footer.text, "Interview Footer")
+        self.assertIn("Application Summary", embed_text(original_embed))
+
+        claim = self.interaction(
+            self.support, channel, message=control_message
+        )
+        asyncio.run(control_view.claim_button.callback(claim))
+        claim_embed = claim.response.edits[-1][1]["embed"]
+        assert_preserved(claim_embed, title=f"Interview Ticket #{number}")
+        self.assertEqual(
+            {field.name: field.value for field in claim_embed.fields}["Status"],
+            "Open",
+        )
+        self.assertIn("Claimed by", embed_text(claim_embed))
+        claimed_view = claim.response.edits[-1][1]["view"]
+
+        unclaim = self.interaction(
+            self.support, channel, message=control_message
+        )
+        asyncio.run(claimed_view.claim_button.callback(unclaim))
+        unclaim_embed = unclaim.response.edits[-1][1]["embed"]
+        assert_preserved(unclaim_embed, title=f"Interview Ticket #{number}")
+        self.assertNotIn("Claimed by", embed_text(unclaim_embed))
+        unclaimed_view = unclaim.response.edits[-1][1]["view"]
+
+        _, confirm_view = self.request_close(
+            unclaimed_view, self.support, channel
+        )
+        self.confirm_close(confirm_view, self.support, channel)
+        closed_edit = control_message.edits[-1]
+        closed_embed = closed_edit["embed"]
+        assert_preserved(
+            closed_embed, title=f"Interview Ticket #{number} Closed"
+        )
+        self.assertEqual(
+            {field.name: field.value for field in closed_embed.fields}["Status"],
+            f"Closed by <@{SUPPORT_ID}>",
+        )
+        closed_view = closed_edit["view"]
+
+        reopen = self.interaction(
+            self.support, channel, message=control_message
+        )
+        asyncio.run(closed_view.close_button.callback(reopen))
+        reopened_embed = reopen.response.edits[-1][1]["embed"]
+        assert_preserved(reopened_embed, title=f"Interview Ticket #{number}")
+        self.assertEqual(
+            {field.name: field.value for field in reopened_embed.fields}["Status"],
+            "Open",
+        )
+        self.assertNotIn("Closed", reopened_embed.title)
+        reopened_view = reopen.response.edits[-1][1]["view"]
+        self.assertEqual(reopened_view.close_button.label, "Close Ticket")
+
+    def test_regular_ticket_flow_does_not_preserve_interview_only_metadata(self):
+        app.db.set_guild_entitlement(GUILD_A, "pro")
+        self.configure(max_open_per_user=2)
+        customized = self.interaction(self.actor, self.panel_channel)
+        self.invoke(
+            "customize",
+            customized,
+            embed_color="#445566",
+            footer_text="Regular Footer",
+        )
+        panel, panel_view, _ = self.post_panel(max_open_per_user=2)
+        ticket, channel, control_view, _, _ = self.open_ticket(panel_view)
+        control_message = channel.sent[0]["message"]
+        welcome_embed = channel.sent[0]["kwargs"]["embed"]
+        number = f"{ticket.ticket_number:04d}"
+        self.assertEqual(welcome_embed.title, f"Ticket #{number}")
+        self.assertEqual(welcome_embed.color.value, 0x445566)
+        self.assertEqual(welcome_embed.footer.text, "Regular Footer")
+        description = welcome_embed.description
+
+        claim = self.interaction(
+            self.support, channel, message=control_message
+        )
+        asyncio.run(control_view.claim_button.callback(claim))
+        claim_embed = claim.response.edits[-1][1]["embed"]
+        self.assertEqual(claim_embed.title, f"Ticket #{number}")
+        self.assertEqual(claim_embed.description, description)
+        self.assertEqual(
+            claim_embed.color.value, discord.Color.blurple().value
+        )
+        self.assertFalse(claim_embed.footer.text or "")
+        self.assertNotIn("Application Summary", embed_text(claim_embed))
+        claimed_view = claim.response.edits[-1][1]["view"]
+
+        _, confirm_view = self.request_close(
+            claimed_view, self.support, channel
+        )
+        self.confirm_close(confirm_view, self.support, channel)
+        closed_edit = control_message.edits[-1]
+        closed_embed = closed_edit["embed"]
+        self.assertEqual(closed_embed.title, f"Ticket #{number} Closed")
+        self.assertEqual(
+            closed_embed.color.value, discord.Color.dark_grey().value
+        )
+        self.assertFalse(closed_embed.footer.text or "")
+        self.assertNotIn("Application Summary", embed_text(closed_embed))
+
+        reopen = self.interaction(
+            self.support, channel, message=control_message
+        )
+        asyncio.run(closed_edit["view"].close_button.callback(reopen))
+        reopened_embed = reopen.response.edits[-1][1]["embed"]
+        self.assertEqual(reopened_embed.title, f"Ticket #{number}")
+        self.assertEqual(
+            reopened_embed.color.value, discord.Color.blurple().value
+        )
+        self.assertFalse(reopened_embed.footer.text or "")
+        self.assertNotIn("Application Summary", embed_text(reopened_embed))
+
+    def test_ticket_control_embed_direct_interview_and_regular_rules(self):
+        base_embed = discord.Embed(
+            title="Interview Ticket #0007 Closed",
+            description="Welcome description",
+            color=discord.Color.from_rgb(1, 2, 3),
+        )
+        base_embed.set_footer(text="Interview Footer")
+        base_embed.add_field(
+            name="Application Summary", value="Summary text", inline=False
+        )
+        base_embed.add_field(name="Other", value="Hidden text", inline=True)
+        actor = SimpleNamespace(mention="<@9>")
+        closed_ticket = SimpleNamespace(
+            ticket_number=7,
+            status="closed",
+            claimed_by=None,
+            category_label="Interview",
+            subject="Application #1",
+            details="Details",
+        )
+        open_ticket = SimpleNamespace(
+            ticket_number=7,
+            status="open",
+            claimed_by=None,
+            category_label="Interview",
+            subject="Application #1",
+            details="Details",
+        )
+
+        closed = app.tickets._ticket_control_embed(
+            closed_ticket,
+            base_embed,
+            actor=actor,
+            interview_submission=object(),
+        )
+        self.assertEqual(closed.title, "Interview Ticket #0007 Closed")
+        self.assertEqual(closed.description, "Welcome description")
+        self.assertEqual(closed.color.value, 0x010203)
+        self.assertEqual(closed.footer.text, "Interview Footer")
+        closed_fields = {field.name: field for field in closed.fields}
+        self.assertEqual(closed_fields["Status"].value, "Closed by <@9>")
+        self.assertEqual(
+            closed_fields["Application Summary"].value, "Summary text"
+        )
+        self.assertFalse(closed_fields["Application Summary"].inline)
+        self.assertNotIn("Other", closed_fields)
+
+        reopened = app.tickets._ticket_control_embed(
+            open_ticket,
+            base_embed,
+            interview_submission=object(),
+        )
+        self.assertEqual(reopened.title, "Interview Ticket #0007")
+        self.assertEqual(reopened.color.value, 0x010203)
+        self.assertEqual(reopened.footer.text, "Interview Footer")
+        reopened_fields = {field.name: field.value for field in reopened.fields}
+        self.assertEqual(reopened_fields["Status"], "Open")
+        self.assertEqual(
+            reopened_fields["Application Summary"], "Summary text"
+        )
+
+        minimal = app.tickets._ticket_control_embed(
+            closed_ticket,
+            SimpleNamespace(description="Only desc"),
+            interview_submission=object(),
+        )
+        self.assertEqual(minimal.title, "Interview Ticket #0007 Closed")
+        self.assertEqual(minimal.description, "Only desc")
+        self.assertEqual(
+            minimal.color.value, discord.Color.dark_grey().value
+        )
+        self.assertFalse(minimal.footer.text or "")
+        self.assertNotIn("Application Summary", embed_text(minimal))
+
+        none_base = app.tickets._ticket_control_embed(
+            closed_ticket, None, interview_submission=object()
+        )
+        self.assertEqual(none_base.title, "Interview Ticket #0007 Closed")
+        self.assertEqual(none_base.description, "")
+        self.assertEqual(
+            none_base.color.value, discord.Color.dark_grey().value
+        )
+
+        regular_closed = app.tickets._ticket_control_embed(
+            closed_ticket, base_embed, interview_submission=None
+        )
+        self.assertEqual(regular_closed.title, "Ticket #0007 Closed")
+        self.assertEqual(regular_closed.description, "Welcome description")
+        self.assertEqual(
+            regular_closed.color.value, discord.Color.dark_grey().value
+        )
+        self.assertFalse(regular_closed.footer.text or "")
+        self.assertNotIn("Application Summary", embed_text(regular_closed))
+        self.assertNotIn("Other", embed_text(regular_closed))
+
+        regular_open = app.tickets._ticket_control_embed(
+            open_ticket, base_embed, interview_submission=None
+        )
+        self.assertEqual(regular_open.title, "Ticket #0007")
+        self.assertEqual(
+            regular_open.color.value, discord.Color.blurple().value
+        )
+        self.assertFalse(regular_open.footer.text or "")
+        self.assertNotIn("Application Summary", embed_text(regular_open))
+
+    def test_interview_lookup_handles_missing_ticket_and_db_failure(self):
+        import unittest.mock as mock
+
+        self.assertIsNone(
+            asyncio.run(app.tickets._interview_submission_for_ticket(None))
+        )
+        self.assertIsNone(
+            asyncio.run(
+                app.tickets._interview_submission_for_ticket(
+                    SimpleNamespace(guild_id=GUILD_A)
+                )
+            )
+        )
+        ticket = SimpleNamespace(ticket_id=12345, guild_id=GUILD_A)
+
+        with mock.patch.object(
+            app.db,
+            "get_submission_by_interview_ticket",
+            side_effect=RuntimeError("lookup failed"),
+        ):
+            with self.assertLogs("i_GENTIC.tickets", level="WARNING") as logs:
+                result = asyncio.run(
+                    app.tickets._interview_submission_for_ticket(ticket)
+                )
+
+        self.assertIsNone(result)
+        self.assertTrue(
+            any(
+                "Could not resolve linked application" in line
+                for line in logs.output
+            )
+        )
 
 
 if __name__ == "__main__":

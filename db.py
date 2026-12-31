@@ -4697,6 +4697,22 @@ class ApplicationAnswer:
     position: int
 
 
+@dataclass(frozen=True)
+class ApplicationReviewerStat:
+    user_id: int
+    accepted: int = 0
+    denied: int = 0
+    hold: int = 0
+
+    @property
+    def decided(self):
+        return self.accepted + self.denied
+
+    @property
+    def total(self):
+        return self.accepted + self.denied + self.hold
+
+
 def _application_now():
     return datetime.datetime.now(_config.IST).isoformat()
 
@@ -5793,5 +5809,284 @@ def list_guild_submissions(guild_id, *, statuses=None, form_id=None, limit=25):
 
         rows = conn.execute(query, params).fetchall()
         return [_application_submission_from_row(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def list_application_export_submissions(
+    guild_id,
+    *,
+    status=None,
+    form_id=None,
+    form_ids=None,
+    submission_id=None,
+    limit=100,
+):
+    """Return guild-scoped application submissions for export.
+
+    ``submission_id`` is exclusive of ``form_id``/``form_ids`` and any
+    non-``all`` status filter. Results are ordered oldest-first.
+    """
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 100
+
+    if limit <= 0:
+        return []
+
+    cleaned_status = None if status in (None, "", "all") else str(status).strip().lower()
+
+    if cleaned_status is not None and cleaned_status not in APPLICATION_SUBMISSION_STATUSES:
+        raise ValueError(f"invalid application status: {cleaned_status}")
+
+    if form_id is not None and form_ids is not None:
+        raise ValueError("form_id and form_ids are mutually exclusive")
+
+    if submission_id is not None and (
+        form_id is not None or form_ids is not None or cleaned_status is not None
+    ):
+        raise ValueError(
+            "submission_id cannot be combined with form or status filters"
+        )
+
+    conn = db_connect()
+    try:
+        where_clauses = ["guild_id = ?"]
+        params = [int(guild_id)]
+
+        if submission_id is not None:
+            where_clauses.append("submission_id = ?")
+            params.append(int(submission_id))
+
+        if cleaned_status is not None:
+            where_clauses.append("status = ?")
+            params.append(cleaned_status)
+
+        if form_id is not None:
+            where_clauses.append("form_id = ?")
+            params.append(int(form_id))
+        elif form_ids is not None:
+            ids = [int(item) for item in form_ids]
+
+            if not ids:
+                return []
+
+            placeholders = ", ".join("?" for _ in ids)
+            where_clauses.append(f"form_id IN ({placeholders})")
+            params.extend(ids)
+
+        query = (
+            f"{_APPLICATION_SUBMISSION_SELECT} WHERE "
+            + " AND ".join(where_clauses)
+            + " ORDER BY submission_id ASC LIMIT ?"
+        )
+        params.append(limit)
+        rows = conn.execute(query, params).fetchall()
+        return [_application_submission_from_row(row) for row in rows]
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _application_parse_utc_datetime(value):
+    if value is None:
+        return None
+
+    if isinstance(value, datetime.datetime):
+        parsed = value
+    else:
+        text = str(value).strip()
+
+        if not text:
+            return None
+
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+
+        try:
+            parsed = datetime.datetime.fromisoformat(text)
+        except (TypeError, ValueError):
+            return None
+
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=datetime.timezone.utc)
+
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def _empty_application_guild_stats():
+    return {
+        "total": 0,
+        "pending": 0,
+        "accepted": 0,
+        "denied": 0,
+        "hold": 0,
+        "withdrawn": 0,
+        "decided": 0,
+        "acceptance_rate": None,
+        "average_review_seconds": None,
+        "reviewed_count": 0,
+        "top_reviewers": [],
+    }
+
+
+def get_application_guild_stats(
+    guild_id,
+    *,
+    form_id=None,
+    form_ids=None,
+    since=None,
+):
+    """Aggregate guild application stats with Python UTC timestamp parsing."""
+    since_utc = None
+
+    if since is not None:
+        since_utc = _application_parse_utc_datetime(since)
+
+        if since_utc is None:
+            raise ValueError("since must be a valid datetime")
+
+    if form_id is not None and form_ids is not None:
+        raise ValueError("form_id and form_ids are mutually exclusive")
+
+    normalized_form_ids = None
+
+    if form_ids is not None:
+        normalized_form_ids = [int(item) for item in form_ids]
+
+        if not normalized_form_ids:
+            return _empty_application_guild_stats()
+
+    conn = db_connect()
+    try:
+        where_clauses = ["guild_id = ?"]
+        params = [int(guild_id)]
+
+        if form_id is not None:
+            where_clauses.append("form_id = ?")
+            params.append(int(form_id))
+        elif normalized_form_ids is not None:
+            placeholders = ", ".join("?" for _ in normalized_form_ids)
+            where_clauses.append(f"form_id IN ({placeholders})")
+            params.extend(normalized_form_ids)
+
+        rows = conn.execute(
+            "SELECT status, reviewer_id, created_at, reviewed_at "
+            "FROM application_submissions WHERE "
+            + " AND ".join(where_clauses),
+            params,
+        ).fetchall()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    counts = {status: 0 for status in APPLICATION_SUBMISSION_STATUSES}
+    reviewer_counts = {}
+    durations = []
+    total = 0
+
+    for status, reviewer_id, created_at, reviewed_at in rows:
+        created_utc = _application_parse_utc_datetime(created_at)
+
+        if since_utc is not None:
+            if created_utc is None or created_utc < since_utc:
+                continue
+
+        total += 1
+        status_key = str(status or "").lower()
+
+        if status_key in counts:
+            counts[status_key] += 1
+        else:
+            counts[status_key] = counts.get(status_key, 0) + 1
+
+        if reviewer_id is not None and status_key in ("accepted", "denied", "hold"):
+            bucket = reviewer_counts.get(reviewer_id)
+
+            if bucket is None:
+                bucket = {"accepted": 0, "denied": 0, "hold": 0}
+                reviewer_counts[reviewer_id] = bucket
+
+            bucket[status_key] += 1
+
+        reviewed_utc = _application_parse_utc_datetime(reviewed_at)
+        staff_reviewed = (
+            reviewer_id is not None
+            and created_utc is not None
+            and reviewed_utc is not None
+            and reviewed_utc >= created_utc
+        )
+
+        if staff_reviewed:
+            durations.append((reviewed_utc - created_utc).total_seconds())
+
+    accepted = counts.get("accepted", 0)
+    denied = counts.get("denied", 0)
+    decided = accepted + denied
+    acceptance_rate = (accepted / decided) if decided else None
+    top_reviewers = [
+        ApplicationReviewerStat(
+            user_id=int(user_id),
+            accepted=values["accepted"],
+            denied=values["denied"],
+            hold=values["hold"],
+        )
+        for user_id, values in reviewer_counts.items()
+    ]
+    top_reviewers.sort(
+        key=lambda item: (
+            -item.decided,
+            -item.accepted,
+            -item.hold,
+            item.user_id,
+        )
+    )
+
+    return {
+        "total": total,
+        "pending": counts.get("pending", 0),
+        "accepted": accepted,
+        "denied": denied,
+        "hold": counts.get("hold", 0),
+        "withdrawn": counts.get("withdrawn", 0),
+        "decided": decided,
+        "acceptance_rate": acceptance_rate,
+        "average_review_seconds": (
+            (sum(durations) / len(durations)) if durations else None
+        ),
+        "reviewed_count": len(durations),
+        "top_reviewers": top_reviewers,
+    }
+
+
+def get_submission_by_interview_ticket(ticket_id, guild_id=None):
+    """Return the application submission linked to an interview ticket."""
+    if ticket_id is None:
+        return None
+
+    conn = db_connect()
+    try:
+        clauses = ["interview_ticket_id = ?"]
+        params = [int(ticket_id)]
+
+        if guild_id is not None:
+            clauses.append("guild_id = ?")
+            params.append(int(guild_id))
+
+        row = conn.execute(
+            f"{_APPLICATION_SUBMISSION_SELECT} WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY submission_id DESC LIMIT 1",
+            params,
+        ).fetchone()
+        return _application_submission_from_row(row) if row is not None else None
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()

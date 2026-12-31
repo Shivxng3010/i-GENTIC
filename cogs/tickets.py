@@ -1128,21 +1128,69 @@ def _embed_from_message(message):
         return None
 
 
-def _ticket_control_embed(ticket, base_embed=None, *, actor=None):
+async def _interview_submission_for_ticket(ticket):
+    if ticket is None:
+        return None
+
+    ticket_id = getattr(ticket, "ticket_id", None)
+
+    if ticket_id is None:
+        return None
+
+    try:
+        return await asyncio.to_thread(
+            db.get_submission_by_interview_ticket,
+            ticket_id,
+            getattr(ticket, "guild_id", None),
+        )
+    except Exception:
+        logger.warning(
+            "Could not resolve linked application for interview ticket %s",
+            ticket_id,
+            exc_info=True,
+        )
+        return None
+
+
+def _ticket_control_embed(
+    ticket, base_embed=None, *, actor=None, interview_submission=None
+):
     description = getattr(base_embed, "description", None) or ""
     number = int(ticket.ticket_number)
+    is_interview = interview_submission is not None
+
+    if is_interview:
+        base_title = str(getattr(base_embed, "title", None) or "").strip()
+
+        if base_title.endswith(" Closed"):
+            base_title = base_title[: -len(" Closed")].rstrip()
+
+        if not base_title:
+            base_title = f"Interview Ticket #{number:04d}"
+    else:
+        base_title = f"Ticket #{number:04d}"
+
+    base_color = (
+        getattr(base_embed, "color", None) if is_interview else None
+    )
 
     if ticket.status == "closed":
-        title = f"Ticket #{number:04d} Closed"
-        color = discord.Color.dark_grey()
+        title = f"{base_title} Closed"
+        color = (
+            base_color
+            if base_color is not None
+            else discord.Color.dark_grey()
+        )
         status_value = (
             f"Closed by {getattr(actor, 'mention', actor)}"
             if actor is not None
             else "Closed"
         )
     else:
-        title = f"Ticket #{number:04d}"
-        color = discord.Color.blurple()
+        title = base_title
+        color = (
+            base_color if base_color is not None else discord.Color.blurple()
+        )
         status_value = "Open"
 
     embed = discord.Embed(
@@ -1180,6 +1228,30 @@ def _ticket_control_embed(ticket, base_embed=None, *, actor=None):
         embed.add_field(
             name="Details", value=str(details)[:1024], inline=False
         )
+
+    if is_interview:
+        footer = getattr(base_embed, "footer", None)
+        footer_text = getattr(footer, "text", None)
+
+        if footer_text:
+            footer_icon = getattr(footer, "icon_url", None)
+
+            if footer_icon:
+                embed.set_footer(text=str(footer_text), icon_url=footer_icon)
+            else:
+                embed.set_footer(text=str(footer_text))
+
+        for field in getattr(base_embed, "fields", None) or []:
+            if getattr(field, "name", None) == "Application Summary":
+                value = getattr(field, "value", None)
+
+                if value:
+                    embed.add_field(
+                        name="Application Summary",
+                        value=str(value)[:1024],
+                        inline=bool(getattr(field, "inline", False)),
+                    )
+                break
 
     return embed
 
@@ -3714,8 +3786,12 @@ async def _perform_ticket_close(
         status="closed",
         claimed_by=ticket.claimed_by,
     )
+    interview_submission = await _interview_submission_for_ticket(ticket)
     closed_embed = _ticket_control_embed(
-        ticket, control_embed, actor=actor
+        ticket,
+        control_embed,
+        actor=actor,
+        interview_submission=interview_submission,
     )
     original_updated = False
 
@@ -4134,8 +4210,11 @@ class TicketControlView(discord.ui.View):
         new_view = self._state_view(
             status=current.status, claimed_by=current.claimed_by
         )
+        interview_submission = await _interview_submission_for_ticket(current)
         embed = _ticket_control_embed(
-            current, _embed_from_message(getattr(interaction, "message", None))
+            current,
+            _embed_from_message(getattr(interaction, "message", None)),
+            interview_submission=interview_submission,
         )
 
         try:
@@ -4244,8 +4323,11 @@ class TicketControlView(discord.ui.View):
         new_view = self._state_view(
             status=current.status, claimed_by=current.claimed_by
         )
+        interview_submission = await _interview_submission_for_ticket(current)
         embed = _ticket_control_embed(
-            current, _embed_from_message(getattr(interaction, "message", None))
+            current,
+            _embed_from_message(getattr(interaction, "message", None)),
+            interview_submission=interview_submission,
         )
 
         try:

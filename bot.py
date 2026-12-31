@@ -45,6 +45,7 @@ EXTENSIONS = (
     "cogs.tickets",
     "cogs.applications",
     "cogs.welcome",
+    "cogs.autoroles",
     "cogs.setup",
     "cogs.knowledge",
     "cogs.onboarding",

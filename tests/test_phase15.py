@@ -262,7 +262,12 @@ class TestRoleAwareHelp(ModuleTestCase):
         return embeds
 
     def help_embed(self, user):
-        return self.help_embeds(user)[0]
+        embeds = self.help_embeds(user)
+        # Return the first embed for description checks, but keep all for footer checks
+        return embeds[0] if embeds else None
+
+    def help_embeds_all(self, user):
+        return self.help_embeds(user)
 
     def test_member_hides_admin_commands_and_all_admin_sections(self):
         asyncio.run(runtime.apply_mode(GUILD_A, "study"))
@@ -282,8 +287,8 @@ class TestRoleAwareHelp(ModuleTestCase):
     def test_admin_sees_everything_with_padlock_outside_code_span(self):
         asyncio.run(runtime.apply_mode(GUILD_A, "study"))
         asyncio.run(runtime.set_module_enabled(GUILD_A, "ai.memes", True))
-        embed = self.help_embed(FakeUser(manage_guild=True))
-        values = embed.description
+        embeds = self.help_embeds_all(FakeUser(manage_guild=True))
+        values = embeds[0].description
         memes = registry.MODULE_SPECS["ai.memes"]
 
         self.assertIn("🔒 `/setup mode`", values)
@@ -293,7 +298,8 @@ class TestRoleAwareHelp(ModuleTestCase):
         self.assertIn(memes.name, values)
         self.assertIn("🔒 `/memes add`", values)
         self.assertIn("Showing all commands", values)
-        self.assertIn("🔒", embed.footer.text)
+        # Padlock legend footer is on the last embed page
+        self.assertIn("🔒", embeds[-1].footer.text)
 
     def test_administrator_permission_gets_admin_view(self):
         runtime.seed_guild(GUILD_A, legacy=True)

@@ -1605,6 +1605,25 @@ def _init_db_sync():
         )
     """)
 
+    # --- COMMUNITY AUTO ROLES ---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_auto_roles_settings (
+            guild_id INTEGER PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_auto_roles (
+            guild_id INTEGER NOT NULL,
+            role_id INTEGER NOT NULL,
+            target TEXT NOT NULL CHECK (target IN ('human', 'bot')),
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, role_id, target)
+        )
+    """)
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
             guild_id INTEGER NOT NULL,
@@ -6440,6 +6459,195 @@ def reset_welcome_settings(guild_id, event=None):
                 (guild_id, event),
             )
 
+        conn.commit()
+        deleted = cursor.rowcount
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return deleted
+
+
+# --- COMMUNITY AUTO ROLES ---
+MAX_AUTO_ROLES_PER_TARGET = 25
+
+_AUTO_ROLES_TARGETS = ("human", "bot")
+
+
+@dataclass
+class AutoRoleEntry:
+    guild_id: int
+    role_id: int
+    target: str
+    created_at: str
+
+
+def _auto_now():
+    return datetime.datetime.now(_config.IST).isoformat()
+
+
+def _validate_auto_role_target(target):
+    if target not in _AUTO_ROLES_TARGETS:
+        raise ValueError("target must be 'human' or 'bot'")
+    return target
+
+
+def is_auto_roles_enabled(guild_id):
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            "SELECT enabled FROM guild_auto_roles_settings WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if row is None:
+        return True
+
+    return bool(row[0])
+
+
+def set_auto_roles_enabled(guild_id, enabled):
+    now = _auto_now()
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO guild_auto_roles_settings (guild_id, enabled, updated_at) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET "
+            "enabled = excluded.enabled, "
+            "updated_at = excluded.updated_at",
+            (guild_id, 1 if enabled else 0, now),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return True
+
+
+def get_auto_roles(guild_id, target=None):
+    if target is not None:
+        target = _validate_auto_role_target(target)
+
+    conn = db_connect()
+    try:
+        if target is None:
+            rows = conn.execute(
+                "SELECT role_id, target, created_at "
+                "FROM guild_auto_roles WHERE guild_id = ? "
+                "ORDER BY target, created_at",
+                (guild_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT role_id, target, created_at "
+                "FROM guild_auto_roles WHERE guild_id = ? AND target = ? "
+                "ORDER BY created_at",
+                (guild_id, target),
+            ).fetchall()
+    finally:
+        conn.close()
+
+    return [
+        AutoRoleEntry(
+            guild_id=guild_id,
+            role_id=row[0],
+            target=row[1],
+            created_at=row[2],
+        )
+        for row in rows
+    ]
+
+
+def add_auto_role(guild_id, role_id, target):
+    target = _validate_auto_role_target(target)
+    now = _auto_now()
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        # Check if role already exists for this target
+        existing = conn.execute(
+            "SELECT 1 FROM guild_auto_roles WHERE guild_id = ? AND role_id = ? AND target = ?",
+            (guild_id, role_id, target),
+        ).fetchone()
+
+        if existing:
+            return "exists"
+
+        # Check current count for this target
+        count = conn.execute(
+            "SELECT COUNT(*) FROM guild_auto_roles WHERE guild_id = ? AND target = ?",
+            (guild_id, target),
+        ).fetchone()[0]
+
+        if count >= MAX_AUTO_ROLES_PER_TARGET:
+            raise ValueError(
+                f"Maximum {MAX_AUTO_ROLES_PER_TARGET} auto-roles per target reached"
+            )
+
+        # Insert
+        cursor = conn.execute(
+            "INSERT INTO guild_auto_roles (guild_id, role_id, target, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (guild_id, role_id, target, now),
+        )
+
+        conn.commit()
+        return "added"
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def remove_auto_role(guild_id, role_id, target):
+    target = _validate_auto_role_target(target)
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute(
+            "DELETE FROM guild_auto_roles "
+            "WHERE guild_id = ? AND role_id = ? AND target = ?",
+            (guild_id, role_id, target),
+        )
+        conn.commit()
+        deleted = cursor.rowcount > 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return deleted
+
+
+def clear_auto_roles(guild_id, target=None):
+    if target is not None:
+        target = _validate_auto_role_target(target)
+
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if target is None:
+            cursor = conn.execute(
+                "DELETE FROM guild_auto_roles WHERE guild_id = ?",
+                (guild_id,),
+            )
+        else:
+            cursor = conn.execute(
+                "DELETE FROM guild_auto_roles WHERE guild_id = ? AND target = ?",
+                (guild_id, target),
+            )
         conn.commit()
         deleted = cursor.rowcount
     except Exception:

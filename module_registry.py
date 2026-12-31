@@ -329,9 +329,31 @@ MODULE_SPECS = {
     "community.auto_roles": ModuleSpec(
         id="community.auto_roles",
         name="Auto Roles",
-        description="Roles applied on join or by button.",
+        description="Assign roles automatically when members or bots join.",
         category="community",
-        implemented=False,
+        commands=(
+            "/autorole add",
+            "/autorole remove",
+            "/autorole list",
+            "/autorole toggle",
+            "/autorole clear",
+        ),
+        admin_commands=(
+            "/autorole add",
+            "/autorole remove",
+            "/autorole list",
+            "/autorole toggle",
+            "/autorole clear",
+        ),
+        emoji="🤖",
+        tagline="Automatic role assignment on join.",
+        command_descriptions={
+            "/autorole add": "Add a role to assign on join (human or bot)",
+            "/autorole remove": "Remove a role from auto-assign list",
+            "/autorole list": "Show configured auto-roles",
+            "/autorole toggle": "Enable or disable auto-roles",
+            "/autorole clear": "Remove all auto-roles",
+        },
     ),
     "community.mod_logs": ModuleSpec(
         id="community.mod_logs",

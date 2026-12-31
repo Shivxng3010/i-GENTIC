@@ -182,6 +182,7 @@ class TestRegistry(ModuleTestCase):
                     "ai.chat",
                     "ai.knowledge",
                     "community.welcome",
+                    "community.auto_roles",
                 }
             ),
         )
@@ -197,6 +198,7 @@ class TestRegistry(ModuleTestCase):
                     "community.moderation",
                     "community.tickets",
                     "community.welcome",
+                    "community.auto_roles",
                 }
             ),
         )
@@ -240,7 +242,6 @@ class TestRegistry(ModuleTestCase):
 
     def test_unimplemented_modules_are_flagged(self):
         for module_id in (
-            "community.auto_roles",
             "community.mod_logs",
             "community.embeds",
             "community.verification",

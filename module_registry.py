@@ -25,11 +25,11 @@ MODES = (
 )
 
 MODE_LABELS = {
-    MODE_UNCONFIGURED: "Unconfigured — core commands only",
-    MODE_STUDY: "Study — timers, stats, planner, AI, and onboarding",
-    MODE_COMMUNITY: "Community — reminders and community modules",
-    MODE_HYBRID: "Hybrid — study plus community modules",
-    MODE_CUSTOM: "Custom — manual module toggles",
+    MODE_UNCONFIGURED: "Unconfigured – core commands only",
+    MODE_STUDY: "Study – timers, stats, planner, and AI",
+    MODE_COMMUNITY: "Community – reminders and community modules",
+    MODE_HYBRID: "Hybrid – study plus community modules",
+    MODE_CUSTOM: "Custom – manual module toggles",
 }
 
 

@@ -219,6 +219,14 @@ class TestRegistry(ModuleTestCase):
             self.assertNotIn("ai.memes", enabled, mode)
             self.assertNotIn("shared.onboarding", enabled, mode)
 
+    def test_mode_labels_study_excludes_onboarding(self):
+        study_label = registry.MODE_LABELS[registry.MODE_STUDY].lower()
+        self.assertNotIn("onboarding", study_label)
+        self.assertIn("timers", study_label)
+        self.assertIn("stats", study_label)
+        self.assertIn("planner", study_label)
+        self.assertIn("ai", study_label)
+
     def test_legacy_seed_adds_onboarding_and_memes(self):
         seeded = registry.enabled_modules_for_legacy_seed()
 

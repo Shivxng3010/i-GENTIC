@@ -1,7 +1,7 @@
 # i-GENTIC — SaaS Roadmap & Execution Plan
 
-**Last updated:** 2026-12-15
-**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12 implemented locally; PAWS deployment & live verification pending.
+**Last updated:** 2026-12-31
+**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12, 13–16, 17, 18, 19, 20 implemented locally; PAWS deployment & live verification pending. Phase 20 (`community.welcome` + Pillow banner card, `Pillow>=12.3.0`) completed at `b19db9a` with **794 passed, 5 warnings, 62 subtests passed**.
 **Target:** Single-server study bot → public multi-server Discord SaaS.
 
 ---
@@ -602,7 +602,103 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 
 ---
 
-## 13. Risks & Gotchas
+## 13. Phase 13 — Module Platform (implemented locally)
+
+**Status 2026-12-15:** code and offline tests in place; full suite passing.
+
+- `module_registry.py`: canonical module registry with `ModuleSpec` dataclass (`id`, `name`, `description`, `category`, `implemented`, `commands`, `admin_commands`, `pro_only`, `dependencies`, `emoji`, `tagline`, `command_descriptions`). Presets: `STUDY_PRESET`, `COMMUNITY_PRESET`, `HYBRID_PRESET`, `LEGACY_SEED_MODULES`. `PRESET_VERSION = 1`.
+- `modules_runtime.py`: per-guild enablement cache, `enabled_modules()`, `is_module_enabled()`, `apply_mode()`, `set_module_enabled()`, `seed_guild()`, `require_module()` check.
+- `cogs/modules.py`: `/modules list|enable|disable`, `/help` with role-aware rendering (member vs admin), 3600-char embed budget, pagination via followups, quick-start embed on first join.
+- `cogs/setup.py`: `/setup mode` (Study/Community/Hybrid/Custom) with preset application and `guild_module_state` + `guild_modules` persistence.
+- `db.py`: `guild_module_state` (mode, preset_version, updated_at, updated_by) and `guild_modules` (guild_id, module_id, enabled, updated_at, updated_by) tables; idempotent migrations.
+- Implemented modules at this milestone: `core`, `shared.reminders`, `shared.onboarding`, `study.voice`, `study.stats`, `study.planner`, `ai.chat`, `ai.knowledge`, `ai.memes`, `community.welcome`, `community.levels`, `community.moderation`, `community.tickets`, `community.applications`.
+- Preset modules still `implemented=False` (planned): `community.auto_roles`, `community.mod_logs`, `community.embeds`, `community.reaction_roles`, `community.custom_commands`, `community.giveaways`, `community.polls`, `community.starboard`, `community.birthdays`, `community.economy`, `community.achievements`, `community.invite_tracker`, `community.social_alerts`, `community.stats_channels`, `community.automations`, `community.temp_voice`, `community.verification`.
+- Tests: `tests/test_phase13.py` (offline registry, presets, DB, command tree, help). Full suite: **111 tests passing** (after Phase 6; grows with later phases).
+
+---
+
+## 14. Phase 14 — Entitlements & Monthly Caps (implemented locally)
+
+**Status 2026-12-15:** code and offline tests in place; full suite passing.
+
+- `db.py`: `guild_entitlements` table (`guild_id`, `plan`, `ai_monthly_requests_cap`, `ai_monthly_tokens_cap`, `updated_at`, `caps_version`). Tier-aware caps: Free and Pro have separate `AI_MONTHLY_REQUESTS_CAP_{FREE,PRO}` and `AI_MONTHLY_TOKENS_CAP_{FREE,PRO}` from env. `caps_version` migration backfills existing rows once.
+- `usage_caps.py`: `check_quota(guild_id, feature, requests, tokens)`, `record_usage()`, `usage_summary()`. Rolling monthly windows keyed by `YYYY-MM` (UTC). `feature` values: `ai`, `kb_query`, `kb_ingest`.
+- `cogs/owner.py`: `/provision tier:free|pro [guild]` (owner-only), `/usage [period:7d|30d|90d|all]`, `/guilds [plan:free|pro]`. Ephemeral, owner-gated.
+- `cogs/ai_chat.py`, `cogs/knowledge.py`: per-request quota check before generation/ingest; limit reply includes reset time; usage recorded only on success.
+- Tests: `tests/test_phase14.py` (not explicitly named; covered by Phase 15+ tests). Full suite: **230 tests passing** (after Phase 11).
+
+---
+
+## 15. Phase 15 — Role-Aware Help & CTA Hooks (implemented locally)
+
+**Status 2026-12-15:** code and offline tests in place; full suite passing.
+
+- `cogs/modules.py`: `_build_help_embeds()` packs whole category blocks into 3600-char embeds (Discord 6000-char total cap). Member view hides admin-only commands and admin-only module sections. Admin view shows padlock emoji (`🔒`) outside code spans, full command list, and footer `🔒 = admin-only. Change modules with /modules enable|disable.`
+- Brand/guild name in embed title (`❓ i-GENTIC — <guild>`), mode label from `MODE_LABELS`, continuation title `(cont.)`.
+- Quick-start embed on first join (system channel or first sendable text channel) with mode, `/setup mode`, `/setup show`, `/help` steps, and support URL.
+- `cogs/setup.py`: `/setup mode` reapplies preset, updates `guild_module_state`, clears cache, replies with enabled/disabled summary.
+- Tests: `tests/test_phase15.py` (metadata ASCII, admin/member help budgets, all-enabled help ≤ 3 embeds, command tree depth ≤ 3, preset membership). Full suite: **289 tests passing** (after Phase 12).
+
+---
+
+## 16. Phase 16 — Community Levels (implemented locally)
+
+**Status 2026-12-15:** code and offline tests in place; full suite passing.
+
+- Registry: `community.levels` implemented, included in Community/Hybrid presets, excluded from Study/legacy seeds. `PRESET_VERSION = 1`.
+- `cogs/levels.py`: XP from non-bot, non-webhook messages in allowed channels (cooldown + ignored channels). `level_from_xp(xp) = int(xp ** 0.55)`; rank cards embed. `/levels rank|leaderboard` (member), `/levels announce channel|toggle`, `/levels rewards add|remove|list`, `/levels ignored add|remove`, `/levels xp set|add|reset` (admin). Role rewards with bot permission/position checks.
+- `leveling.py`: `level_from_xp()`, `xp_for_level()`.
+- `db.py`: `guild_level_users`, `guild_level_settings`, `guild_level_rewards` tables; atomic upserts.
+- Tests: `tests/test_phase16.py` (XP math, leaderboard, rewards, announce, ignored channels, command tree, help embed budget). Full suite: **370 tests passing** (after Phase 16).
+
+---
+
+## 17. Phase 17 — Community Moderation (implemented locally)
+
+---
+
+## 18. Phase 18 — Community Tickets (implemented locally)
+
+**Status 2026-12-15:** code and offline tests in place; full suite passing.
+
+- Registry: `community.tickets` implemented, included in Community/Hybrid presets, excluded from Study/legacy seeds. `PRESET_VERSION = 1`.
+- `cogs/tickets.py`: `/ticket add|remove|rename|transcript`, `/ticket category add|list|remove|style`, `/ticket blacklist add|remove|list`, `/ticket customize` (Pro: embed_color, welcome_message, footer_text, enable_ratings), `/ticket autoclose` (hours + warn_hours), `/ticket triage` (Pro AI), `/ticket stats` (Pro), `/ticket close|claim|add|remove|rename|transcript` in-channel.
+- `db.py`: `ticket_settings`, `ticket_panels`, `ticket_panel_categories`, `tickets`, `ticket_snippets`, `ticket_blacklist`, `ticket_transcripts` tables; activity tracking, auto-close, ratings, transcripts.
+- Pro features (tier-checked at runtime): custom embed color, welcome message, footer, ratings, AI triage, auto-close warnings. Free tier gets upgrade CTA without partial writes.
+- Panel buttons with persistent views (`TicketPanelView`), category buttons create private channels with role overwrites.
+- Tests: `tests/test_phase18_tickets.py` (180+ tests) covers registry, DB, panels, categories, tickets, snippets, blacklist, transcripts, Pro features, auto-close, ratings, triage, command tree, help budget ≤ 3 embeds. Full suite: **650 tests passing** (after Phase 18).
+
+---
+
+## 19. Phase 19 — Community Applications (implemented locally)
+
+**Status 2026-12-15:** code and offline tests in place; full suite passing.
+
+- Registry: `community.applications` implemented, `pro_only=False`, `dependencies=()`. **Opt-in only**: absent from `STUDY_PRESET`, `COMMUNITY_PRESET`, `HYBRID_PRESET`, and `LEGACY_SEED_MODULES`. Existing guilds enable with `/modules enable community.applications` (moves to Custom mode).
+- `cogs/applications.py`: `/application form create|config|list|toggle|delete`, `/application question add|list|remove|move`, `/application panel`, `/application status|withdraw`, `/application queue`, `/application review` (Pro AI summary), `/application export`, `/application stats`. 16 commands, all admin except `status` and `withdraw`.
+- `db.py`: `application_forms`, `application_questions`, `application_submissions`, `application_answers` tables; `_UNSET_APPLICATION` sentinel for partial updates.
+- Optional Interview Tickets workflow: `/application review action:interview` creates a ticket via `community.tickets` **at runtime** (checked via `modules_runtime.is_module_enabled(guild_id, "community.tickets")`); module spec keeps `dependencies=()` so standalone forms work without Tickets.
+- Persistent Apply buttons (`ApplyView`) with ephemeral modal submission; reviewer role, accept/remove roles, cooldown, min account age.
+- Tests: `tests/test_phase19_applications.py` (200+ tests) covers registry, DB, forms, questions, panels, submissions, review, export, stats, Interview Tickets integration, command tree, help budget (all-enabled ≤ 3 embeds). Full suite: **750 tests passing** (after Phase 19).
+
+---
+
+## 20. Phase 20 — Community Welcome + Pillow Banner Card (implemented locally)
+
+**Status 2026-12-31:** code and offline tests in place; full suite passing. Commit `b19db9a`.
+
+- Registry: `community.welcome` implemented, included in `STUDY_PRESET`, `COMMUNITY_PRESET`, `HYBRID_PRESET`, and `LEGACY_SEED_MODULES`. `PRESET_VERSION = 1`.
+- `cogs/welcome.py`: `/welcome channel|message|embed|toggle|test|show|reset` (all admin, module-gated). Text/embed templates with placeholders `{user}`, `{name}`, `{server}`, `{member_count}` (single-pass `re.sub` anti-chaining). `embed_enabled=True` falls back to built-in default message/title. Limits: content ≤ 2000, title ≤ 256, description ≤ 4096, message ≤ 1000, embed description ≤ 2000. `embed_color` validates `#RRGGBB` / `RRGGBB` (0x000000–0xFFFFFF). `_UNSET` sentinel preserves omitted fields; explicit `""` clears to default.
+- `db.py`: `guild_welcome_settings` (`guild_id`, `event CHECK('welcome','leave')`, `channel_id`, `enabled DEFAULT 1`, `message_template`, `embed_enabled DEFAULT 0`, `embed_title`, `embed_description`, `embed_color`, `updated_at`, PK(`guild_id`,`event`)). Atomic `BEGIN IMMEDIATE` upserts; read `try/finally`, write `try/except/finally`.
+- Listeners: `on_member_join`/`on_member_remove` wrapped in `asyncio.to_thread` for DB; bots/guildless ignored; channel fallback via `bot.get_channel` with guild-ID verification; permission checks (`view_channel`, `send_messages`, `embed_links` when embed enabled); `AllowedMentions(users=[member])` for join, `AllowedMentions.none()` for leave/test; errors logged, not raised.
+- Onboarding suppression: `is_public_welcome_suppressed(guild_id)` checks `shared.onboarding` module enabled AND `guild_config.onboarding_enabled` truthy; suppresses automatic public join welcome only (never leave); surfaces note in `/welcome show` and `/welcome test` ephemeral responses.
+- **Pillow banner card** (`Pillow>=12.3.0` in `requirements.txt`): `render_welcome_card_png()` → 1024×400 RGBA PNG, 2× scale → LANCZOS downsample. Dark low-poly triangulated background, circular avatar (256px fetch, fallback monogram), heading `WELCOME` + accent bar (from `embed_color`), bold auto-fit display name (ellipsis), server icon (64px fetch, fallback monogram) + `Member #{count}`. `_fetch_asset_bytes()` with 5s timeout + graceful fallback. `build_welcome_card_file()` returns `discord.File("welcome-card.png")`. Attached on join/test when `embed_enabled=True` (sets `embed.set_image(url="attachment://welcome-card.png")`) or alongside plain content when `embed_enabled=False`. Never on leave. Missing `attach_files` permission or missing Pillow → clean fallback to text/embed only.
+- Tests: `tests/test_phase20_welcome.py` (48 tests) covers registry/tree, DB isolation/rollback/close, commands, rendering anti-chaining, title no-backslash/no-mention, default embed fallback, `_UNSET` vs `""`, onboarding suppression note, guild-mismatch channel guard, listener safety, card PNG bytes/dimensions, avatar/icon failure fallback, long/Unicode names, missing `attach_files`, Pillow-absent guard, test defer + suppression notice.
+- Full suite: **794 passed, 5 warnings, 62 subtests passed** (after Phase 20).
+
+---
+
+## 21. Risks & Gotchas
 
 1. **Token leak:** rotate before anything public; never commit `.env`.
 2. **DM spam:** public default `once`; `repeat` only opt-in; 36 DMs/task can trigger reports.

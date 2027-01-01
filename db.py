@@ -1603,6 +1603,29 @@ def _init_db_sync():
         "ON application_answers(submission_id, position)"
     )
 
+    # --- COMMUNITY VERIFICATION ---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_verification_config (
+            guild_id INTEGER PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            mode TEXT NOT NULL DEFAULT 'button',
+            verified_role_id INTEGER,
+            unverified_role_id INTEGER,
+            channel_id INTEGER,
+            panel_message_id INTEGER,
+            log_channel_id INTEGER,
+            min_account_age_days INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
+            cooldown_seconds INTEGER NOT NULL DEFAULT 60,
+            keyword_digest TEXT,
+            panel_title TEXT,
+            panel_description TEXT,
+            button_label TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
     # --- COMMUNITY WELCOME ---
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_welcome_settings (
@@ -6326,6 +6349,317 @@ def get_submission_by_interview_ticket(ticket_id, guild_id=None):
     except Exception:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+# --- COMMUNITY VERIFICATION ---
+VERIFICATION_MODES = ("button", "math", "code", "keyword")
+VERIFICATION_DEFAULT_MODE = "button"
+VERIFICATION_DEFAULT_PANEL_TITLE = "Server Verification"
+VERIFICATION_DEFAULT_PANEL_DESCRIPTION = (
+    "Click Verify below to unlock the server."
+)
+VERIFICATION_DEFAULT_BUTTON_LABEL = "Verify"
+VERIFICATION_PANEL_TITLE_MAX_LENGTH = 256
+VERIFICATION_PANEL_DESCRIPTION_MAX_LENGTH = 1024
+VERIFICATION_BUTTON_LABEL_MAX_LENGTH = 80
+VERIFICATION_MIN_ACCOUNT_AGE_MAX_DAYS = 3650
+VERIFICATION_MAX_ATTEMPTS_MIN = 1
+VERIFICATION_MAX_ATTEMPTS_MAX = 10
+VERIFICATION_COOLDOWN_MAX_SECONDS = 3600
+
+
+@dataclass(frozen=True)
+class VerificationConfig:
+    guild_id: int
+    enabled: bool = False
+    mode: str = VERIFICATION_DEFAULT_MODE
+    verified_role_id: int = None
+    unverified_role_id: int = None
+    channel_id: int = None
+    panel_message_id: int = None
+    log_channel_id: int = None
+    min_account_age_days: int = 0
+    max_attempts: int = 3
+    cooldown_seconds: int = 60
+    keyword_digest: str = None
+    panel_title: str = VERIFICATION_DEFAULT_PANEL_TITLE
+    panel_description: str = VERIFICATION_DEFAULT_PANEL_DESCRIPTION
+    button_label: str = VERIFICATION_DEFAULT_BUTTON_LABEL
+    created_at: str = None
+    updated_at: str = None
+
+
+_VERIFICATION_CONFIG_SELECT = (
+    "SELECT guild_id, enabled, mode, verified_role_id, unverified_role_id, "
+    "channel_id, panel_message_id, log_channel_id, min_account_age_days, "
+    "max_attempts, cooldown_seconds, keyword_digest, panel_title, "
+    "panel_description, button_label, created_at, updated_at "
+    "FROM guild_verification_config"
+)
+
+
+def _verification_now():
+    return datetime.datetime.now(_config.IST).isoformat()
+
+
+def _verification_int_or_none(value, field_name):
+    if value is None:
+        return None
+
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field_name} must be an integer") from None
+
+
+def _verification_int_in_range(value, field_name, minimum, maximum):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field_name} must be an integer") from None
+
+    if number < minimum or number > maximum:
+        raise ValueError(
+            f"{field_name} must be between {minimum} and {maximum}"
+        )
+
+    return number
+
+
+def _verification_text(value, field_name, max_length, default):
+    text = str(value).strip() if value is not None else ""
+
+    if not text:
+        text = default
+
+    if len(text) > max_length:
+        raise ValueError(
+            f"{field_name} must be {max_length} characters or fewer"
+        )
+
+    return text
+
+
+def _verification_config_from_row(row):
+    return VerificationConfig(
+        guild_id=int(row[0]),
+        enabled=bool(row[1]),
+        mode=row[2] or VERIFICATION_DEFAULT_MODE,
+        verified_role_id=row[3],
+        unverified_role_id=row[4],
+        channel_id=row[5],
+        panel_message_id=row[6],
+        log_channel_id=row[7],
+        min_account_age_days=int(row[8] or 0),
+        max_attempts=int(row[9] or 3),
+        cooldown_seconds=int(row[10] or 0),
+        keyword_digest=row[11],
+        panel_title=row[12] or VERIFICATION_DEFAULT_PANEL_TITLE,
+        panel_description=row[13] or VERIFICATION_DEFAULT_PANEL_DESCRIPTION,
+        button_label=row[14] or VERIFICATION_DEFAULT_BUTTON_LABEL,
+        created_at=row[15],
+        updated_at=row[16],
+    )
+
+
+def get_verification_config(guild_id):
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            f"{_VERIFICATION_CONFIG_SELECT} WHERE guild_id = ?",
+            (int(guild_id),),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    return _verification_config_from_row(row) if row is not None else None
+
+
+def upsert_verification_config(
+    guild_id,
+    *,
+    enabled=False,
+    mode=VERIFICATION_DEFAULT_MODE,
+    verified_role_id=None,
+    unverified_role_id=None,
+    log_channel_id=None,
+    min_account_age_days=0,
+    max_attempts=3,
+    cooldown_seconds=60,
+    keyword_digest=None,
+    panel_title=VERIFICATION_DEFAULT_PANEL_TITLE,
+    panel_description=VERIFICATION_DEFAULT_PANEL_DESCRIPTION,
+    button_label=VERIFICATION_DEFAULT_BUTTON_LABEL,
+):
+    cleaned_mode = str(mode or "").strip().lower()
+
+    if cleaned_mode not in VERIFICATION_MODES:
+        raise ValueError("mode must be button, math, code, or keyword")
+
+    verified_role = _verification_int_or_none(
+        verified_role_id, "verified_role_id"
+    )
+
+    if verified_role is None:
+        raise ValueError("verified_role_id is required")
+
+    unverified_role = _verification_int_or_none(
+        unverified_role_id, "unverified_role_id"
+    )
+
+    if unverified_role is not None and unverified_role == verified_role:
+        raise ValueError(
+            "verified_role_id and unverified_role_id must be different"
+        )
+
+    log_channel = _verification_int_or_none(
+        log_channel_id, "log_channel_id"
+    )
+    min_days = _verification_int_in_range(
+        min_account_age_days,
+        "min_account_age_days",
+        0,
+        VERIFICATION_MIN_ACCOUNT_AGE_MAX_DAYS,
+    )
+    attempts = _verification_int_in_range(
+        max_attempts,
+        "max_attempts",
+        VERIFICATION_MAX_ATTEMPTS_MIN,
+        VERIFICATION_MAX_ATTEMPTS_MAX,
+    )
+    cooldown = _verification_int_in_range(
+        cooldown_seconds,
+        "cooldown_seconds",
+        0,
+        VERIFICATION_COOLDOWN_MAX_SECONDS,
+    )
+    cleaned_title = _verification_text(
+        panel_title,
+        "panel_title",
+        VERIFICATION_PANEL_TITLE_MAX_LENGTH,
+        VERIFICATION_DEFAULT_PANEL_TITLE,
+    )
+    cleaned_description = _verification_text(
+        panel_description,
+        "panel_description",
+        VERIFICATION_PANEL_DESCRIPTION_MAX_LENGTH,
+        VERIFICATION_DEFAULT_PANEL_DESCRIPTION,
+    )
+    cleaned_button_label = _verification_text(
+        button_label,
+        "button_label",
+        VERIFICATION_BUTTON_LABEL_MAX_LENGTH,
+        VERIFICATION_DEFAULT_BUTTON_LABEL,
+    )
+    digest = str(keyword_digest).strip() if keyword_digest is not None else ""
+
+    if cleaned_mode == "keyword":
+        if not digest:
+            raise ValueError("keyword mode requires a keyword")
+    else:
+        digest = ""
+
+    now = _verification_now()
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO guild_verification_config "
+            "(guild_id, enabled, mode, verified_role_id, "
+            "unverified_role_id, log_channel_id, min_account_age_days, "
+            "max_attempts, cooldown_seconds, keyword_digest, panel_title, "
+            "panel_description, button_label, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET "
+            "enabled = excluded.enabled, "
+            "mode = excluded.mode, "
+            "verified_role_id = excluded.verified_role_id, "
+            "unverified_role_id = excluded.unverified_role_id, "
+            "log_channel_id = excluded.log_channel_id, "
+            "min_account_age_days = excluded.min_account_age_days, "
+            "max_attempts = excluded.max_attempts, "
+            "cooldown_seconds = excluded.cooldown_seconds, "
+            "keyword_digest = excluded.keyword_digest, "
+            "panel_title = excluded.panel_title, "
+            "panel_description = excluded.panel_description, "
+            "button_label = excluded.button_label, "
+            "updated_at = excluded.updated_at",
+            (
+                int(guild_id),
+                1 if enabled else 0,
+                cleaned_mode,
+                verified_role,
+                unverified_role,
+                log_channel,
+                min_days,
+                attempts,
+                cooldown,
+                digest or None,
+                cleaned_title,
+                cleaned_description,
+                cleaned_button_label,
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return get_verification_config(guild_id)
+
+
+def set_verification_panel(guild_id, channel_id, message_id):
+    channel = _verification_int_or_none(channel_id, "channel_id")
+    message = _verification_int_or_none(message_id, "panel_message_id")
+
+    if (channel is None) != (message is None):
+        raise ValueError(
+            "channel_id and panel_message_id must be set together"
+        )
+
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            "UPDATE guild_verification_config SET channel_id = ?, "
+            "panel_message_id = ?, updated_at = ? WHERE guild_id = ?",
+            (channel, message, _verification_now(), int(guild_id)),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def list_verification_panel_configs():
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            f"{_VERIFICATION_CONFIG_SELECT} "
+            "WHERE panel_message_id IS NOT NULL ORDER BY guild_id ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_verification_config_from_row(row) for row in rows]
+
+
+def delete_verification_config(guild_id):
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            "DELETE FROM guild_verification_config WHERE guild_id = ?",
+            (int(guild_id),),
+        )
+        conn.commit()
+        return cur.rowcount == 1
     finally:
         conn.close()
 

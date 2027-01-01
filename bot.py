@@ -49,6 +49,7 @@ EXTENSIONS = (
     "cogs.autoroles",
     "cogs.self_roles",
     "cogs.reaction_roles",
+    "cogs.verification",
     "cogs.setup",
     "cogs.knowledge",
     "cogs.onboarding",
@@ -182,6 +183,19 @@ async def on_ready():
     except Exception as e:
         logger.warning(
             f"Could not register persistent application panel views: {e}"
+        )
+
+    # Restart ke baad verification panel Verify buttons dobara register karo.
+    from cogs.verification import register_verification_views
+
+    try:
+        registered = await register_verification_views(bot)
+        logger.info(
+            f"Registered {registered} persistent verification panel views"
+        )
+    except Exception as e:
+        logger.warning(
+            f"Could not register persistent verification panel views: {e}"
         )
 
     # 30 din se purane AI usage rows hatana (per-user daily limit table).

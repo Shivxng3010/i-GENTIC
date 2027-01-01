@@ -244,7 +244,6 @@ class TestRegistry(ModuleTestCase):
         for module_id in (
             "community.mod_logs",
             "community.embeds",
-            "community.verification",
         ):
             self.assertFalse(
                 registry.MODULE_SPECS[module_id].implemented, module_id

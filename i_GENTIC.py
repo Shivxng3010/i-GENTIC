@@ -254,6 +254,7 @@ if not bot.extensions:
         "cogs.autoroles",
         "cogs.self_roles",
         "cogs.reaction_roles",
+        "cogs.verification",
         "cogs.setup",
         "cogs.knowledge",
         "cogs.onboarding",
@@ -279,6 +280,7 @@ welcome = sys.modules["cogs.welcome"]
 autoroles = sys.modules["cogs.autoroles"]
 self_roles = sys.modules["cogs.self_roles"]
 reaction_roles = sys.modules["cogs.reaction_roles"]
+verification = sys.modules["cogs.verification"]
 setup = sys.modules["cogs.setup"]
 knowledge = sys.modules["cogs.knowledge"]
 onboarding = sys.modules["cogs.onboarding"]

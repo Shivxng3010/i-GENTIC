@@ -1044,7 +1044,7 @@ class TestPhase26RegistryAndCommandSurface(Phase26TestCase):
         )
         self.assertEqual(len(spec.commands), 16)
         self.assertEqual(registry.PRESET_VERSION, 1)
-        self.assertIsNone(app.bot.tree.get_command("verify"))
+        self.assertIsNotNone(app.bot.tree.get_command("verify"))
         self.assertNotIn("/verify", spec.commands)
         for name in (
             "/application form create",

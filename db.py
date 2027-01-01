@@ -1704,6 +1704,27 @@ def _init_db_sync():
             "show_counts INTEGER NOT NULL DEFAULT 0"
         )
 
+    # --- REACTION ROLES ---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_reaction_roles (
+            reaction_role_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            emoji_key TEXT NOT NULL,
+            emoji TEXT NOT NULL,
+            role_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (guild_id, message_id, emoji_key)
+        )
+    """)
+
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reaction_roles_message "
+        "ON guild_reaction_roles(guild_id, message_id)"
+    )
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS guild_usage_monthly (
             guild_id INTEGER NOT NULL,
@@ -7628,3 +7649,146 @@ def count_selfrole_options(menu_id, guild_id=None):
         conn.close()
 
     return row[0] if row else 0
+
+
+# --- REACTION ROLES ---
+@dataclass
+class ReactionRoleBinding:
+    reaction_role_id: int
+    guild_id: int
+    channel_id: int
+    message_id: int
+    emoji_key: str
+    emoji: str
+    role_id: int
+    created_at: str = None
+    updated_at: str = None
+
+
+def _reaction_role_now():
+    return datetime.datetime.now(_config.IST).isoformat()
+
+
+def _reaction_role_from_row(row):
+    return ReactionRoleBinding(
+        reaction_role_id=row[0],
+        guild_id=row[1],
+        channel_id=row[2],
+        message_id=row[3],
+        emoji_key=row[4],
+        emoji=row[5],
+        role_id=row[6],
+        created_at=row[7],
+        updated_at=row[8],
+    )
+
+
+def create_reaction_role(
+    guild_id,
+    channel_id,
+    message_id,
+    emoji_key,
+    emoji,
+    role_id,
+):
+    now = _reaction_role_now()
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = conn.execute(
+                "INSERT INTO guild_reaction_roles "
+                "(guild_id, channel_id, message_id, emoji_key, emoji, role_id, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    guild_id,
+                    channel_id,
+                    message_id,
+                    emoji_key,
+                    emoji,
+                    role_id,
+                    now,
+                    now,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(
+                "that emoji is already bound to a role on this message"
+            ) from exc
+
+        row = conn.execute(
+            "SELECT reaction_role_id, guild_id, channel_id, message_id, "
+            "emoji_key, emoji, role_id, created_at, updated_at "
+            "FROM guild_reaction_roles WHERE reaction_role_id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return _reaction_role_from_row(row)
+
+
+def get_reaction_role(guild_id, message_id, emoji_key):
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            "SELECT reaction_role_id, guild_id, channel_id, message_id, "
+            "emoji_key, emoji, role_id, created_at, updated_at "
+            "FROM guild_reaction_roles "
+            "WHERE guild_id = ? AND message_id = ? AND emoji_key = ?",
+            (guild_id, message_id, emoji_key),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    return _reaction_role_from_row(row) if row is not None else None
+
+
+def delete_reaction_role(guild_id, message_id, emoji_key):
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT reaction_role_id, guild_id, channel_id, message_id, "
+            "emoji_key, emoji, role_id, created_at, updated_at "
+            "FROM guild_reaction_roles "
+            "WHERE guild_id = ? AND message_id = ? AND emoji_key = ?",
+            (guild_id, message_id, emoji_key),
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            return None
+
+        conn.execute(
+            "DELETE FROM guild_reaction_roles "
+            "WHERE guild_id = ? AND message_id = ? AND emoji_key = ?",
+            (guild_id, message_id, emoji_key),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return _reaction_role_from_row(row)
+
+
+def list_reaction_roles_for_guild(guild_id):
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            "SELECT reaction_role_id, guild_id, channel_id, message_id, "
+            "emoji_key, emoji, role_id, created_at, updated_at "
+            "FROM guild_reaction_roles WHERE guild_id = ? "
+            "ORDER BY message_id, created_at, reaction_role_id",
+            (guild_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return [_reaction_role_from_row(row) for row in rows]

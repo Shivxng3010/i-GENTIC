@@ -406,6 +406,9 @@ class TestSelfRolesRegistryAndTree(SelfRolesTestCase):
             "/selfrole option edit",
             "/selfrole option remove",
             "/selfrole option reorder",
+            "/reactionrole add",
+            "/reactionrole remove",
+            "/reactionrole list",
             "/iam",
         })
         self.assertEqual(set(spec.admin_commands), set(spec.commands) - {"/iam"})
@@ -415,7 +418,8 @@ class TestSelfRolesRegistryAndTree(SelfRolesTestCase):
             description = spec.description_for(command)
             self.assertTrue(description, command)
             self.assertTrue(description.isascii(), command)
-            self.assertNotIn("reaction", description.lower(), command)
+            if not command.startswith("/reactionrole"):
+                self.assertNotIn("reaction", description.lower(), command)
 
         self.assertEqual(registry.PRESET_VERSION, 1)
         self.assertNotIn(
@@ -514,10 +518,12 @@ class TestSelfRolesRegistryAndTree(SelfRolesTestCase):
 
         self.assertIn("**Self Roles**", admin_text)
         self.assertIn("/selfrole panel create", admin_text)
+        self.assertIn("/reactionrole add", admin_text)
         self.assertIn("/iam", admin_text)
         self.assertIn("**Self Roles**", member_text)
         self.assertIn("/iam", member_text)
         self.assertNotIn("/selfrole", member_text)
+        self.assertNotIn("/reactionrole", member_text)
 
         for embed in admin_embeds + member_embeds:
             self.assertLessEqual(len(embed), 3600)

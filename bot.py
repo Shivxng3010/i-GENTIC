@@ -28,6 +28,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.voice_states = True
 intents.members = True
+intents.reactions = True
 
 bot = commands.Bot(command_prefix=COMMAND_PREFIX, intents=intents)
 bot.help_command = None
@@ -47,6 +48,7 @@ EXTENSIONS = (
     "cogs.welcome",
     "cogs.autoroles",
     "cogs.self_roles",
+    "cogs.reaction_roles",
     "cogs.setup",
     "cogs.knowledge",
     "cogs.onboarding",

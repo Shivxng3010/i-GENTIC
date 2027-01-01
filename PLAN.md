@@ -1,7 +1,7 @@
 # i-GENTIC — SaaS Roadmap & Execution Plan
 
 **Last updated:** 2027-01-01
-**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12, 13–16, 17, 18, 19, 20, 21, 22, 23, 24 implemented locally; PAWS deployment & live verification pending. Phase 20 (`community.welcome` + Pillow banner card, `Pillow>=12.3.0`) completed at `b19db9a` with **794 passed, 5 warnings, 62 subtests passed**; Milestone 2 (docs & registry hygiene) at `49d3bad` brings baseline to **795 passed, 5 warnings, 62 subtests passed**. Phase 21 (`community.auto_roles`, `653ec71`), Phase 22 (`community.reaction_roles` Self Roles panels, `1c5a7db`), and Phase 23 (self-role buttons + `/iam`, `60971af`) are in place; Phase 24 (Carl-bot-style Self Roles polish) is implemented locally and brings the full suite to **941 passed, 88 subtests passed**.
+**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12, 13–16, 17, 18, 19, 20, 21, 22, 23, 24, 25 implemented locally; Phase 22–24 live verification/smoke tests completed on PAWS as noted below, Phase 25 live verification pending. Phase 20 (`community.welcome` + Pillow banner card, `Pillow>=12.3.0`) completed at `b19db9a` with **794 passed, 5 warnings, 62 subtests passed**; Milestone 2 (docs & registry hygiene) at `49d3bad` brings baseline to **795 passed, 5 warnings, 62 subtests passed**. Phase 21 (`community.auto_roles`, `653ec71`), Phase 22 (`community.reaction_roles` Self Roles panels, `1c5a7db`), Phase 23 (self-role buttons + `/iam`, `60971af`), and Phase 24 (Carl-bot-style Self Roles polish, `6d7e5d7`) are in place; Phase 25 (classic emoji reaction roles) is implemented locally and brings the full suite to **982 passed, 463 warnings, 88 subtests passed**.
 **Target:** Single-server study bot → public multi-server Discord SaaS.
 
 ---
@@ -698,9 +698,20 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 
 ---
 
+## 20.0 Phase 22 — Self Roles Panels (implemented locally)
+
+**Status 2027-01-01**: code and offline tests in place (commit `1c5a7db`).
+
+- Registry: `community.reaction_roles` implemented with `/selfrole` admin commands; panels, menus, and options persisted in `guild_selfrole_panels`, `guild_selfrole_menus`, and `guild_selfrole_options`. Presets and `PRESET_VERSION` unchanged.
+- **Live verification (2027-01-01, `1c5a7db`):** Live-verified dropdown self-role panel on PAWS.
+
+---
+
 ## 20.1 Phase 23 — Self-Role Buttons + `/iam` (implemented locally)
 
 **Status 2027-01-01**: code and offline tests in place; full suite passing (914 passed, 5 warnings, 88 subtests passed).
+
+- **Live verification (2027-01-01, `60971af`):** Live smoke-tested on PAWS (button toggle remove/add, `/iam` autocomplete toggle remove, `/iam` invalid-input ephemeral error). Note: single-mode sibling removal and module-disable blocking were not explicitly smoke-tested in Discord yet.
 
 - Registry: `community.reaction_roles` description/tagline updated; `/iam` added as the only member-facing command (`member_commands == ("/iam",)`); the 13 admin `/selfrole` leaves are unchanged. No new registry slot; presets unchanged. Self Roles help descriptions compacted so all-enabled `/help` stays within 3 embeds.
 - `db.py`: `guild_selfrole_menus.display TEXT NOT NULL DEFAULT 'dropdown'` appended as the last column; idempotent `PRAGMA table_info` + `ALTER TABLE` migration for legacy DBs; `SelfroleMenu.display`, `_validate_selfrole_display`, create/update CRUD updated; `list_guild_selfrole_options(guild_id)` returns configured options in menu/option order for `/iam` autocomplete.
@@ -714,6 +725,7 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 
 **Status 2027-01-01**: code and offline tests in place; full suite passing (941 passed, 88 subtests passed).
 
+- **Live verification (2027-01-01, `6d7e5d7`):** Live smoke-tested on PAWS (default overview heading with `show_counts` off, live `show_counts: True` in-place edit matching role member count 12, button-click debounced auto-refresh). Note: `/iam` count flip was not separately re-confirmed visually.
 - `db.py`: `guild_selfrole_menus.show_counts INTEGER NOT NULL DEFAULT 0` appended as the last column; idempotent `PRAGMA table_info` + `ALTER TABLE` migration alongside `display`; `SelfroleMenu.show_counts`, validation, create/update CRUD, and guild-isolated partial updates added.
 - Commands: `/selfrole menu add` accepts `show_counts: bool = False`; `/selfrole menu edit` accepts `show_counts: bool = None` (unset preserves current); `/selfrole menu edit` description now mentions counts. Registry description/tagline and help copy updated, staying within the 3-embed `/help` budget.
 - Rendering: per-menu overview sections with `### <menu>` headings, option emojis, role mentions, and optional role member counts; counts are opt-in per menu and default off. When counts are enabled, button labels are count-only when paired with the menu's emoji/role list (`show_overview` rendered), otherwise `label (count)`; select option labels use `label (count)`. Role member counts are best-effort and tolerate missing/uncached/broken `role.members` by falling back to cached guild members.
@@ -722,12 +734,25 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 - Refresh: button, dropdown select, and `/iam` role changes schedule a per-panel debounced/coalesced refresh that edits existing persisted panel message IDs (multi-message panels supported, `discord.NotFound` skipped without aborting other messages, classic and V2 payloads supported). A periodic loop refreshes only posted panels with at least one count-enabled menu; `on_ready` starts it and `cog_unload()` cancels the loop and all pending debounce tasks cleanly.
 - Tests: `tests/test_phase24_self_role_polish.py` (27 tests) covers registry/commands, DB migration/validation, dynamic copy/custom preservation, per-menu sections, opt-in counts and button label pairing, count fallbacks, V2 component budget, multi-message/NotFound refresh, debounce/coalescing, refresh triggers for buttons/selects/`/iam`, periodic count-enabled filtering, and `cog_unload()` cancellation. Updated `tests/test_phase22_self_roles.py` and `tests/test_phase23_self_role_buttons_iam.py` for the `show_counts` column.
 
-### Phase 25+ — Queued roadmap (not started)
+---
 
-- **Classic Reaction Roles** — queued for Phase 25+.
-- **Verification** — queued for Phase 25+.
-- **Study/Voice Milestones** — queued for Phase 25+.
-- **Boost/Invite Roles** — queued for Phase 25+.
+## 20.3 Phase 25 — Classic Emoji Reaction Roles (implemented locally)
+
+**Status 2027-01-01**: code and offline tests in place; full suite passing (982 passed, 463 warnings, 88 subtests passed).
+
+- Registry: reuses `community.reaction_roles`; description/tagline/help updated to mention classic emoji reaction roles; `/reactionrole add`, `/reactionrole remove`, and `/reactionrole list` added as admin-only commands while `/iam` remains the only member command. Module ID, presets, and `PRESET_VERSION = 1` unchanged. Self Roles help copy compacted so all-enabled `/help` remains within 3 embeds / 3,600-character budget.
+- `bot.py` / `i_GENTIC.py`: `intents.reactions = True`; `"cogs.reaction_roles"` added to `EXTENSIONS` and the offline extension load tuple with `reaction_roles` re-export.
+- `db.py`: one new `# --- REACTION ROLES ---` section with `guild_reaction_roles` (`reaction_role_id` PK, `guild_id`, `channel_id`, `message_id`, `emoji_key`, `emoji`, `role_id`, `created_at`, `updated_at`, `UNIQUE (guild_id, message_id, emoji_key)`), index `idx_reaction_roles_message`, `ReactionRoleBinding`, and `create_reaction_role` / `get_reaction_role` / `delete_reaction_role` / `list_reaction_roles_for_guild`; duplicate bindings raise `ValueError`; listing is guild-isolated and ordered by `message_id, created_at, reaction_role_id`.
+- `cogs/reaction_roles.py`: stdlib-only emoji normalization: custom emojis keyed by `custom:<id>` (static/animated/renamed share the ID; seed text rendered from name/id), Unicode trimmed, NFC-normalized, and `\ufe0f`-stripped; plain words/numbers rejected; raw message IDs and Discord message links parsed. `/reactionrole add` accepts raw IDs (channel option or current channel) or links, saves the binding before best-effort `message.add_reaction`, keeps the binding with a clear warning if the seed fails (`Forbidden`/`NotFound`/`HTTPException`), enforces non-admin invoker hierarchy (`role >= invoker.top_role` rejected; Administrator bypasses) and bot role guards (`@everyone`, managed roles, lost Manage Roles, role at/above bot top role, missing `guild.me`). `/reactionrole remove` deletes the binding and best-effort removes the seed reaction only when `guild.me` exists; `/reactionrole list` returns a grouped, filterable embed with bounded description truncation.
+- Listeners: `on_raw_reaction_add` / `on_raw_reaction_remove` toggle-only V1 (unique/single-select deferred); ignores DMs, bots, self reactions, unknown guilds, and invalid emoji; checks `community.reaction_roles` enablement for the guild before hydrating that guild's in-memory binding cache so disabled guilds trigger zero reaction-role DB loads; cache hydrated lazily per guild and invalidated on CRUD/unload; `payload.member is None` resolved via `get_member` + `fetch_member` with `NotFound`/`Forbidden`/`HTTPException` safety; channel/message/guild binding checks and role safety re-checked before `add_roles` / `remove_roles` with `reason="Reaction role"`; failures logged, not raised. Decoupled from `cogs/self_roles.py` (no cross-call panel refresh; Phase 24's 60s periodic loop handles shared `show_counts` panels).
+- Tests: `tests/test_phase25_reaction_roles.py` (41 tests) covers emoji normalization/rejection, custom ID key sharing, message reference parsing, registry/presets/tree/checks/help/intents, DB schema/CRUD/duplicates/isolation/migration, add/remove/list commands and guards/seed failures/cleanup failures, raw listeners/member fetch resolution/ignored payloads/role guards/disabled-module zero hydration/cache invalidation/guild isolation/decoupling. Updated `tests/test_phase22_self_roles.py` for the expanded command set and admin-only `/reactionrole` help.
+- Full suite: **982 passed, 463 warnings, 88 subtests passed**.
+
+### Phase 26+ — Queued roadmap (not started)
+
+- **Verification** — queued for Phase 26+.
+- **Study/Voice Milestones** — queued for Phase 26+.
+- **Boost/Invite Roles** — queued for Phase 26+.
 
 ---
 

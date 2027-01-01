@@ -1,4 +1,4 @@
-"""Community self-roles cog: self-assignable role panels with dropdown menus."""
+"""Community self-roles cog: self-assignable role panels with dropdowns, buttons, or /iam."""
 
 import asyncio
 import functools
@@ -9,7 +9,7 @@ import sqlite3
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 import db
 import modules_runtime
@@ -29,6 +29,10 @@ _MAX_NAME_LENGTH = 80
 _MAX_TITLE_LENGTH = 256
 _MAX_FOOTER_LENGTH = 500
 _MAX_FIELD_LENGTH = 1024
+_MAX_TEXT_DISPLAY_LENGTH = 4000
+_MAX_V2_COMPONENTS = 40
+PANEL_REFRESH_DEBOUNCE_SECONDS = 2.0
+PANEL_COUNT_REFRESH_SECONDS = 60.0
 
 _CUSTOM_EMOJI_RE = re.compile(r"^<a?:[A-Za-z0-9_]{2,32}:\d{17,20}>$")
 _UNICODE_EMOJI_RE = re.compile(
@@ -216,41 +220,166 @@ def _split_text_safely(text, limit=_MAX_FIELD_LENGTH):
     return chunks
 
 
-def _format_panel_overview(panel, menus, guild, options_by_menu):
-    """Format the overview text for a panel, grouped by menu."""
-    if not panel.show_overview:
-        return None
+def _menu_display(menu):
+    return getattr(menu, "display", "dropdown") or "dropdown"
 
-    lines = []
+
+def _menu_show_counts(menu):
+    return bool(getattr(menu, "show_counts", 0))
+
+
+def _role_member_count(guild, role_id):
+    """Best-effort member count; incomplete role caches must not break rendering."""
+    if guild is None:
+        return 0
+
+    try:
+        role = guild.get_role(role_id)
+    except Exception:
+        role = None
+    if role is None:
+        return 0
+
+    try:
+        members = getattr(role, "members", None)
+        if members is not None:
+            return len(members)
+    except Exception:
+        pass
+
+    count = 0
+    try:
+        guild_members = getattr(guild, "members", None) or ()
+        for member in guild_members:
+            roles = getattr(member, "roles", None) or ()
+            try:
+                if role in roles or any(
+                    getattr(candidate, "id", None) == role_id for candidate in roles
+                ):
+                    count += 1
+            except Exception:
+                continue
+    except Exception:
+        return 0
+    return count
+
+
+def _active_menu_entries(menus, options_by_menu):
+    entries = []
     for menu in menus:
-        options = options_by_menu.get(menu.menu_id, [])
-        if not options:
-            continue
+        options = [
+            opt for opt in options_by_menu.get(menu.menu_id, []) if opt is not None
+        ]
+        if options:
+            entries.append((menu, options))
+    return entries
 
-        role_mentions = []
-        for opt in options:
-            role = guild.get_role(opt.role_id)
-            if role is not None:
-                role_mentions.append(role.mention)
-            else:
-                role_mentions.append(f"`<@&{opt.role_id}>` (deleted)")
 
-        if role_mentions:
-            lines.append(f"• **{menu.name}:** {' '.join(role_mentions)}")
+def _format_menu_section(menu, options, guild):
+    lines = [f"### {menu.name}"]
+    show_counts = _menu_show_counts(menu)
+    for opt in options:
+        role = guild.get_role(opt.role_id) if guild is not None else None
+        if role is not None:
+            role_ref = role.mention
+        else:
+            role_ref = f"`<@&{opt.role_id}>` (deleted)"
+        emoji = _parse_emoji(opt.emoji) if opt.emoji else None
+        line = f"{emoji} {role_ref}" if emoji else role_ref
+        if show_counts:
+            line += f" ({_role_member_count(guild, opt.role_id)})"
+        lines.append(line)
+    return "\n".join(lines)
 
-    if not lines:
+
+def _menu_overview_sections(panel, menus, guild, options_by_menu):
+    if not panel.show_overview:
+        return []
+    sections = []
+    for menu, options in _active_menu_entries(menus, options_by_menu):
+        section = _format_menu_section(menu, options, guild)
+        sections.append(section[:_MAX_TEXT_DISPLAY_LENGTH])
+    return sections
+
+
+def _format_panel_overview(panel, menus, guild, options_by_menu):
+    """Format the per-menu overview sections for a panel."""
+    sections = _menu_overview_sections(panel, menus, guild, options_by_menu)
+    if not sections:
+        return None
+    return "\n\n".join(sections)
+
+
+def _copy_menus(menus, options_by_menu):
+    if options_by_menu is None:
+        return list(menus)
+    return [menu for menu, _ in _active_menu_entries(menus, options_by_menu)]
+
+
+def _default_panel_description(menus, options_by_menu=None):
+    active = _copy_menus(menus, options_by_menu)
+    if not active:
+        return "No role options are configured yet."
+
+    has_buttons = any(_menu_display(menu) == "buttons" for menu in active)
+    has_dropdown = any(_menu_display(menu) != "buttons" for menu in active)
+    if has_buttons and has_dropdown:
+        return "Pick your roles from the dropdowns and buttons below."
+    if has_buttons:
+        return "Pick your roles from the buttons below."
+    return "Pick your roles from the dropdowns below."
+
+
+def _default_panel_footer(menus, options_by_menu=None):
+    active = _copy_menus(menus, options_by_menu)
+    if not active:
         return None
 
-    return "\n".join(lines)
+    toggle_dropdown = any(
+        _menu_display(menu) != "buttons"
+        and getattr(menu, "mode", "toggle") == "toggle"
+        for menu in active
+    )
+    toggle_buttons = any(
+        _menu_display(menu) == "buttons"
+        and getattr(menu, "mode", "toggle") == "toggle"
+        for menu in active
+    )
+    has_single = any(getattr(menu, "mode", "toggle") == "single" for menu in active)
+    parts = []
+    if toggle_dropdown:
+        parts.append("Select a dropdown option again to remove it.")
+    if toggle_buttons:
+        parts.append("Click a role button again to remove it.")
+    if has_single:
+        parts.append("Single-select menus replace your previous choice.")
+    return " ".join(parts) or None
+
+
+def _stored_text(value):
+    if value is None:
+        return None
+    text = str(value)
+    return text if text.strip() else None
+
+
+def _effective_panel_description(panel, menus, options_by_menu=None):
+    stored = _stored_text(getattr(panel, "description", None))
+    if stored is not None:
+        return stored
+    return _default_panel_description(menus, options_by_menu)
+
+
+def _effective_panel_footer(panel, menus, options_by_menu=None):
+    stored = _stored_text(getattr(panel, "footer_text", None))
+    if stored is not None:
+        return stored
+    return _default_panel_footer(menus, options_by_menu)
 
 
 def _chunk_options(options, chunk_size=_MAX_OPTIONS_PER_SELECT):
     """Split options into chunks of max size."""
     return [options[i:i + chunk_size] for i in range(0, len(options), chunk_size)]
-
-
-def _menu_display(menu):
-    return getattr(menu, "display", "dropdown") or "dropdown"
 
 
 def _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS):
@@ -276,13 +405,29 @@ def _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
     return [entries[i:i + batch_size] for i in range(0, len(entries), batch_size)]
 
 
-def _build_button_components(menu, chunk):
+def _label_with_count(label, count, limit):
+    suffix = f" ({count})"
+    base = str(label)
+    allowed = max(0, limit - len(suffix))
+    return f"{base[:allowed]}{suffix}"[:limit]
+
+
+def _button_label(menu, opt, guild, paired_with_list):
+    if not _menu_show_counts(menu):
+        return opt.label[:_MAX_BUTTON_LABEL_LENGTH]
+    count = _role_member_count(guild, opt.role_id)
+    if paired_with_list:
+        return str(count)[:_MAX_BUTTON_LABEL_LENGTH]
+    return _label_with_count(opt.label, count, _MAX_BUTTON_LABEL_LENGTH)
+
+
+def _build_button_components(menu, chunk, guild=None, *, paired_with_list=False):
     buttons = []
     for opt in chunk:
         emoji = _parse_emoji(opt.emoji) if opt.emoji else None
         buttons.append(
             discord.ui.Button(
-                label=opt.label[:_MAX_BUTTON_LABEL_LENGTH],
+                label=_button_label(menu, opt, guild, paired_with_list),
                 emoji=emoji,
                 custom_id=f"sr_btn:{menu.panel_id}:{menu.menu_id}:{opt.option_id}",
                 style=discord.ButtonStyle.secondary,
@@ -291,22 +436,35 @@ def _build_button_components(menu, chunk):
     return buttons
 
 
-def _build_action_row(entry):
+def _build_action_row(entry, guild=None, *, paired_with_list=False):
     kind, menu, chunk_index, total_chunks, chunk = entry
     if kind == "buttons":
-        return discord.ui.ActionRow(*_build_button_components(menu, chunk))
+        return discord.ui.ActionRow(
+            *_build_button_components(
+                menu, chunk, guild, paired_with_list=paired_with_list
+            )
+        )
     return discord.ui.ActionRow(
-        _build_select_component(menu, chunk, chunk_index, total_chunks)
+        _build_select_component(menu, chunk, chunk_index, total_chunks, guild)
     )
 
 
-def _build_select_component(menu, chunk, chunk_index, total_chunks):
+def _build_select_component(
+    menu, chunk, chunk_index, total_chunks, guild=None
+):
     select_options = []
     for opt in chunk:
         emoji = _parse_emoji(opt.emoji) if opt.emoji else None
+        label = opt.label
+        if _menu_show_counts(menu):
+            label = _label_with_count(
+                label, _role_member_count(guild, opt.role_id), _MAX_LABEL_LENGTH
+            )
+        else:
+            label = label[:_MAX_LABEL_LENGTH]
         select_options.append(
             discord.SelectOption(
-                label=opt.label[:_MAX_LABEL_LENGTH],
+                label=label,
                 value=str(opt.option_id),
                 description=(opt.description[:_MAX_OPTION_DESCRIPTION_LENGTH] if opt.description else None),
                 emoji=emoji,
@@ -341,61 +499,129 @@ def _build_select_component(menu, chunk, chunk_index, total_chunks):
 def _build_v2_components(panel, menus, guild, options_by_menu):
     """Build Components V2 items for a panel (single-list helper)."""
     components = []
+    description = _effective_panel_description(panel, menus, options_by_menu)
+    footer = _effective_panel_footer(panel, menus, options_by_menu)
+    sections = _menu_overview_sections(panel, menus, guild, options_by_menu)
 
     if panel.title:
         components.append(discord.ui.TextDisplay(f"## {panel.title}"))
-    if panel.description:
-        components.append(discord.ui.TextDisplay(panel.description))
+    if description:
+        components.append(
+            discord.ui.TextDisplay(description[:_MAX_TEXT_DISPLAY_LENGTH])
+        )
 
-    overview = _format_panel_overview(panel, menus, guild, options_by_menu)
-    if overview:
-        components.append(discord.ui.TextDisplay(overview))
+    if sections:
+        for section in sections:
+            components.append(discord.ui.TextDisplay(section))
         components.append(discord.ui.Separator())
 
+    paired_with_list = bool(getattr(panel, "show_overview", True))
     batches = _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
     entries = [entry for batch in batches for entry in batch]
     for entry in entries:
-        components.append(_build_action_row(entry))
+        components.append(
+            _build_action_row(entry, guild, paired_with_list=paired_with_list)
+        )
 
-    if panel.footer_text:
-        components.append(discord.ui.TextDisplay(f"-# {panel.footer_text}"))
+    if footer:
+        components.append(
+            discord.ui.TextDisplay(f"-# {footer[:_MAX_FOOTER_LENGTH]}")
+        )
 
     return components
 
 
-def _build_v2_views(panel, menus, guild, options_by_menu):
-    """Build one Components V2 LayoutView per batch (max 5 action rows per message)."""
-    batches = _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
-    overview = _format_panel_overview(panel, menus, guild, options_by_menu)
-    views = []
+def _v2_component_count(component):
+    children = getattr(component, "children", None) or ()
+    return 1 + sum(_v2_component_count(child) for child in children)
 
-    for batch_index, batch in enumerate(batches):
+
+def _v2_view_component_count(view):
+    return sum(_v2_component_count(child) for child in view.children)
+
+
+def _build_v2_views(panel, menus, guild, options_by_menu):
+    """Pack Components V2 messages within 5 action rows and 40 components each."""
+    description = _effective_panel_description(panel, menus, options_by_menu)
+    footer = _effective_panel_footer(panel, menus, options_by_menu)
+    sections = _menu_overview_sections(panel, menus, guild, options_by_menu)
+    paired_with_list = bool(getattr(panel, "show_overview", True))
+
+    batches = _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
+    entries = [entry for batch in batches for entry in batch]
+    rows = [
+        _build_action_row(entry, guild, paired_with_list=paired_with_list)
+        for entry in entries
+    ]
+
+    states = []
+
+    def new_state(is_continuation):
         children = []
-        if batch_index == 0:
-            if panel.title:
-                children.append(discord.ui.TextDisplay(f"## {panel.title}"))
-            if panel.description:
-                children.append(discord.ui.TextDisplay(panel.description))
-            if overview:
-                children.append(discord.ui.TextDisplay(overview))
-                if batch:
-                    children.append(discord.ui.Separator())
-        else:
+        if is_continuation:
             cont_title = panel.title or "Self Roles"
             children.append(discord.ui.TextDisplay(f"{cont_title} (cont.)"))
+        state = {
+            "children": children,
+            "count": 1 + len(children),
+            "rows": 0,
+        }
+        states.append(state)
+        return state
 
-        for entry in batch:
-            children.append(_build_action_row(entry))
+    current = None
 
-        if batch_index == len(batches) - 1 and panel.footer_text:
-            children.append(discord.ui.TextDisplay(f"-# {panel.footer_text}"))
+    def add_item(item, weight, is_row=False):
+        nonlocal current
+        if current is None:
+            current = new_state(False)
+        row_delta = 1 if is_row else 0
+        if (
+            current["count"] + weight > _MAX_V2_COMPONENTS
+            or current["rows"] + row_delta > _MAX_ACTION_ROWS
+        ):
+            current = new_state(True)
+        current["children"].append(item)
+        current["count"] += weight
+        current["rows"] += row_delta
 
-        container_kwargs = {}
-        if panel.color is not None:
-            container_kwargs["accent_colour"] = discord.Colour(panel.color)
+    if panel.title:
+        add_item(discord.ui.TextDisplay(f"## {panel.title}"), 1)
+    if description:
+        add_item(
+            discord.ui.TextDisplay(description[:_MAX_TEXT_DISPLAY_LENGTH]), 1
+        )
+    for section in sections:
+        add_item(discord.ui.TextDisplay(section), 1)
+    if rows and sections:
+        add_item(discord.ui.Separator(), 1)
+    for row in rows:
+        add_item(row, _v2_component_count(row), is_row=True)
 
+    if footer:
+        footer_item = discord.ui.TextDisplay(
+            f"-# {footer[:_MAX_FOOTER_LENGTH]}"
+        )
+        if current is None:
+            current = new_state(False)
+        if current["count"] + 1 > _MAX_V2_COMPONENTS:
+            current = new_state(True)
+        current["children"].append(footer_item)
+        current["count"] += 1
+
+    if not states:
+        new_state(False)
+
+    container_kwargs = {}
+    if panel.color is not None:
+        container_kwargs["accent_colour"] = discord.Colour(panel.color)
+
+    views = []
+    for state in states:
         view = discord.ui.LayoutView(timeout=None)
-        view.add_item(discord.ui.Container(*children, **container_kwargs))
+        view.add_item(
+            discord.ui.Container(*state["children"], **container_kwargs)
+        )
         views.append(view)
 
     return views
@@ -403,9 +629,13 @@ def _build_v2_views(panel, menus, guild, options_by_menu):
 
 def _build_classic_embed(panel, menus, guild, options_by_menu):
     """Build classic embed for fallback or single-batch preview."""
+    description = _effective_panel_description(panel, menus, options_by_menu)
+    footer = _effective_panel_footer(panel, menus, options_by_menu)
     embed = discord.Embed(
         title=panel.title[:_MAX_TITLE_LENGTH] if panel.title else "Self Roles",
-        description=panel.description[:_MAX_PANEL_DESCRIPTION_LENGTH] if panel.description else None,
+        description=(
+            description[:_MAX_PANEL_DESCRIPTION_LENGTH] if description else None
+        ),
         color=discord.Color(panel.color) if panel.color is not None else discord.Color.blurple(),
     )
 
@@ -419,8 +649,8 @@ def _build_classic_embed(panel, menus, guild, options_by_menu):
                 inline=False,
             )
 
-    if panel.footer_text:
-        embed.set_footer(text=panel.footer_text[:_MAX_FOOTER_LENGTH])
+    if footer:
+        embed.set_footer(text=footer[:_MAX_FOOTER_LENGTH])
 
     return embed
 
@@ -435,6 +665,7 @@ class SelfrolePanelView(discord.ui.View):
         self.menus = menus
         self.guild = guild
         self.options_by_menu = options_by_menu
+        paired_with_list = bool(getattr(panel, "show_overview", True))
 
         if batch is None:
             batch = _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)[0]
@@ -442,16 +673,21 @@ class SelfrolePanelView(discord.ui.View):
         for entry in batch:
             kind, menu, chunk_index, total_chunks, chunk = entry
             if kind == "buttons":
-                for button in _build_button_components(menu, chunk):
+                for button in _build_button_components(
+                    menu, chunk, guild, paired_with_list=paired_with_list
+                ):
                     self.add_item(button)
             else:
-                select = _build_select_component(menu, chunk, chunk_index, total_chunks)
+                select = _build_select_component(
+                    menu, chunk, chunk_index, total_chunks, guild
+                )
                 self.add_item(select)
 
 
 def _build_classic_messages(bot, panel, menus, guild, options_by_menu):
     """Build (embed, view) message pairs for classic fallback (max 5 action rows each)."""
     batches = _collect_action_batches(menus, options_by_menu, batch_size=_MAX_ACTION_ROWS)
+    footer = _effective_panel_footer(panel, menus, options_by_menu)
     messages = []
 
     for batch_index, batch in enumerate(batches):
@@ -466,8 +702,8 @@ def _build_classic_messages(bot, panel, menus, guild, options_by_menu):
                 color=discord.Color(panel.color) if panel.color is not None else discord.Color.blurple(),
             )
 
-        if batch_index == len(batches) - 1 and panel.footer_text:
-            embed.set_footer(text=panel.footer_text[:_MAX_FOOTER_LENGTH])
+        if batch_index == len(batches) - 1 and footer:
+            embed.set_footer(text=footer[:_MAX_FOOTER_LENGTH])
 
         view = (
             SelfrolePanelView(bot, panel, menus, guild, options_by_menu, batch=batch)
@@ -653,6 +889,299 @@ class SelfRolesCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self._panel_refresh_tasks = {}
+        self._panel_refresh_generation = {}
+        self._panel_refresh_locks = {}
+        self._closed = False
+
+    async def cog_unload(self):
+        self._closed = True
+        try:
+            self.count_refresh_loop.cancel()
+        except Exception:
+            logger.debug("Could not cancel self-role count refresh loop")
+
+        tasks_to_cancel = [
+            task
+            for task in self._panel_refresh_tasks.values()
+            if task is not None and not task.done()
+        ]
+        self._panel_refresh_tasks.clear()
+        self._panel_refresh_generation.clear()
+        self._panel_refresh_locks.clear()
+        for task in tasks_to_cancel:
+            task.cancel()
+        if tasks_to_cancel:
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        self._closed = False
+        if not self.count_refresh_loop.is_running():
+            try:
+                self.count_refresh_loop.start()
+            except RuntimeError:
+                pass
+
+    @tasks.loop(seconds=PANEL_COUNT_REFRESH_SECONDS)
+    async def count_refresh_loop(self):
+        try:
+            await self.refresh_count_enabled_panels()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Self-role count refresh loop failed")
+
+    @count_refresh_loop.before_loop
+    async def before_count_refresh_loop(self):
+        waiter = getattr(self.bot, "wait_until_ready", None)
+        if not callable(waiter):
+            return
+        try:
+            await waiter()
+        except RuntimeError:
+            self.count_refresh_loop.stop()
+
+    def _schedule_refresh_after_role_change(self, guild_id, panel):
+        if panel is None:
+            return None
+        try:
+            if not panel.channel_id or not _load_message_ids(panel.message_ids_json):
+                return None
+            return self.schedule_panel_refresh(guild_id, panel.panel_id)
+        except Exception:
+            logger.exception(
+                "Failed to schedule self-role panel refresh for panel %s",
+                getattr(panel, "panel_id", None),
+            )
+            return None
+
+    def schedule_panel_refresh(self, guild_id, panel_id, *, delay=None):
+        if self._closed:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+        key = (guild_id, panel_id)
+        self._panel_refresh_generation[key] = (
+            self._panel_refresh_generation.get(key, 0) + 1
+        )
+        task = self._panel_refresh_tasks.get(key)
+        if task is None or task.done():
+            wait = PANEL_REFRESH_DEBOUNCE_SECONDS if delay is None else delay
+            task = loop.create_task(self._debounced_panel_refresh(key, wait))
+            self._panel_refresh_tasks[key] = task
+        return task
+
+    async def _debounced_panel_refresh(self, key, delay):
+        try:
+            while True:
+                await asyncio.sleep(delay)
+                if self._closed:
+                    break
+                generation = self._panel_refresh_generation.get(key, 0)
+                await self._refresh_persisted_panel(*key)
+                if self._panel_refresh_generation.get(key, 0) == generation:
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "Debounced self-role panel refresh failed for %s", key
+            )
+        finally:
+            current = asyncio.current_task()
+            if self._panel_refresh_tasks.get(key) is current:
+                self._panel_refresh_tasks.pop(key, None)
+                self._panel_refresh_generation.pop(key, None)
+
+    def _get_refresh_guild(self, guild_id):
+        getter = getattr(self.bot, "get_guild", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(guild_id)
+        except Exception:
+            return None
+
+    async def _resolve_refresh_channel(self, guild, channel_id, guild_id):
+        channel = None
+        try:
+            channel = guild.get_channel(channel_id)
+        except Exception:
+            channel = None
+        if channel is None:
+            bot_getter = getattr(self.bot, "get_channel", None)
+            if callable(bot_getter):
+                candidate = bot_getter(channel_id)
+                if getattr(getattr(candidate, "guild", None), "id", None) == guild_id:
+                    channel = candidate
+        if channel is None:
+            fetcher = getattr(guild, "fetch_channel", None)
+            if not callable(fetcher):
+                fetcher = getattr(self.bot, "fetch_channel", None)
+            if callable(fetcher):
+                try:
+                    candidate = await fetcher(channel_id)
+                except Exception:
+                    candidate = None
+                if getattr(getattr(candidate, "guild", None), "id", None) == guild_id:
+                    channel = candidate
+        return channel
+
+    async def _refresh_persisted_panel(self, guild_id, panel_id):
+        key = (guild_id, panel_id)
+        lock = self._panel_refresh_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._panel_refresh_locks[key] = lock
+
+        async with lock:
+            try:
+                panel = await asyncio.to_thread(
+                    db.get_selfrole_panel, panel_id, guild_id
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to load self-role panel %s for refresh", panel_id
+                )
+                return 0
+            if panel is None:
+                return 0
+
+            message_ids = _load_message_ids(panel.message_ids_json)
+            if not message_ids or not panel.channel_id:
+                return 0
+
+            guild = self._get_refresh_guild(guild_id)
+            if guild is None:
+                return 0
+            channel = await self._resolve_refresh_channel(
+                guild, panel.channel_id, guild_id
+            )
+            if channel is None:
+                return 0
+
+            try:
+                menus = await asyncio.to_thread(
+                    db.list_selfrole_menus, panel_id, guild_id
+                )
+                options_by_menu = {}
+                for menu in menus:
+                    options = await asyncio.to_thread(
+                        db.list_selfrole_options, menu.menu_id, guild_id
+                    )
+                    options_by_menu[menu.menu_id] = [
+                        opt for opt in options if opt is not None
+                    ]
+            except Exception:
+                logger.exception(
+                    "Failed to load self-role panel %s data for refresh", panel_id
+                )
+                return 0
+
+            is_classic = panel.render_mode == PANEL_RENDER_CLASSIC
+            try:
+                if is_classic:
+                    payloads = _build_classic_messages(
+                        self.bot, panel, menus, guild, options_by_menu
+                    )
+                else:
+                    payloads = _build_v2_views(
+                        panel, menus, guild, options_by_menu
+                    )
+            except Exception:
+                logger.exception(
+                    "Failed to render self-role panel %s for refresh", panel_id
+                )
+                return 0
+
+            edited = 0
+            allowed_mentions = discord.AllowedMentions.none()
+            for msg_id, payload in zip(message_ids, payloads):
+                try:
+                    message = await channel.fetch_message(msg_id)
+                    if is_classic:
+                        embed, view = payload
+                        await message.edit(
+                            embed=embed,
+                            view=view,
+                            allowed_mentions=allowed_mentions,
+                        )
+                    else:
+                        await message.edit(
+                            view=payload,
+                            allowed_mentions=allowed_mentions,
+                        )
+                    edited += 1
+                except discord.NotFound:
+                    logger.debug(
+                        "Self-role panel %s message %s was not found during refresh",
+                        panel_id,
+                        msg_id,
+                    )
+                    continue
+                except (discord.Forbidden, discord.HTTPException) as exc:
+                    logger.warning(
+                        "Failed to refresh self-role panel %s message %s (%s)",
+                        panel_id,
+                        msg_id,
+                        type(exc).__name__,
+                    )
+                    continue
+                except (TypeError, AttributeError) as exc:
+                    logger.warning(
+                        "Failed to refresh self-role panel %s message %s (%s)",
+                        panel_id,
+                        msg_id,
+                        type(exc).__name__,
+                    )
+                    continue
+            return edited
+
+    async def refresh_count_enabled_panels(self):
+        if self._closed:
+            return 0
+        guilds = list(getattr(self.bot, "guilds", ()) or ())
+        refreshed = 0
+        for guild in guilds:
+            guild_id = getattr(guild, "id", None)
+            if guild_id is None:
+                continue
+            try:
+                panels = await asyncio.to_thread(db.list_selfrole_panels, guild_id)
+            except Exception:
+                logger.exception(
+                    "Failed to list self-role panels for guild %s", guild_id
+                )
+                continue
+            for panel in panels:
+                if not panel.channel_id or not _load_message_ids(panel.message_ids_json):
+                    continue
+                try:
+                    menus = await asyncio.to_thread(
+                        db.list_selfrole_menus, panel.panel_id, guild_id
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to list self-role menus for panel %s",
+                        panel.panel_id,
+                    )
+                    continue
+                if not any(_menu_show_counts(menu) for menu in menus):
+                    continue
+                key = (guild_id, panel.panel_id)
+                task = self._panel_refresh_tasks.get(key)
+                if task is not None and not task.done():
+                    continue
+                edited = await self._refresh_persisted_panel(
+                    guild_id, panel.panel_id
+                )
+                if edited:
+                    refreshed += 1
+        return refreshed
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction):
@@ -741,6 +1270,7 @@ class SelfRolesCog(commands.Cog):
                 added_roles, removed_roles, skipped_labels, failed_roles
             ),
         )
+        return added_roles, removed_roles
 
     async def handle_selfrole_select(
         self,
@@ -787,9 +1317,11 @@ class SelfRolesCog(commands.Cog):
             to_add, to_remove, skipped_labels = _compute_role_diff(
                 member, guild, me, menu, options, selected_in_chunk_ids
             )
-            await self._apply_and_reply_role_diff(
+            added_roles, removed_roles = await self._apply_and_reply_role_diff(
                 interaction, guild, member, to_add, to_remove, skipped_labels
             )
+            if added_roles or removed_roles:
+                self._schedule_refresh_after_role_change(guild.id, panel)
 
         except Exception:
             logger.exception("Self-role interaction failed for guild %s", guild.id)
@@ -830,9 +1362,11 @@ class SelfRolesCog(commands.Cog):
             to_add, to_remove, skipped_labels = _compute_role_diff(
                 member, guild, me, menu, options, {option_id}
             )
-            await self._apply_and_reply_role_diff(
+            added_roles, removed_roles = await self._apply_and_reply_role_diff(
                 interaction, guild, member, to_add, to_remove, skipped_labels
             )
+            if added_roles or removed_roles:
+                self._schedule_refresh_after_role_change(guild.id, panel)
 
         except Exception:
             logger.exception("Self-role button failed for guild %s", guild.id)
@@ -911,9 +1445,21 @@ class SelfRolesCog(commands.Cog):
             to_add, to_remove, skipped_labels = _compute_role_diff(
                 member, guild, me, menu, options, {option.option_id}
             )
-            await self._apply_and_reply_role_diff(
+            added_roles, removed_roles = await self._apply_and_reply_role_diff(
                 interaction, guild, member, to_add, to_remove, skipped_labels
             )
+            if added_roles or removed_roles:
+                try:
+                    panel = await asyncio.to_thread(
+                        db.get_selfrole_panel, menu.panel_id, guild.id
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to load panel %s for refresh after /iam",
+                        menu.panel_id,
+                    )
+                    panel = None
+                self._schedule_refresh_after_role_change(guild.id, panel)
         except Exception:
             logger.exception("Self-role /iam failed for guild %s", guild.id)
             try:
@@ -1342,6 +1888,7 @@ class SelfRolesCog(commands.Cog):
         min_values="Minimum selections (default 0).",
         max_values="Maximum selections (default: all for toggle, 1 for single).",
         display="How roles are shown: dropdown or buttons (default: dropdown).",
+        show_counts="Show member counts for roles in this menu (default: false).",
     )
     @app_commands.choices(mode=MENU_MODE_CHOICES, display=MENU_DISPLAY_CHOICES)
     async def menu_add(
@@ -1354,6 +1901,7 @@ class SelfRolesCog(commands.Cog):
         min_values: int = 0,
         max_values: int = None,
         display: str = "dropdown",
+        show_counts: bool = False,
     ):
         guild = interaction.guild
         if guild is None:
@@ -1411,6 +1959,7 @@ class SelfRolesCog(commands.Cog):
                 min_values,
                 max_values,
                 display,
+                show_counts,
             )
         except ValueError as e:
             await _reply(interaction, str(e))
@@ -1431,7 +1980,7 @@ class SelfRolesCog(commands.Cog):
 
     @menu_group.command(
         name="edit",
-        description="Edit a menu's placeholder, selection mode, or display.",
+        description="Edit a menu's placeholder, mode, display, or counts.",
     )
     @modules_runtime.require_module(SELFROLES_MODULE_ID)
     @_admin_required
@@ -1442,6 +1991,7 @@ class SelfRolesCog(commands.Cog):
         min_values="New minimum selections.",
         max_values="New maximum selections.",
         display="How roles are shown: dropdown or buttons (default: keep current).",
+        show_counts="Show member counts (default: keep current).",
     )
     @app_commands.choices(mode=MENU_MODE_CHOICES, display=MENU_DISPLAY_CHOICES)
     async def menu_edit(
@@ -1453,6 +2003,7 @@ class SelfRolesCog(commands.Cog):
         min_values: int = None,
         max_values: int = None,
         display: str = None,
+        show_counts: bool = None,
     ):
         guild = interaction.guild
         if guild is None:
@@ -1502,6 +2053,7 @@ class SelfRolesCog(commands.Cog):
                 min_values=min_values if min_values is not None else db._UNSET,
                 max_values=max_values if max_values is not None else db._UNSET,
                 display=display if display is not None else db._UNSET,
+                show_counts=show_counts if show_counts is not None else db._UNSET,
             )
         except ValueError as e:
             await _reply(interaction, str(e))

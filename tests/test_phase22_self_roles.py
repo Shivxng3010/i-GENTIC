@@ -580,6 +580,7 @@ class TestSelfRolesDatabase(SelfRolesTestCase):
                 "created_at",
                 "updated_at",
                 "display",
+                "show_counts",
             ],
         )
         pk_columns = [row[1] for row in sorted(info, key=lambda item: item[5]) if row[5]]

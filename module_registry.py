@@ -415,7 +415,7 @@ MODULE_SPECS = {
     "community.reaction_roles": ModuleSpec(
         id="community.reaction_roles",
         name="Self Roles",
-        description="Self-role panels with dropdowns, buttons, or /iam.",
+        description="Self-role panels with dropdowns, buttons, counts, or /iam.",
         category="community",
         commands=(
             "/selfrole panel create",
@@ -449,7 +449,7 @@ MODULE_SPECS = {
             "/selfrole option reorder",
         ),
         emoji="🎭",
-        tagline="Self-role panels with dropdowns, buttons, or /iam.",
+        tagline="Self-role panels with dropdowns, buttons, counts, or /iam.",
         command_descriptions={
             "/selfrole panel create": "Create a self-role panel",
             "/selfrole panel config": "Edit panel title, description, color, footer",
@@ -457,7 +457,7 @@ MODULE_SPECS = {
             "/selfrole panel list": "List this server's panels",
             "/selfrole panel delete": "Delete a self-role panel",
             "/selfrole menu add": "Add a dropdown or button menu",
-            "/selfrole menu edit": "Edit menu placeholder, mode, or display",
+            "/selfrole menu edit": "Edit menu placeholder, mode, display, or counts",
             "/selfrole menu remove": "Remove a menu from a panel",
             "/selfrole menu reorder": "Reorder menus in a panel",
             "/selfrole option add": "Add a role option to a menu",

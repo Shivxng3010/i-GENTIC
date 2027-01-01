@@ -1,7 +1,7 @@
 # i-GENTIC — SaaS Roadmap & Execution Plan
 
 **Last updated:** 2027-01-01
-**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12, 13–16, 17, 18, 19, 20, 21, 22, 23 implemented locally; PAWS deployment & live verification pending. Phase 20 (`community.welcome` + Pillow banner card, `Pillow>=12.3.0`) completed at `b19db9a` with **794 passed, 5 warnings, 62 subtests passed**; Milestone 2 (docs & registry hygiene) at `49d3bad` brings baseline to **795 passed, 5 warnings, 62 subtests passed**. Phase 21 (`community.auto_roles`, `653ec71`) and Phase 22 (`community.reaction_roles` Self Roles panels, `1c5a7db`) are in place; Phase 23 (self-role buttons + `/iam`) brings the full suite to **914 passed, 5 warnings, 88 subtests passed**.
+**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12, 13–16, 17, 18, 19, 20, 21, 22, 23, 24 implemented locally; PAWS deployment & live verification pending. Phase 20 (`community.welcome` + Pillow banner card, `Pillow>=12.3.0`) completed at `b19db9a` with **794 passed, 5 warnings, 62 subtests passed**; Milestone 2 (docs & registry hygiene) at `49d3bad` brings baseline to **795 passed, 5 warnings, 62 subtests passed**. Phase 21 (`community.auto_roles`, `653ec71`), Phase 22 (`community.reaction_roles` Self Roles panels, `1c5a7db`), and Phase 23 (self-role buttons + `/iam`, `60971af`) are in place; Phase 24 (Carl-bot-style Self Roles polish) is implemented locally and brings the full suite to **941 passed, 88 subtests passed**.
 **Target:** Single-server study bot → public multi-server Discord SaaS.
 
 ---
@@ -707,6 +707,27 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 - `cogs/self_roles.py`: `/selfrole menu add|edit` accept `display: dropdown|buttons` (validated). Buttons render via `discord.ui.Button` in `ActionRow` (≤5 per row) with custom IDs `sr_btn:{panel_id}:{menu_id}:{option_id}`, chunked at 25 buttons per message (5 rows) for both Components V2 and classic views; mixed dropdown/button menus preserve order; labels truncate to 80 chars. Shared `_compute_role_diff`, `_apply_and_reply_role_diff`, and `_resolve_selfrole_runtime`; `on_interaction` routes `sr_sel:` and `sr_btn:`. Toggle mode toggles only the clicked option; single mode adds the selected role and removes assignable siblings. Managed roles, roles above the bot's top role, deleted roles, and failed API batches are skipped/reported; batch failures fall back per role.
 - `/iam`: member-facing slash command with autocomplete over existing guild self-role options (label/role-name filter, deduped by role, capped at 25, choice name `Label (@Role)`, value = `option_id`); rejects arbitrary role IDs, non-option values, and cross-guild options; reuses the same role-diff and batch-fallback logic; autocomplete and the command check are gated by `community.reaction_roles`.
 - Tests: `tests/test_phase23_self_role_buttons_iam.py` (43 tests, 26 subtests) covers registry/tree, `/iam` binding/checks/help, DB `display` default/update/validation/migration + `list_guild_selfrole_options` ordering/isolation, V2/classic button builders/chunking/mixed menus/truncation, button toggle/single/routing/rejections/skips/batch fallback/errors, `/iam` flows/autocomplete, and `menu add|edit` display validation. Updated `tests/test_phase22_self_roles.py` for `/iam` and the `display` column.
+
+---
+
+## 20.2 Phase 24 — Carl-bot-Style Self Roles Polish (implemented locally)
+
+**Status 2027-01-01**: code and offline tests in place; full suite passing (941 passed, 88 subtests passed).
+
+- `db.py`: `guild_selfrole_menus.show_counts INTEGER NOT NULL DEFAULT 0` appended as the last column; idempotent `PRAGMA table_info` + `ALTER TABLE` migration alongside `display`; `SelfroleMenu.show_counts`, validation, create/update CRUD, and guild-isolated partial updates added.
+- Commands: `/selfrole menu add` accepts `show_counts: bool = False`; `/selfrole menu edit` accepts `show_counts: bool = None` (unset preserves current); `/selfrole menu edit` description now mentions counts. Registry description/tagline and help copy updated, staying within the 3-embed `/help` budget.
+- Rendering: per-menu overview sections with `### <menu>` headings, option emojis, role mentions, and optional role member counts; counts are opt-in per menu and default off. When counts are enabled, button labels are count-only when paired with the menu's emoji/role list (`show_overview` rendered), otherwise `label (count)`; select option labels use `label (count)`. Role member counts are best-effort and tolerate missing/uncached/broken `role.members` by falling back to cached guild members.
+- Components V2: message packing enforces both the 5-action-row cap and the 40-component per-message budget recursively across title, description, per-menu sections, separator, action rows, footer, and continuation headers; all controls are preserved across messages.
+- Dynamic copy: dropdown-only, button-only, mixed, toggle, and single-select panels get accurate default description and footer text. Non-empty custom descriptions/footers remain untouched in DB; defaults are applied only at render time for new/empty values.
+- Refresh: button, dropdown select, and `/iam` role changes schedule a per-panel debounced/coalesced refresh that edits existing persisted panel message IDs (multi-message panels supported, `discord.NotFound` skipped without aborting other messages, classic and V2 payloads supported). A periodic loop refreshes only posted panels with at least one count-enabled menu; `on_ready` starts it and `cog_unload()` cancels the loop and all pending debounce tasks cleanly.
+- Tests: `tests/test_phase24_self_role_polish.py` (27 tests) covers registry/commands, DB migration/validation, dynamic copy/custom preservation, per-menu sections, opt-in counts and button label pairing, count fallbacks, V2 component budget, multi-message/NotFound refresh, debounce/coalescing, refresh triggers for buttons/selects/`/iam`, periodic count-enabled filtering, and `cog_unload()` cancellation. Updated `tests/test_phase22_self_roles.py` and `tests/test_phase23_self_role_buttons_iam.py` for the `show_counts` column.
+
+### Phase 25+ — Queued roadmap (not started)
+
+- **Classic Reaction Roles** — queued for Phase 25+.
+- **Verification** — queued for Phase 25+.
+- **Study/Voice Milestones** — queued for Phase 25+.
+- **Boost/Invite Roles** — queued for Phase 25+.
 
 ---
 

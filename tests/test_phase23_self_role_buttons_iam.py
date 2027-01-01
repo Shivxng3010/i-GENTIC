@@ -613,12 +613,15 @@ class TestPhase23Database(Phase23TestCase):
                 ).fetchall()
             finally:
                 conn.close()
-            self.assertEqual(info[-1][1], "display")
-            self.assertIn("dropdown", str(info[-1][4]))
-            self.assertEqual(
-                app.db.get_selfrole_menu(1, GUILD_A).display,
-                "dropdown",
-            )
+            columns = {row[1]: row for row in info}
+            self.assertIn("display", columns)
+            self.assertIn("show_counts", columns)
+            self.assertEqual(info[-1][1], "show_counts")
+            self.assertIn("dropdown", str(columns["display"][4]))
+            self.assertEqual(columns["show_counts"][4], "0")
+            legacy_menu = app.db.get_selfrole_menu(1, GUILD_A)
+            self.assertEqual(legacy_menu.display, "dropdown")
+            self.assertEqual(legacy_menu.show_counts, 0)
 
             panel = app.db.create_selfrole_panel(GUILD_A, "Scratch Panel")
             button_menu = app.db.create_selfrole_menu(

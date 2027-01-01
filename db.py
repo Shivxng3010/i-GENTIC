@@ -1655,7 +1655,8 @@ def _init_db_sync():
             position INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            display TEXT NOT NULL DEFAULT 'dropdown'
+            display TEXT NOT NULL DEFAULT 'dropdown',
+            show_counts INTEGER NOT NULL DEFAULT 0
         )
     """)
 
@@ -1696,6 +1697,11 @@ def _init_db_sync():
         cursor.execute(
             "ALTER TABLE guild_selfrole_menus ADD COLUMN "
             "display TEXT NOT NULL DEFAULT 'dropdown'"
+        )
+    if "show_counts" not in selfrole_menu_columns:
+        cursor.execute(
+            "ALTER TABLE guild_selfrole_menus ADD COLUMN "
+            "show_counts INTEGER NOT NULL DEFAULT 0"
         )
 
     cursor.execute("""
@@ -6766,6 +6772,7 @@ class SelfroleMenu:
     created_at: str = None
     updated_at: str = None
     display: str = "dropdown"
+    show_counts: int = 0
 
 
 @dataclass
@@ -6795,6 +6802,14 @@ def _validate_selfrole_display(display):
     if display not in ("dropdown", "buttons"):
         raise ValueError("display must be 'dropdown' or 'buttons'")
     return display
+
+
+def _validate_selfrole_show_counts(show_counts):
+    if isinstance(show_counts, bool):
+        return int(show_counts)
+    if isinstance(show_counts, int) and show_counts in (0, 1):
+        return show_counts
+    raise ValueError("show_counts must be a boolean")
 
 
 def _parse_selfrole_color(value):
@@ -6874,6 +6889,7 @@ def _selfrole_menu_from_row(row):
         created_at=row[9],
         updated_at=row[10],
         display=row[11],
+        show_counts=row[12],
     )
 
 
@@ -6938,14 +6954,14 @@ def get_selfrole_menu(menu_id, guild_id=None):
         if guild_id is not None:
             row = conn.execute(
                 "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
-                "min_values, max_values, position, created_at, updated_at, display "
+                "min_values, max_values, position, created_at, updated_at, display, show_counts "
                 "FROM guild_selfrole_menus WHERE menu_id = ? AND guild_id = ?",
                 (menu_id, guild_id),
             ).fetchone()
         else:
             row = conn.execute(
                 "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
-                "min_values, max_values, position, created_at, updated_at, display "
+                "min_values, max_values, position, created_at, updated_at, display, show_counts "
                 "FROM guild_selfrole_menus WHERE menu_id = ?",
                 (menu_id,),
             ).fetchone()
@@ -6964,7 +6980,7 @@ def list_selfrole_menus(panel_id, guild_id=None):
         if guild_id is not None:
             rows = conn.execute(
                 "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
-                "min_values, max_values, position, created_at, updated_at, display "
+                "min_values, max_values, position, created_at, updated_at, display, show_counts "
                 "FROM guild_selfrole_menus WHERE panel_id = ? AND guild_id = ? "
                 "ORDER BY position, menu_id",
                 (panel_id, guild_id),
@@ -6972,7 +6988,7 @@ def list_selfrole_menus(panel_id, guild_id=None):
         else:
             rows = conn.execute(
                 "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
-                "min_values, max_values, position, created_at, updated_at, display "
+                "min_values, max_values, position, created_at, updated_at, display, show_counts "
                 "FROM guild_selfrole_menus WHERE panel_id = ? ORDER BY position, menu_id",
                 (panel_id,),
             ).fetchall()
@@ -7226,9 +7242,11 @@ def create_selfrole_menu(
     min_values=0,
     max_values=None,
     display="dropdown",
+    show_counts=False,
 ):
     mode = _validate_selfrole_mode(mode)
     display = _validate_selfrole_display(display)
+    show_counts = _validate_selfrole_show_counts(show_counts)
     now = _selfrole_now()
     conn = db_connect()
     try:
@@ -7252,8 +7270,8 @@ def create_selfrole_menu(
         cursor = conn.execute(
             "INSERT INTO guild_selfrole_menus "
             "(panel_id, guild_id, name, placeholder, mode, min_values, max_values, "
-            "position, created_at, updated_at, display) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "position, created_at, updated_at, display, show_counts) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 panel_id,
                 guild_id,
@@ -7266,6 +7284,7 @@ def create_selfrole_menu(
                 now,
                 now,
                 display,
+                show_counts,
             ),
         )
         menu_id = cursor.lastrowid
@@ -7285,7 +7304,7 @@ def _selfrole_menu_update(guild_id, menu_id, mutator):
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT menu_id, panel_id, guild_id, name, placeholder, mode, "
-            "min_values, max_values, position, created_at, updated_at, display "
+            "min_values, max_values, position, created_at, updated_at, display, show_counts "
             "FROM guild_selfrole_menus WHERE menu_id = ? AND guild_id = ?",
             (menu_id, guild_id),
         ).fetchone()
@@ -7297,7 +7316,8 @@ def _selfrole_menu_update(guild_id, menu_id, mutator):
         conn.execute(
             "UPDATE guild_selfrole_menus SET "
             "name = ?, placeholder = ?, mode = ?, min_values = ?, max_values = ?, "
-            "position = ?, updated_at = ?, display = ? WHERE menu_id = ? AND guild_id = ?",
+            "position = ?, updated_at = ?, display = ?, show_counts = ? "
+            "WHERE menu_id = ? AND guild_id = ?",
             (
                 menu.name,
                 menu.placeholder,
@@ -7307,6 +7327,7 @@ def _selfrole_menu_update(guild_id, menu_id, mutator):
                 menu.position,
                 menu.updated_at,
                 menu.display,
+                menu.show_counts,
                 menu.menu_id,
                 guild_id,
             ),
@@ -7331,10 +7352,16 @@ def update_selfrole_menu_config(
     min_values=_UNSET,
     max_values=_UNSET,
     display=_UNSET,
+    show_counts=_UNSET,
 ):
     mode = _validate_selfrole_mode(mode) if mode is not _UNSET else _UNSET
     display = (
         _validate_selfrole_display(display) if display is not _UNSET else _UNSET
+    )
+    show_counts = (
+        _validate_selfrole_show_counts(show_counts)
+        if show_counts is not _UNSET
+        else _UNSET
     )
 
     def mutate(menu):
@@ -7350,6 +7377,8 @@ def update_selfrole_menu_config(
             menu.max_values = max_values if max_values is None else max(1, int(max_values))
         if display is not _UNSET:
             menu.display = display
+        if show_counts is not _UNSET:
+            menu.show_counts = show_counts
 
     return _selfrole_menu_update(guild_id, menu_id, mutate)
 

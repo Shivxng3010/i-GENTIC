@@ -557,6 +557,8 @@ class TestApplicationDatabase(ApplicationsTestCase):
                 "created_by",
                 "created_at",
                 "updated_at",
+                "verification_mode",
+                "account_age_warning_days",
             ],
             "application_questions": [
                 "question_id",
@@ -747,6 +749,8 @@ class TestApplicationDatabase(ApplicationsTestCase):
                 "created_by",
                 "created_at",
                 "updated_at",
+                "verification_mode",
+                "account_age_warning_days",
             },
             app.db.ApplicationQuestion: {
                 "question_id",

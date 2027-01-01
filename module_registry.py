@@ -622,7 +622,7 @@ MODULE_SPECS = {
     "community.applications": ModuleSpec(
         id="community.applications",
         name="Applications",
-        description="Application forms, question builders, and persistent panels.",
+        description="Application forms, question builders, persistent panels, and manual verification.",
         category="community",
         commands=(
             "/application form create",
@@ -659,10 +659,10 @@ MODULE_SPECS = {
             "/application stats",
         ),
         emoji="📝",
-        tagline="Application forms with question builders and persistent panels.",
+        tagline="Application forms with question builders, persistent panels, and manual verification.",
         command_descriptions={
-            "/application form create": "Create an application form with review channel and role settings",
-            "/application form config": "Update a form while preserving omitted fields and refreshing its panel",
+            "/application form create": "Create an application or verification form with review channel and role settings",
+            "/application form config": "Update a form, verification settings, and refresh its panel",
             "/application form list": "List application forms with status, question counts, and panel links",
             "/application form toggle": "Open or close applications and refresh the live panel button",
             "/application form delete": "Delete an application form, its questions, and its live panel",

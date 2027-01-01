@@ -1,7 +1,7 @@
 # i-GENTIC — SaaS Roadmap & Execution Plan
 
 **Last updated:** 2027-01-01
-**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12, 13–16, 17, 18, 19, 20, 21, 22, 23, 24, 25 implemented locally; Phase 22–24 live verification/smoke tests completed on PAWS as noted below, Phase 25 live verification pending. Phase 20 (`community.welcome` + Pillow banner card, `Pillow>=12.3.0`) completed at `b19db9a` with **794 passed, 5 warnings, 62 subtests passed**; Milestone 2 (docs & registry hygiene) at `49d3bad` brings baseline to **795 passed, 5 warnings, 62 subtests passed**. Phase 21 (`community.auto_roles`, `653ec71`), Phase 22 (`community.reaction_roles` Self Roles panels, `1c5a7db`), Phase 23 (self-role buttons + `/iam`, `60971af`), and Phase 24 (Carl-bot-style Self Roles polish, `6d7e5d7`) are in place; Phase 25 (classic emoji reaction roles) is implemented locally and brings the full suite to **982 passed, 463 warnings, 88 subtests passed**.
+**Current status:** Phase 0 ✅ complete. Phase 1 ✅ complete. Phase 2 ✅ complete. Phase 3 ✅ complete. Phase 4 ✅ complete. Phase 5 in progress (legal/hosting/billing decisions open). Phases 6–12, 13–16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26 implemented locally; Phase 22–25 live verification/smoke tests completed on PAWS as noted below, Phase 26 live verification pending. Phase 20 (`community.welcome` + Pillow banner card, `Pillow>=12.3.0`) completed at `b19db9a` with **794 passed, 5 warnings, 62 subtests passed**; Milestone 2 (docs & registry hygiene) at `49d3bad` brings baseline to **795 passed, 5 warnings, 62 subtests passed**. Phase 21 (`community.auto_roles`, `653ec71`), Phase 22 (`community.reaction_roles` Self Roles panels, `1c5a7db`), Phase 23 (self-role buttons + `/iam`, `60971af`), and Phase 24 (Carl-bot-style Self Roles polish, `6d7e5d7`) are in place. Phase 25 (classic emoji reaction roles, `2b28609`) passed live smoke testing on PAWS on 2027-01-01 and brought the offline suite to **982 passed, 463 warnings, 88 subtests passed**. Phase 26 (manual approval / form verification) is implemented locally and brings the full suite to **1011 passed, 614 warnings, 88 subtests passed**.
 **Target:** Single-server study bot → public multi-server Discord SaaS.
 
 ---
@@ -736,9 +736,12 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 
 ---
 
-## 20.3 Phase 25 — Classic Emoji Reaction Roles (implemented locally)
+## 20.3 Phase 25 — Classic Emoji Reaction Roles (live smoke-tested on PAWS 2027-01-01)
 
-**Status 2027-01-01**: code and offline tests in place; full suite passing (982 passed, 463 warnings, 88 subtests passed).
+**Status 2027-01-01**: code and offline tests in place; full suite passing at implementation (982 passed, 463 warnings, 88 subtests passed). Live smoke-tested on PAWS on 2027-01-01 from `2b28609`.
+
+- Live smoke (PAWS, 2027-01-01, `2b28609`): `/reactionrole add` rejected invalid input and accepted a valid raw message ID binding `❤️` -> `@Active Members`; `/reactionrole list` showed the jump link, binding, and `1 binding(s)` footer; legacy `!entitlement us` (`16-12-2026`) message received the seed reaction `❤️` and live-toggled the role in both directions via `on_raw_reaction_add` and `on_raw_reaction_remove`, including the `payload.member is None` fallback; `/reactionrole remove` removed the binding with `\ufe0f` normalization; empty `/reactionrole list` returned `No reaction roles are configured.`.
+- Live smoke quirk: monochrome `♥` appears in command/list text while the reaction bar shows red `❤️` (cosmetic only); visual removal of the bot seed reaction on `!entitlement us` was not separately screenshot-confirmed.
 
 - Registry: reuses `community.reaction_roles`; description/tagline/help updated to mention classic emoji reaction roles; `/reactionrole add`, `/reactionrole remove`, and `/reactionrole list` added as admin-only commands while `/iam` remains the only member command. Module ID, presets, and `PRESET_VERSION = 1` unchanged. Self Roles help copy compacted so all-enabled `/help` remains within 3 embeds / 3,600-character budget.
 - `bot.py` / `i_GENTIC.py`: `intents.reactions = True`; `"cogs.reaction_roles"` added to `EXTENSIONS` and the offline extension load tuple with `reaction_roles` re-export.
@@ -748,11 +751,31 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 - Tests: `tests/test_phase25_reaction_roles.py` (41 tests) covers emoji normalization/rejection, custom ID key sharing, message reference parsing, registry/presets/tree/checks/help/intents, DB schema/CRUD/duplicates/isolation/migration, add/remove/list commands and guards/seed failures/cleanup failures, raw listeners/member fetch resolution/ignored payloads/role guards/disabled-module zero hydration/cache invalidation/guild isolation/decoupling. Updated `tests/test_phase22_self_roles.py` for the expanded command set and admin-only `/reactionrole` help.
 - Full suite: **982 passed, 463 warnings, 88 subtests passed**.
 
-### Phase 26+ — Queued roadmap (not started)
+---
 
-- **Verification** — queued for Phase 26+.
-- **Study/Voice Milestones** — queued for Phase 26+.
-- **Boost/Invite Roles** — queued for Phase 26+.
+## 20.4 Phase 26 — Manual Approval / Form Verification (implemented locally)
+
+**Status 2027-01-01**: code and offline tests in place; full suite passing (1011 passed, 614 warnings, 88 subtests passed). Live verification on PAWS pending.
+
+- Option A: extends `cogs/applications.py` and the existing Applications tables. No new cog, no `/verify` namespace, no `bot.py` / `i_GENTIC.py` edits, module ID and presets unchanged, `PRESET_VERSION = 1`, Applications command count unchanged at 16.
+- `db.py`: appended `verification_mode INTEGER NOT NULL DEFAULT 0` and `account_age_warning_days INTEGER NOT NULL DEFAULT 0` to `application_forms` in fresh `CREATE TABLE` and idempotent `PRAGMA table_info` + `ALTER TABLE ... ADD COLUMN` migration in `_init_db_sync()`. Updated `ApplicationForm`, `_APPLICATION_FORM_SELECT`, row mapping, `create_application_form`, and `update_application_form` with safe defaults (existing forms stay standard). Validates `account_age_warning_days >= 0` and rejects equal non-null `accept_role_id` / `remove_role_id`; `create_submission_with_answers()` enforces guild-wide duplicate pending/hold blocking across all verification-mode forms inside a transaction; `get_active_verification_submission()` added.
+- Commands: `/application form create` and `/application form config` gained ASCII-described `verification` (`bool = False` on create, `Optional[bool] = None` on config) and `account_age_warning_days` (`Range[int, 0, 3650]`, default 0). Verification create defaults when omitted: button `Verify`, panel copy `Complete this form so staff can verify your account.`, cooldown `24` hours; explicit values override, and `cooldown_hours` / `button_label` are `Optional[...] = None` on create to detect omission. Success message includes a brief manual channel-permission setup hint (`View Channel` / `Manage Roles` for verified and unverified roles).
+- Validation: `create` and `config` evaluate the merged resulting state and require `accept_role_id` when verification mode is enabled (reject clearing it while enabled). Rejects `@everyone`, managed/integration roles, missing `guild.me`, missing bot Manage Roles, roles at/above bot top role, and `accept_role_id == remove_role_id`. Invoker hierarchy is checked at config-time and approval-time; only `Administrator` or `guild.owner_id` bypasses (Manage Server alone does not). Join-time `@Unverified` assignment remains exclusively in `cogs/autoroles.py` (no join listener or cross-cog call); create/config read Autoroles DB state and warn if no `remove_role_id` is configured or it does not appear assigned by Autoroles.
+- Approval: before the conditional DB claim (`UPDATE ... WHERE status IN ('pending','hold')`), reviewer permission/hierarchy and live bot/role safety are validated so temporary errors leave the submission `pending`. Verification forms reject applicants who already hold the verified role. Member left: records the decision and reports that no roles were changed. Already verified: skips adding it and proceeds to removing the unverified role if held. Grant `accept_role_id` first; if granting fails or the role is missing/unsafe, `remove_role_id` is not removed and the failure is reported clearly. Only after the verified role is held/granted is `remove_role_id` removed if held; removal failure or missing/unsafe role reports the partial outcome without crashing. Audit reason is `Verification approved (#{submission_id})` for verification forms; standard forms keep the existing reason.
+- Review card & mod-log: initial and refreshed review cards render `Account Created: <t:...:R>` (applicant resolved during refresh; gracefully omitted if unfetchable). When `account_age_warning_days > 0` and the account was younger than that threshold at `submission.created_at` (not `now`), shows the non-blocking `Young account (< N days at submission)` badge; `min_account_days` remains the separate hard block. Best-effort verification embed posts to the existing `/mod logchannel` destination when `community.moderation` is enabled; failures never block or roll back decisions.
+- Registry: `module_registry.py` description/tagline/help wording updated only; command lists, presets, and `PRESET_VERSION = 1` unchanged. All-enabled `/help` verified within 3 embeds / 3,600 characters.
+- Tests: `tests/test_phase26_verification.py` (29 tests) covers schema/dataclass fields, double-init legacy DB migration, DB validation/merged updates, guild isolation, transactional duplicate guard and double-click race, registry/tree/presets/no `/verify` namespace/help budget, command parameters and defaults, verification create defaults/overrides, role/hierarchy/Autoroles guards, merged-state config + panel refresh, `account_age_warning_days` validation, eligibility across verification forms, warning vs hard age block, submission-time age badge, initial/refresh applicant resolution, approval grant-then-remove + audit reason, already-verified, pre-claim bot/role safety leaving submission pending, owner/Administrator-only hierarchy bypass, grant/removal/missing-role failure paths, member-left, standard-form reason preservation, best-effort mod-log failure, review button flow, and persistent panel/review views across restart. Updated `tests/test_phase19_applications.py` (4-line schema/dataclass expectation update only).
+- Full suite: **1011 passed, 614 warnings, 88 subtests passed**.
+
+### Phase 27+ — Queued roadmap (not started)
+
+- **1-click button auto-verify** — queued for Phase 27+.
+- **Math/code challenges** — queued for Phase 27+.
+- **Image captcha** — queued for Phase 27+.
+- **Email/domain OTP** — queued for Phase 27+.
+- **Auto-kick timers** — queued for Phase 27+.
+- **Study/Voice Milestones** — queued for Phase 27+.
+- **Boost/Invite Roles** — queued for Phase 27+.
 
 ---
 

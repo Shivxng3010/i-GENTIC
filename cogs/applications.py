@@ -40,6 +40,13 @@ CHOICE_MIN_OPTIONS = db.APPLICATION_CHOICE_MIN_OPTIONS
 CHOICE_MAX_OPTIONS = db.APPLICATION_CHOICE_MAX_OPTIONS
 MIN_ACCOUNT_DAYS_MAX = 3650
 COOLDOWN_HOURS_MAX = 8760
+VERIFICATION_BUTTON_LABEL = "Verify"
+VERIFICATION_PANEL_DESCRIPTION = (
+    "Complete this form so staff can verify your account."
+)
+VERIFICATION_DEFAULT_COOLDOWN_HOURS = 24
+AUTOROLES_MODULE_ID = "community.auto_roles"
+MODERATION_MODULE_ID = "community.moderation"
 DIRECT_MODAL_MAX_QUESTIONS = 5
 DIRECT_MODAL_PROMPT_MAX_LENGTH = 45
 MODAL_TITLE_MAX_LENGTH = 45
@@ -203,6 +210,234 @@ def _get_guild_role(guild, role_id):
         for role in roles:
             if getattr(role, "id", None) == role_id:
                 return role
+
+    return None
+
+
+def _role_is_default(guild, role):
+    checker = getattr(role, "is_default", None)
+
+    if callable(checker):
+        try:
+            return bool(checker())
+        except Exception:
+            pass
+
+    role_id = getattr(role, "id", None)
+    guild_id = getattr(guild, "id", None)
+    return role_id is not None and role_id == guild_id
+
+
+def _bot_role_safety_error(guild, role, label="role"):
+    if guild is None or role is None:
+        return f"The {label} role no longer exists."
+
+    me = getattr(guild, "me", None)
+
+    if me is None:
+        return (
+            f"I could not resolve my server member, so I cannot manage the "
+            f"{label} role."
+        )
+
+    permissions = getattr(me, "guild_permissions", None)
+
+    if not getattr(permissions, "manage_roles", False):
+        return f"I need **Manage Roles** to manage the {label} role."
+
+    if _role_is_default(guild, role):
+        return f"The {label} role cannot be @everyone."
+
+    if getattr(role, "managed", False):
+        return (
+            f"The {label} role is managed by an integration and cannot be "
+            "assigned or removed."
+        )
+
+    top_role = getattr(me, "top_role", None)
+
+    if top_role is None:
+        return f"I could not resolve my top role to manage the {label} role."
+
+    if int(getattr(role, "position", 0) or 0) >= int(
+        getattr(top_role, "position", 0) or 0
+    ):
+        return f"The {label} role must be below my top role."
+
+    return None
+
+
+def _invoker_role_hierarchy_error(guild, user, role, label="role"):
+    if guild is None or role is None or user is None:
+        return None
+
+    if _has_permission(user, "administrator") or getattr(
+        user, "id", None
+    ) == getattr(guild, "owner_id", None):
+        return None
+
+    top_role = getattr(user, "top_role", None)
+
+    if top_role is None:
+        return f"I could not verify your top role against the {label} role."
+
+    if int(getattr(role, "position", 0) or 0) >= int(
+        getattr(top_role, "position", 0) or 0
+    ):
+        return f"The {label} role must be below your top role."
+
+    return None
+
+
+def _verification_role_config_error(guild, user, accept_role, remove_role):
+    if accept_role is None:
+        return "Verification mode requires a verified (accept) role."
+
+    if remove_role is not None and getattr(
+        accept_role, "id", None
+    ) == getattr(remove_role, "id", None):
+        return "The verified role and unverified role must be different."
+
+    for label, role in (("verified", accept_role), ("unverified", remove_role)):
+        if role is None:
+            continue
+
+        problem = _bot_role_safety_error(guild, role, label)
+
+        if problem is not None:
+            return problem
+
+        problem = _invoker_role_hierarchy_error(guild, user, role, label)
+
+        if problem is not None:
+            return problem
+
+    return None
+
+
+async def _verification_autorole_warning(guild, remove_role_id):
+    if remove_role_id is None:
+        return (
+            "No unverified role is configured; approved members will only "
+            "gain the verified role."
+        )
+
+    role = _get_guild_role(guild, remove_role_id)
+    role_label = getattr(role, "mention", f"<@&{remove_role_id}>")
+
+    try:
+        module_enabled = modules_runtime.is_module_enabled(
+            guild.id, AUTOROLES_MODULE_ID
+        )
+        enabled = await asyncio.to_thread(db.is_auto_roles_enabled, guild.id)
+        entries = await asyncio.to_thread(db.get_auto_roles, guild.id, "human")
+    except Exception:
+        logger.exception(
+            "Could not read auto-role configuration for guild %s", guild.id
+        )
+        return (
+            f"Could not verify Autoroles configuration for {role_label}; "
+            "check `/autorole list`."
+        )
+
+    role_ids = {int(entry.role_id) for entry in entries}
+
+    if not module_enabled or not enabled or int(remove_role_id) not in role_ids:
+        return (
+            f"{role_label} is not assigned by Autoroles; configure "
+            "`/autorole add` and `/autorole toggle` so new members receive it."
+        )
+
+    return None
+
+
+def _verification_setup_hint(guild, accept_role_id, remove_role_id):
+    accept_role = _get_guild_role(guild, accept_role_id)
+    verified_label = getattr(accept_role, "mention", "the verified role")
+    remove_role = (
+        _get_guild_role(guild, remove_role_id) if remove_role_id else None
+    )
+    unverified_label = (
+        getattr(remove_role, "mention", "@Unverified")
+        if remove_role is not None
+        else "@Unverified"
+    )
+    return (
+        "Channel setup: deny View Channel for @everyone and "
+        f"{unverified_label} on gated channels, allow {verified_label}, and "
+        "keep the panel channel visible to unverified members."
+    )
+
+
+async def _fetch_fresh_guild_member(guild, user_id):
+    if guild is None or user_id is None:
+        return None
+
+    fetcher = getattr(guild, "fetch_member", None)
+
+    if callable(fetcher):
+        try:
+            return await fetcher(user_id)
+        except discord.NotFound:
+            return None
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    getter = getattr(guild, "get_member", None)
+
+    if callable(getter):
+        return getter(user_id)
+
+    return None
+
+
+async def _fetch_fresh_guild_role(guild, role_id):
+    if guild is None or role_id is None:
+        return None
+
+    fetcher = getattr(guild, "fetch_role", None)
+
+    if callable(fetcher):
+        try:
+            return await fetcher(role_id)
+        except discord.NotFound:
+            return None
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    return _get_guild_role(guild, role_id)
+
+
+async def _resolve_review_applicant(guild, bot, user_id):
+    try:
+        member = await _fetch_guild_member(guild, user_id)
+    except Exception:
+        member = None
+
+    if member is not None:
+        return member
+
+    if bot is None:
+        return None
+
+    getter = getattr(bot, "get_user", None)
+
+    if callable(getter):
+        try:
+            user = getter(user_id)
+        except Exception:
+            user = None
+
+        if user is not None:
+            return user
+
+    fetcher = getattr(bot, "fetch_user", None)
+
+    if callable(fetcher):
+        try:
+            return await fetcher(user_id)
+        except Exception:
+            return None
 
     return None
 
@@ -460,9 +695,14 @@ def _paginated_text_embed_pages(
 
 
 def _application_panel_embed(form):
+    default_description = (
+        VERIFICATION_PANEL_DESCRIPTION
+        if getattr(form, "verification_mode", False)
+        else "Click the button below to start your application."
+    )
     description = (
         str(getattr(form, "description", None) or "").strip()
-        or "Click the button below to start your application."
+        or default_description
     )
     embed = discord.Embed(
         title=str(form.title)[:256],
@@ -612,6 +852,38 @@ async def _check_application_eligibility(guild, user, form_id, *, now=None):
                 (),
                 f"❌ You need the **{role_name}** role to apply for "
                 f"**{form.title}**.",
+            )
+
+    if getattr(form, "verification_mode", False):
+        if not form.accept_role_id:
+            return (
+                form,
+                (),
+                "❌ This verification form is missing a verified role. Ask an "
+                "admin to update the form configuration.",
+            )
+
+        if _user_has_role(guild, user, form.accept_role_id):
+            role = _get_guild_role(guild, form.accept_role_id)
+            role_name = getattr(role, "name", "verified")
+            return (
+                form,
+                (),
+                f"❌ You already have the **{role_name}** role. Verification "
+                "is not needed.",
+            )
+
+        active_verification = await asyncio.to_thread(
+            db.get_active_verification_submission, guild.id, user.id
+        )
+
+        if active_verification is not None:
+            return (
+                form,
+                (),
+                "❌ You already have an active verification submission "
+                f"(**#{active_verification.submission_id}**, status: "
+                f"**{active_verification.status}**).",
             )
 
     now_utc = _as_utc(now) or datetime.datetime.now(datetime.timezone.utc)
@@ -1847,6 +2119,23 @@ def _build_review_embed(submission, form, answers, *, applicant=None):
                 f"**Account Created:** <t:{int(acct_created.timestamp())}:R>"
             )
 
+        warning_days = (
+            int(getattr(form, "account_age_warning_days", 0) or 0)
+            if form is not None
+            else 0
+        )
+
+        if (
+            warning_days > 0
+            and acct_created is not None
+            and created_at is not None
+            and created_at - acct_created
+            < datetime.timedelta(days=warning_days)
+        ):
+            header_lines.append(
+                f"**Young account (< {warning_days} days at submission)**"
+            )
+
     decision_lines = []
 
     if submission.reviewer_id:
@@ -2033,9 +2322,257 @@ async def _fetch_guild_member(guild, user_id):
     return None
 
 
+async def _preflight_verification_approval(guild, submission, form, reviewer):
+    accept_role = (
+        await _fetch_fresh_guild_role(guild, form.accept_role_id)
+        if getattr(form, "accept_role_id", None)
+        else None
+    )
+    remove_role = (
+        await _fetch_fresh_guild_role(guild, form.remove_role_id)
+        if getattr(form, "remove_role_id", None)
+        else None
+    )
+
+    for label, role in (
+        ("verified", accept_role),
+        ("unverified", remove_role),
+    ):
+        if role is None:
+            continue
+
+        problem = _invoker_role_hierarchy_error(guild, reviewer, role, label)
+
+        if problem is not None:
+            return problem, None
+
+    member = await _fetch_fresh_guild_member(guild, submission.applicant_id)
+
+    if member is None:
+        return None, {
+            "member": None,
+            "accept_role": accept_role,
+            "remove_role": remove_role,
+        }
+
+    if accept_role is None:
+        return (
+            "The verified role no longer exists. Update the form with "
+            "`/application form config`.",
+            None,
+        )
+
+    if not _user_has_role(guild, member, form.accept_role_id):
+        problem = _bot_role_safety_error(guild, accept_role, "verified")
+
+        if problem is not None:
+            return problem, None
+
+    return None, {
+        "member": member,
+        "accept_role": accept_role,
+        "remove_role": remove_role,
+    }
+
+
+async def _apply_verification_roles(
+    guild, submission, form, *, preflight=None
+):
+    if form is None:
+        return ["Form was deleted; no roles were changed."]
+
+    if preflight is None:
+        member = await _fetch_fresh_guild_member(
+            guild, submission.applicant_id
+        )
+        accept_role = (
+            await _fetch_fresh_guild_role(guild, form.accept_role_id)
+            if getattr(form, "accept_role_id", None)
+            else None
+        )
+        remove_role = (
+            await _fetch_fresh_guild_role(guild, form.remove_role_id)
+            if getattr(form, "remove_role_id", None)
+            else None
+        )
+    else:
+        member = preflight.get("member")
+        accept_role = preflight.get("accept_role")
+        remove_role = preflight.get("remove_role")
+
+    if member is None:
+        return [
+            "Applicant is no longer in the server; no roles were changed."
+        ]
+
+    if accept_role is None or not getattr(form, "accept_role_id", None):
+        return [
+            "Verified role no longer exists; the unverified role was not "
+            "removed."
+        ]
+
+    audit_reason = f"Verification approved (#{submission.submission_id})"
+    accept_name = getattr(accept_role, "name", "verified role")
+    notes = []
+
+    if _user_has_role(guild, member, form.accept_role_id):
+        notes.append(f"Applicant already had **{accept_name}**.")
+    else:
+        problem = _bot_role_safety_error(guild, accept_role, "verified")
+
+        if problem is not None:
+            notes.append(
+                f"Could not grant **{accept_name}**: {problem} The "
+                "unverified role was not removed."
+            )
+            return notes
+
+        try:
+            await member.add_roles(accept_role, reason=audit_reason)
+        except Exception as error:
+            logger.warning(
+                "Could not grant verification role for submission %s: %s",
+                submission.submission_id,
+                type(error).__name__,
+            )
+            notes.append(
+                f"Could not grant **{accept_name}** (check bot "
+                "permissions/role hierarchy). The unverified role was not "
+                "removed."
+            )
+            return notes
+
+        notes.append(f"Granted **{accept_name}**.")
+
+    remove_role_id = getattr(form, "remove_role_id", None)
+
+    if remove_role_id and remove_role_id != form.accept_role_id:
+        remove_name = getattr(remove_role, "name", "unverified role")
+
+        if remove_role is None:
+            notes.append(
+                f"Granted **{accept_name}**, but the unverified role no "
+                "longer exists, so it was not removed."
+            )
+            return notes
+
+        if not _user_has_role(guild, member, remove_role_id):
+            return notes
+
+        problem = _bot_role_safety_error(guild, remove_role, "unverified")
+
+        if problem is not None:
+            notes.append(
+                f"Granted **{accept_name}**, but could not remove "
+                f"**{remove_name}**: {problem}"
+            )
+            return notes
+
+        try:
+            await member.remove_roles(remove_role, reason=audit_reason)
+        except Exception as error:
+            logger.warning(
+                "Could not remove unverified role for submission %s: %s",
+                submission.submission_id,
+                type(error).__name__,
+            )
+            notes.append(
+                f"Granted **{accept_name}**, but could not remove "
+                f"**{remove_name}** (check bot permissions/role hierarchy)."
+            )
+            return notes
+
+        notes.append(f"Removed **{remove_name}**.")
+
+    return notes
+
+
+async def _send_verification_mod_log(
+    guild, bot, submission, form, reviewer, notes, *, reason=None
+):
+    try:
+        if guild is None or not modules_runtime.is_module_enabled(
+            guild.id, MODERATION_MODULE_ID
+        ):
+            return False
+
+        settings = await asyncio.to_thread(db.get_mod_settings, guild.id)
+        channel_id = getattr(settings, "mod_log_channel_id", None)
+
+        if not channel_id:
+            return False
+
+        channel = _get_guild_channel(guild, channel_id)
+
+        if channel is None and bot is not None:
+            getter = getattr(bot, "get_channel", None)
+
+            if callable(getter):
+                channel = getter(channel_id)
+
+        if channel is None or not callable(getattr(channel, "send", None)):
+            return False
+
+        embed = discord.Embed(
+            title="Verification approved",
+            color=discord.Color.green(),
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.add_field(
+            name="Applicant",
+            value=(
+                f"<@{submission.applicant_id}> "
+                f"(`{submission.applicant_id}`)"
+            ),
+            inline=False,
+        )
+        form_name = getattr(form, "title", None) or (
+            f"Form #{submission.form_id}"
+        )
+        embed.add_field(
+            name="Form",
+            value=f"{form_name} (#{submission.submission_id})"[:1024],
+            inline=False,
+        )
+
+        if reviewer is not None:
+            embed.add_field(
+                name="Reviewer",
+                value=f"<@{getattr(reviewer, 'id', 'unknown')}>",
+                inline=False,
+            )
+
+        if notes:
+            embed.add_field(
+                name="Role changes",
+                value="\n".join(f"• {note}" for note in notes)[:1024],
+                inline=False,
+            )
+
+        if reason:
+            embed.add_field(
+                name="Reason", value=str(reason)[:1024], inline=False
+            )
+
+        await channel.send(
+            embed=embed, allowed_mentions=discord.AllowedMentions.none()
+        )
+        return True
+    except Exception as error:
+        logger.warning(
+            "Could not write verification mod log for guild %s: %s",
+            getattr(guild, "id", None),
+            type(error).__name__,
+        )
+        return False
+
+
 async def _apply_accept_roles(guild, submission, form, *, reviewer_id=None):
     if form is None:
         return ["Form was deleted; no roles were changed."]
+
+    if getattr(form, "verification_mode", False):
+        return await _apply_verification_roles(guild, submission, form)
 
     if not form.accept_role_id and not form.remove_role_id:
         return []
@@ -2262,7 +2799,12 @@ async def _refresh_application_review_message(guild, bot, submission_id):
     answers = await asyncio.to_thread(
         db.list_submission_answers, submission.submission_id
     )
-    embed = _build_review_embed(submission, form, answers)
+    applicant = await _resolve_review_applicant(
+        guild, bot, submission.applicant_id
+    )
+    embed = _build_review_embed(
+        submission, form, answers, applicant=applicant
+    )
     view = _build_review_view(submission, bot=bot)
 
     try:
@@ -2421,6 +2963,28 @@ async def _process_review_decision(
         )
         return
 
+    is_verification_approval = (
+        new_status == "accepted"
+        and form is not None
+        and bool(getattr(form, "verification_mode", False))
+    )
+    verification_preflight = None
+
+    if is_verification_approval:
+        problem, verification_preflight = (
+            await _preflight_verification_approval(
+                guild, submission, form, interaction.user
+            )
+        )
+
+        if problem is not None:
+            await _reply(
+                interaction,
+                f"❌ Cannot approve verification submission "
+                f"**#{submission.submission_id}**: {problem}",
+            )
+            return
+
     if not interaction.response.is_done():
         await interaction.response.defer(ephemeral=True)
 
@@ -2457,9 +3021,17 @@ async def _process_review_decision(
     role_notes = []
 
     if new_status == "accepted":
-        role_notes = await _apply_accept_roles(
-            guild, updated, form, reviewer_id=interaction.user.id
-        )
+        if is_verification_approval:
+            role_notes = await _apply_verification_roles(
+                guild,
+                updated,
+                form,
+                preflight=verification_preflight,
+            )
+        else:
+            role_notes = await _apply_accept_roles(
+                guild, updated, form, reviewer_id=interaction.user.id
+            )
 
     dm_sent = await _dm_applicant_decision(
         bot, guild, updated, form, new_status, reason=cleaned_reason
@@ -2467,6 +3039,18 @@ async def _process_review_decision(
     refreshed = await _refresh_application_review_message(
         guild, bot, submission.submission_id
     )
+
+    if is_verification_approval:
+        await _send_verification_mod_log(
+            guild,
+            bot,
+            updated,
+            form,
+            interaction.user,
+            role_notes,
+            reason=cleaned_reason,
+        )
+
     status_label, _ = _status_display(new_status)
     lines = [
         f"✅ Submission **#{submission.submission_id}** marked "
@@ -4098,8 +4682,10 @@ class ApplicationsCog(commands.Cog):
         required_role="Optional role required before a member can apply.",
         min_account_days="Minimum account age in days required to apply.",
         cooldown_hours="Hours a member must wait between submissions.",
-        button_label="Label for the panel Apply button.",
-        button_emoji="Optional Unicode or custom emoji for the Apply button.",
+        button_label="Label for the panel Apply or Verify button.",
+        button_emoji="Optional Unicode or custom emoji for the panel button.",
+        verification="Enable manual verification mode with verified and unverified roles.",
+        account_age_warning_days="Days under which accounts get a non-blocking review warning.",
     )
     async def form_create(
         self,
@@ -4113,9 +4699,11 @@ class ApplicationsCog(commands.Cog):
         remove_role: Optional[discord.Role] = None,
         required_role: Optional[discord.Role] = None,
         min_account_days: app_commands.Range[int, 0, 3650] = 0,
-        cooldown_hours: app_commands.Range[int, 0, 8760] = 0,
-        button_label: str = DEFAULT_BUTTON_LABEL,
+        cooldown_hours: Optional[app_commands.Range[int, 0, 8760]] = None,
+        button_label: Optional[str] = None,
         button_emoji: Optional[str] = None,
+        verification: bool = False,
+        account_age_warning_days: app_commands.Range[int, 0, 3650] = 0,
     ):
         guild = getattr(interaction, "guild", None)
 
@@ -4149,9 +4737,14 @@ class ApplicationsCog(commands.Cog):
             )
             return
 
-        cleaned_description = (
-            str(description).strip() if description is not None else ""
-        ) or None
+        verification_enabled = bool(verification)
+
+        if description is None and verification_enabled:
+            cleaned_description = VERIFICATION_PANEL_DESCRIPTION
+        else:
+            cleaned_description = (
+                str(description).strip() if description is not None else ""
+            ) or None
 
         if (
             cleaned_description is not None
@@ -4164,8 +4757,13 @@ class ApplicationsCog(commands.Cog):
             )
             return
 
+        default_button_label = (
+            VERIFICATION_BUTTON_LABEL
+            if verification_enabled
+            else DEFAULT_BUTTON_LABEL
+        )
         cleaned_button_label = (
-            str(button_label or "").strip() or DEFAULT_BUTTON_LABEL
+            str(button_label or "").strip() or default_button_label
         )
 
         if len(cleaned_button_label) > BUTTON_LABEL_MAX_LENGTH:
@@ -4216,7 +4814,24 @@ class ApplicationsCog(commands.Cog):
             )
             return
 
-        cooldown = int(cooldown_hours)
+        warning_days = int(account_age_warning_days)
+
+        if warning_days < 0 or warning_days > MIN_ACCOUNT_DAYS_MAX:
+            await _reply(
+                interaction,
+                "❌ Account age warning days must be between 0 and "
+                f"{MIN_ACCOUNT_DAYS_MAX}.",
+            )
+            return
+
+        if cooldown_hours is None:
+            cooldown = (
+                VERIFICATION_DEFAULT_COOLDOWN_HOURS
+                if verification_enabled
+                else 0
+            )
+        else:
+            cooldown = int(cooldown_hours)
 
         if cooldown < 0 or cooldown > COOLDOWN_HOURS_MAX:
             await _reply(
@@ -4238,6 +4853,56 @@ class ApplicationsCog(commands.Cog):
             )
             return
 
+        if (
+            accept_role_id is not None
+            and remove_role_id is not None
+            and accept_role_id == remove_role_id
+        ):
+            await _reply(
+                interaction,
+                "❌ The verified/accept role and unverified/remove role must "
+                "be different.",
+            )
+            return
+
+        autorole_warning = None
+
+        if verification_enabled:
+            accept_role_obj = _get_guild_role(guild, accept_role_id)
+            remove_role_obj = (
+                _get_guild_role(guild, remove_role_id)
+                if remove_role_id is not None
+                else None
+            )
+
+            if accept_role_id is None or accept_role_obj is None:
+                await _reply(
+                    interaction,
+                    "❌ Verification mode requires a verified (accept) role "
+                    "that exists in this server.",
+                )
+                return
+
+            if remove_role_id is not None and remove_role_obj is None:
+                await _reply(
+                    interaction,
+                    "❌ The configured unverified (remove) role no longer "
+                    "exists in this server.",
+                )
+                return
+
+            problem = _verification_role_config_error(
+                guild, interaction.user, accept_role_obj, remove_role_obj
+            )
+
+            if problem is not None:
+                await _reply(interaction, f"❌ {problem}")
+                return
+
+            autorole_warning = await _verification_autorole_warning(
+                guild, remove_role_id
+            )
+
         try:
             form_id = await asyncio.to_thread(
                 db.create_application_form,
@@ -4255,18 +4920,29 @@ class ApplicationsCog(commands.Cog):
                 button_label=cleaned_button_label,
                 button_emoji=cleaned_emoji,
                 created_by=getattr(interaction.user, "id", None),
+                verification_mode=verification_enabled,
+                account_age_warning_days=warning_days,
             )
         except ValueError as error:
             await _reply(interaction, f"❌ Could not create form: {error}.")
             return
 
-        await _reply(
-            interaction,
+        text = (
             f"✅ Application form **{cleaned_title}** (`{cleaned_slug}`) "
             f"created (ID `{form_id}`). Add questions with "
             "`/application question add`, then post it with "
-            "`/application panel`.",
+            "`/application panel`."
         )
+
+        if verification_enabled:
+            if autorole_warning:
+                text += f"\n⚠️ {autorole_warning}"
+
+            text += "\n" + _verification_setup_hint(
+                guild, accept_role_id, remove_role_id
+            )
+
+        await _reply(interaction, text)
 
     @form_group.command(
         name="config",
@@ -4286,8 +4962,10 @@ class ApplicationsCog(commands.Cog):
         required_role="New role required to apply.",
         min_account_days="Minimum account age in days.",
         cooldown_hours="Submission cooldown in hours.",
-        button_label="New label for the panel Apply button.",
-        button_emoji="New Apply button emoji (empty clears it).",
+        button_label="New label for the panel Apply or Verify button.",
+        button_emoji="New panel button emoji (empty clears it).",
+        verification="Enable or disable manual verification mode.",
+        account_age_warning_days="Days under which accounts get a non-blocking review warning.",
     )
     async def form_config(
         self,
@@ -4304,6 +4982,10 @@ class ApplicationsCog(commands.Cog):
         cooldown_hours: Optional[app_commands.Range[int, 0, 8760]] = None,
         button_label: Optional[str] = None,
         button_emoji: Optional[str] = None,
+        verification: Optional[bool] = None,
+        account_age_warning_days: Optional[
+            app_commands.Range[int, 0, 3650]
+        ] = None,
     ):
         guild, form = await self._guild_and_form(interaction, slug)
 
@@ -4421,6 +5103,78 @@ class ApplicationsCog(commands.Cog):
                 )
                 return
 
+        if verification is not None:
+            updates["verification_mode"] = bool(verification)
+
+        if account_age_warning_days is not None:
+            warning_days = int(account_age_warning_days)
+
+            if warning_days < 0 or warning_days > MIN_ACCOUNT_DAYS_MAX:
+                await _reply(
+                    interaction,
+                    "❌ Account age warning days must be between 0 and "
+                    f"{MIN_ACCOUNT_DAYS_MAX}.",
+                )
+                return
+
+            updates["account_age_warning_days"] = warning_days
+
+        effective_verification = bool(
+            updates.get("verification_mode", form.verification_mode)
+        )
+        effective_accept_id = updates.get("accept_role_id", form.accept_role_id)
+        effective_remove_id = updates.get("remove_role_id", form.remove_role_id)
+
+        if (
+            effective_accept_id is not None
+            and effective_remove_id is not None
+            and effective_accept_id == effective_remove_id
+        ):
+            await _reply(
+                interaction,
+                "❌ The verified/accept role and unverified/remove role must "
+                "be different.",
+            )
+            return
+
+        autorole_warning = None
+
+        if effective_verification:
+            accept_role_obj = _get_guild_role(guild, effective_accept_id)
+            remove_role_obj = (
+                _get_guild_role(guild, effective_remove_id)
+                if effective_remove_id is not None
+                else None
+            )
+
+            if effective_accept_id is None or accept_role_obj is None:
+                await _reply(
+                    interaction,
+                    "❌ Verification mode requires a verified (accept) role "
+                    "that exists in this server.",
+                )
+                return
+
+            if effective_remove_id is not None and remove_role_obj is None:
+                await _reply(
+                    interaction,
+                    "❌ The configured unverified (remove) role no longer "
+                    "exists in this server.",
+                )
+                return
+
+            problem = _verification_role_config_error(
+                guild, interaction.user, accept_role_obj, remove_role_obj
+            )
+
+            if problem is not None:
+                await _reply(interaction, f"❌ {problem}")
+                return
+
+            autorole_warning = await _verification_autorole_warning(
+                guild, effective_remove_id
+            )
+
         changed = {
             name: value
             for name, value in updates.items()
@@ -4451,6 +5205,7 @@ class ApplicationsCog(commands.Cog):
             "description",
             "button_label",
             "button_emoji",
+            "verification_mode",
         }
         refreshed = True
 
@@ -4472,6 +5227,14 @@ class ApplicationsCog(commands.Cog):
             text += (
                 " The live panel message could not be refreshed; check my "
                 "permissions or repost it with `/application panel`."
+            )
+
+        if effective_verification:
+            if autorole_warning:
+                text += f"\n⚠️ {autorole_warning}"
+
+            text += "\n" + _verification_setup_hint(
+                guild, effective_accept_id, effective_remove_id
             )
 
         await _reply(interaction, text)
@@ -5645,7 +6408,12 @@ class ApplicationsCog(commands.Cog):
             answers = await asyncio.to_thread(
                 db.list_submission_answers, submission.submission_id
             )
-            embed = _build_review_embed(submission, form, answers)
+            applicant = await _resolve_review_applicant(
+                guild, self.bot, submission.applicant_id
+            )
+            embed = _build_review_embed(
+                submission, form, answers, applicant=applicant
+            )
             view = _build_review_view(submission, bot=self.bot)
             await _reply(interaction, embed=embed, view=view)
             return

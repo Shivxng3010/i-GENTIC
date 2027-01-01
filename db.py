@@ -1523,6 +1523,8 @@ def _init_db_sync():
             created_by INTEGER,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
+            verification_mode INTEGER NOT NULL DEFAULT 0,
+            account_age_warning_days INTEGER NOT NULL DEFAULT 0,
             UNIQUE (guild_id, slug)
         )
     """)
@@ -1530,6 +1532,19 @@ def _init_db_sync():
         "CREATE INDEX IF NOT EXISTS idx_application_forms_guild_slug "
         "ON application_forms(guild_id, slug)"
     )
+
+    cursor.execute("PRAGMA table_info(application_forms)")
+    application_form_columns = {row[1] for row in cursor.fetchall()}
+    if "verification_mode" not in application_form_columns:
+        cursor.execute(
+            "ALTER TABLE application_forms ADD COLUMN "
+            "verification_mode INTEGER NOT NULL DEFAULT 0"
+        )
+    if "account_age_warning_days" not in application_form_columns:
+        cursor.execute(
+            "ALTER TABLE application_forms ADD COLUMN "
+            "account_age_warning_days INTEGER NOT NULL DEFAULT 0"
+        )
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS application_questions (
@@ -4776,6 +4791,8 @@ class ApplicationForm:
     created_by: int = None
     created_at: str = None
     updated_at: str = None
+    verification_mode: bool = False
+    account_age_warning_days: int = 0
 
 
 @dataclass(frozen=True)
@@ -4902,7 +4919,8 @@ _APPLICATION_FORM_SELECT = (
     "SELECT form_id, guild_id, slug, title, description, panel_channel_id, "
     "panel_message_id, review_channel_id, reviewer_role_id, accept_role_id, "
     "remove_role_id, required_role_id, min_account_days, cooldown_hours, "
-    "button_label, button_emoji, is_open, created_by, created_at, updated_at "
+    "button_label, button_emoji, is_open, created_by, created_at, updated_at, "
+    "verification_mode, account_age_warning_days "
     "FROM application_forms"
 )
 
@@ -4929,6 +4947,8 @@ def _application_form_from_row(row):
         created_by=row[17],
         created_at=row[18],
         updated_at=row[19],
+        verification_mode=bool(row[20]),
+        account_age_warning_days=int(row[21] or 0),
     )
 
 
@@ -4948,6 +4968,8 @@ def create_application_form(
     button_label="Apply",
     button_emoji=None,
     created_by=None,
+    verification_mode=False,
+    account_age_warning_days=0,
 ):
     cleaned_slug = application_slug(slug)
 
@@ -4995,6 +5017,19 @@ def create_application_form(
     required_role = _application_int_or_none(
         required_role_id, "required_role_id"
     )
+    verification = 1 if verification_mode else 0
+    warning_days = _application_non_negative_int(
+        account_age_warning_days, "account_age_warning_days"
+    )
+
+    if verification and accept_role is None:
+        raise ValueError("verification mode requires accept_role_id")
+    if (
+        accept_role is not None
+        and remove_role is not None
+        and accept_role == remove_role
+    ):
+        raise ValueError("accept_role_id and remove_role_id must be different")
 
     conn = db_connect()
 
@@ -5015,8 +5050,8 @@ def create_application_form(
             "reviewer_role_id, accept_role_id, remove_role_id, "
             "required_role_id, min_account_days, cooldown_hours, "
             "button_label, button_emoji, is_open, created_by, created_at, "
-            "updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+            "updated_at, verification_mode, account_age_warning_days) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
             (
                 guild_id,
                 cleaned_slug,
@@ -5034,6 +5069,8 @@ def create_application_form(
                 created_by,
                 now,
                 now,
+                verification,
+                warning_days,
             ),
         )
         form_id = int(cursor.lastrowid)
@@ -5114,6 +5151,8 @@ def update_application_form(
     cooldown_hours=_UNSET_APPLICATION,
     button_label=_UNSET_APPLICATION,
     button_emoji=_UNSET_APPLICATION,
+    verification_mode=_UNSET_APPLICATION,
+    account_age_warning_days=_UNSET_APPLICATION,
 ):
     fields = {}
 
@@ -5171,16 +5210,42 @@ def update_application_form(
             else None
         )
 
+    if verification_mode is not _UNSET_APPLICATION:
+        fields["verification_mode"] = 1 if verification_mode else 0
+
+    if account_age_warning_days is not _UNSET_APPLICATION:
+        fields["account_age_warning_days"] = _application_non_negative_int(
+            account_age_warning_days, "account_age_warning_days"
+        )
+
     conn = db_connect()
 
     try:
         existing = conn.execute(
-            "SELECT form_id FROM application_forms WHERE form_id = ?",
+            "SELECT form_id, accept_role_id, remove_role_id, verification_mode "
+            "FROM application_forms WHERE form_id = ?",
             (form_id,),
         ).fetchone()
 
         if existing is None:
             return False
+
+        effective_accept = fields.get("accept_role_id", existing[1])
+        effective_remove = fields.get("remove_role_id", existing[2])
+        effective_verification = fields.get(
+            "verification_mode", int(existing[3] or 0)
+        )
+
+        if effective_verification and effective_accept is None:
+            raise ValueError("verification mode requires accept_role_id")
+        if (
+            effective_accept is not None
+            and effective_remove is not None
+            and effective_accept == effective_remove
+        ):
+            raise ValueError(
+                "accept_role_id and remove_role_id must be different"
+            )
 
         if not fields:
             return True
@@ -5688,12 +5753,30 @@ def create_submission_with_answers(form_id, guild_id, applicant_id, answers):
     try:
         conn.execute("BEGIN IMMEDIATE")
         form = conn.execute(
-            "SELECT guild_id FROM application_forms WHERE form_id = ?",
+            "SELECT guild_id, verification_mode FROM application_forms "
+            "WHERE form_id = ?",
             (form_id,),
         ).fetchone()
 
         if form is None or form[0] != guild_id:
             raise ValueError("form not found")
+
+        if form[1]:
+            active = conn.execute(
+                "SELECT s.submission_id FROM application_submissions s "
+                "JOIN application_forms f ON f.form_id = s.form_id "
+                "AND f.guild_id = s.guild_id "
+                "WHERE s.guild_id = ? AND s.applicant_id = ? "
+                "AND s.status IN ('pending', 'hold') "
+                "AND f.verification_mode = 1 LIMIT 1",
+                (guild_id, applicant_id),
+            ).fetchone()
+
+            if active is not None:
+                raise ValueError(
+                    "you already have an active verification submission "
+                    f"(#{int(active[0])})"
+                )
 
         cursor = conn.execute(
             "INSERT INTO application_submissions "
@@ -5759,6 +5842,24 @@ def get_active_submission(guild_id, form_id, applicant_id):
         "form_id = ? AND applicant_id = ? AND status IN ('pending', 'hold') "
         "ORDER BY submission_id DESC LIMIT 1",
         (guild_id, form_id, applicant_id),
+    ).fetchone()
+    conn.close()
+    return _application_submission_from_row(row) if row is not None else None
+
+
+def get_active_verification_submission(guild_id, applicant_id):
+    """Latest pending or hold submission on any verification-mode form."""
+    conn = db_connect()
+    row = conn.execute(
+        "SELECT s.submission_id, s.form_id, s.guild_id, s.applicant_id, "
+        "s.status, s.review_channel_id, s.review_message_id, s.reviewer_id, "
+        "s.review_reason, s.interview_ticket_id, s.created_at, s.reviewed_at "
+        "FROM application_submissions s JOIN application_forms f "
+        "ON f.form_id = s.form_id AND f.guild_id = s.guild_id "
+        "WHERE s.guild_id = ? AND s.applicant_id = ? "
+        "AND s.status IN ('pending', 'hold') AND f.verification_mode = 1 "
+        "ORDER BY s.submission_id DESC LIMIT 1",
+        (guild_id, applicant_id),
     ).fetchone()
     conn.close()
     return _application_submission_from_row(row) if row is not None else None

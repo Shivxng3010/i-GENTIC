@@ -140,6 +140,26 @@ class VoiceCog(commands.Cog):
         self.bot = bot
         bind_group_commands(study_group, self)
 
+    async def _record_study_session(
+        self,
+        member: discord.Member,
+        elapsed: float,
+    ):
+        guild = getattr(member, "guild", None)
+        guild_id = guild.id if guild is not None else None
+        await save_study_session(member.id, elapsed, guild_id)
+
+        if guild is not None:
+            study_cog = self.bot.get_cog("StudyCog")
+            if study_cog is not None:
+                try:
+                    await study_cog.evaluate_study_milestones(member)
+                except Exception:
+                    logger.exception(
+                        f"Milestone check failed after session save for "
+                        f"guild={guild.id} user={member.id}"
+                    )
+
     # --- PER-GUILD FRIEND PINGS ---
     async def friend_add(self, ctx, user: discord.Member):
         if ctx.guild is None:
@@ -827,9 +847,7 @@ class VoiceCog(commands.Cog):
 
         if elapsed > 0:
             if elapsed >= PRESENCE_MIN_SECONDS:
-                await save_study_session(
-                    user_id, elapsed, member.guild.id
-                )
+                await self._record_study_session(member, elapsed)
 
                 try:
                     await self.send_member_notice(
@@ -895,7 +913,7 @@ class VoiceCog(commands.Cog):
             return
 
         if elapsed >= CAMERA_MIN_SECONDS:
-            await save_study_session(member.id, elapsed, member.guild.id)
+            await self._record_study_session(member, elapsed)
 
             try:
                 await self.send_member_notice(
@@ -1105,9 +1123,7 @@ class VoiceCog(commands.Cog):
 
                     if elapsed > 0:
                         if elapsed >= CAMERA_MIN_SECONDS:
-                            await save_study_session(
-                                user_id, elapsed, member.guild.id
-                            )
+                            await self._record_study_session(member, elapsed)
                             await self.send_member_notice(
                                 member,
                                 f"✅ **Session Saved (VC Left)!** You studied "

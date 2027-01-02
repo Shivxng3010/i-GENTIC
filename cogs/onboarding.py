@@ -3,8 +3,11 @@
 import discord
 from discord.ext import commands
 
+import interaction_checks
 import modules_runtime
 import onboarding_threads
+
+ONBOARDING_CHECK_KEY = "onboarding.readonly_announce_threads"
 
 
 class OnboardingCog(commands.Cog):
@@ -12,10 +15,19 @@ class OnboardingCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        tree = getattr(bot, "tree", None)
+        interaction_checks.register_interaction_check(
+            bot,
+            ONBOARDING_CHECK_KEY,
+            self.interaction_check,
+            priority=10,
+        )
 
-        if tree is not None:
-            tree.interaction_check = self.interaction_check
+    def cog_unload(self):
+        interaction_checks.unregister_interaction_check(
+            self.bot,
+            ONBOARDING_CHECK_KEY,
+            self.interaction_check,
+        )
 
     async def interaction_check(
         self, interaction: discord.Interaction

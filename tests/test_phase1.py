@@ -392,7 +392,7 @@ class TestSurface(unittest.TestCase):
         study = tree.get_command("study")
         self.assertEqual(
             {child.name for child in study.commands},
-            {"stats", "leaderboard", "plan", "friend"},
+            {"stats", "leaderboard", "plan", "friend", "milestones"},
         )
 
         friend = study.get_command("friend")
@@ -400,6 +400,13 @@ class TestSurface(unittest.TestCase):
         self.assertEqual(
             {child.name for child in friend.commands},
             {"add", "remove", "list", "message"},
+        )
+
+        milestones = study.get_command("milestones")
+        self.assertIsNotNone(milestones)
+        self.assertEqual(
+            {child.name for child in milestones.commands},
+            {"list", "add", "remove", "config"},
         )
 
         for legacy in (

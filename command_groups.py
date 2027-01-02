@@ -19,6 +19,12 @@ study_friend_group = app_commands.Group(
     parent=study_group,
 )
 
+study_milestones_group = app_commands.Group(
+    name="milestones",
+    description="View and configure verified study hour role milestones.",
+    parent=study_group,
+)
+
 
 def bind_group_commands(group, cog):
     """Bind the leaves of a shared group that are defined on ``cog``.

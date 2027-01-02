@@ -616,6 +616,10 @@ class TestSharedCommandGroupBindings(unittest.TestCase):
         owners = {
             "study stats": "StudyCog",
             "study leaderboard": "StudyCog",
+            "study milestones list": "StudyCog",
+            "study milestones add": "StudyCog",
+            "study milestones remove": "StudyCog",
+            "study milestones config": "StudyCog",
             "study plan": "PlannerCog",
             "study friend add": "VoiceCog",
             "study friend remove": "VoiceCog",

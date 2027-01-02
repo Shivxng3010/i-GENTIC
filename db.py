@@ -5,6 +5,7 @@ import datetime
 import json
 import re
 import sqlite3
+import time
 from dataclasses import dataclass, field
 
 import config as _config
@@ -1656,6 +1657,93 @@ def _init_db_sync():
         "CREATE INDEX IF NOT EXISTS idx_verification_autokick_warn "
         "ON verification_autokick_timers(warned_at, warn_at)"
     )
+
+    # --- STUDY MILESTONES ---
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_study_sessions_user_guild "
+        "ON study_sessions(user_id, guild_id)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_study_milestones (
+            guild_id INTEGER NOT NULL,
+            hours INTEGER NOT NULL CHECK (hours BETWEEN 1 AND 10000),
+            role_id INTEGER NOT NULL CHECK (role_id > 0),
+            basis TEXT NOT NULL DEFAULT 'server'
+                CHECK (basis IN (
+                    'today', 'past_7_days', 'past_30_days',
+                    'total_lifetime', 'server'
+                )),
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, hours, role_id)
+        )
+    """)
+
+    # Existing milestone rows keep their historical server-study behaviour.
+    cursor.execute("PRAGMA table_info(guild_study_milestones)")
+    milestone_columns = {row[1] for row in cursor.fetchall()}
+    if "basis" not in milestone_columns:
+        cursor.execute(
+            "ALTER TABLE guild_study_milestones ADD COLUMN basis TEXT NOT NULL "
+            "DEFAULT 'server' CHECK (basis IN ("
+            "'today', 'past_7_days', 'past_30_days', "
+            "'total_lifetime', 'server'))"
+        )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_study_milestone_cycles (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            basis TEXT NOT NULL CHECK (basis IN (
+                'today', 'past_7_days', 'past_30_days'
+            )),
+            assigned_at REAL NOT NULL,
+            next_change_at REAL NOT NULL,
+            PRIMARY KEY (guild_id, user_id, basis)
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_guild_study_milestone_cycles_due "
+        "ON guild_study_milestone_cycles(next_change_at)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_study_milestone_role_state (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            hours INTEGER NOT NULL CHECK (hours BETWEEN 1 AND 10000),
+            role_id INTEGER NOT NULL CHECK (role_id > 0),
+            basis TEXT NOT NULL CHECK (basis IN (
+                'today', 'past_7_days', 'past_30_days'
+            )),
+            PRIMARY KEY (guild_id, user_id, hours, role_id)
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_guild_study_milestone_role_state_basis "
+        "ON guild_study_milestone_role_state(guild_id, user_id, basis)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_study_milestone_settings (
+            guild_id INTEGER PRIMARY KEY,
+            announce_channel_id INTEGER,
+            announce_enabled INTEGER NOT NULL DEFAULT 1,
+            stack_roles INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_study_milestone_awards (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            hours INTEGER NOT NULL CHECK (hours BETWEEN 1 AND 10000),
+            role_id INTEGER NOT NULL CHECK (role_id > 0),
+            awarded_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, user_id, hours, role_id)
+        )
+    """)
 
     # --- COMMUNITY WELCOME ---
     cursor.execute("""
@@ -8598,3 +8686,731 @@ def list_reaction_roles_for_guild(guild_id):
         conn.close()
 
     return [_reaction_role_from_row(row) for row in rows]
+
+
+# --- STUDY MILESTONES ---
+STUDY_MILESTONE_MIN_HOURS = 1
+STUDY_MILESTONE_MAX_HOURS = 10000
+STUDY_MILESTONE_MAX_PER_GUILD = 25
+STUDY_MILESTONE_BASES = (
+    "today",
+    "past_7_days",
+    "past_30_days",
+    "total_lifetime",
+    "server",
+)
+STUDY_MILESTONE_PERIODIC_BASES = (
+    "today",
+    "past_7_days",
+    "past_30_days",
+)
+STUDY_MILESTONE_CUMULATIVE_BASES = ("total_lifetime", "server")
+_STUDY_MILESTONE_BASIS_SET = frozenset(STUDY_MILESTONE_BASES)
+_STUDY_MILESTONE_BASIS_INDEX = {
+    "today": 0,
+    "past_7_days": 1,
+    "past_30_days": 2,
+    "total_lifetime": 3,
+}
+_STUDY_MILESTONE_BASIS_SECONDS = {
+    "today": 86400,
+    "past_7_days": 7 * 86400,
+    "past_30_days": 30 * 86400,
+}
+
+
+@dataclass
+class StudyMilestoneSettings:
+    guild_id: int
+    announce_channel_id: int = None
+    announce_enabled: bool = True
+    stack_roles: bool = True
+    updated_at: str = None
+
+
+@dataclass(frozen=True)
+class StudyMilestone:
+    guild_id: int
+    hours: int
+    role_id: int
+    basis: str = "server"
+    created_at: str = None
+
+
+@dataclass(frozen=True)
+class StudyMilestoneAward:
+    guild_id: int
+    user_id: int
+    hours: int
+    role_id: int
+    awarded_at: str = None
+
+
+@dataclass(frozen=True)
+class StudyMilestoneCycle:
+    guild_id: int
+    user_id: int
+    basis: str
+    assigned_at: float
+    next_change_at: float
+
+
+@dataclass(frozen=True)
+class StudyMilestoneRoleState:
+    guild_id: int
+    user_id: int
+    hours: int
+    role_id: int
+    basis: str
+
+
+def _study_milestone_now():
+    return datetime.datetime.now(_config.IST).isoformat()
+
+
+def _validate_study_milestone_basis(basis) -> str:
+    if not isinstance(basis, str) or basis not in _STUDY_MILESTONE_BASIS_SET:
+        allowed = ", ".join(STUDY_MILESTONE_BASES)
+        raise ValueError(f"basis must be one of: {allowed}")
+    return basis
+
+
+def _next_study_milestone_boundary(basis: str, now_ts: float) -> float:
+    now_ts = float(now_ts)
+    if basis == "today":
+        now_ist = datetime.datetime.fromtimestamp(now_ts, tz=_config.IST)
+        next_midnight = (now_ist + datetime.timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return next_midnight.timestamp()
+    return now_ts + _STUDY_MILESTONE_BASIS_SECONDS[basis]
+
+
+def _validate_study_milestone_hours(hours) -> int:
+    if isinstance(hours, bool) or not isinstance(hours, int):
+        raise ValueError("hours must be an integer")
+    if hours < STUDY_MILESTONE_MIN_HOURS or hours > STUDY_MILESTONE_MAX_HOURS:
+        raise ValueError(
+            f"hours must be between {STUDY_MILESTONE_MIN_HOURS} "
+            f"and {STUDY_MILESTONE_MAX_HOURS}"
+        )
+    return hours
+
+
+def _validate_study_milestone_role_id(role_id) -> int:
+    if isinstance(role_id, bool) or not isinstance(role_id, int) or role_id <= 0:
+        raise ValueError("role_id must be a positive integer")
+    return role_id
+
+
+def get_guild_user_study_seconds(guild_id, user_id) -> float:
+    """Server-verified study seconds matching /study leaderboard semantics.
+
+    Counts rows recorded for this guild plus legacy rows with guild_id IS NULL,
+    using two indexed lookups on (user_id, guild_id).
+    """
+    gid = int(guild_id)
+    uid = int(user_id)
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            "SELECT "
+            "COALESCE((SELECT SUM(duration) FROM study_sessions "
+            "WHERE user_id = ? AND guild_id = ?), 0.0) + "
+            "COALESCE((SELECT SUM(duration) FROM study_sessions "
+            "WHERE user_id = ? AND guild_id IS NULL), 0.0)",
+            (uid, gid, uid),
+        ).fetchone()
+    finally:
+        conn.close()
+    return float(row[0] or 0.0) if row is not None else 0.0
+
+
+def get_study_milestone_settings(guild_id) -> StudyMilestoneSettings:
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            "SELECT announce_channel_id, announce_enabled, stack_roles, "
+            "updated_at FROM guild_study_milestone_settings "
+            "WHERE guild_id = ?",
+            (int(guild_id),),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if row is None:
+        return StudyMilestoneSettings(guild_id=int(guild_id))
+
+    return StudyMilestoneSettings(
+        guild_id=int(guild_id),
+        announce_channel_id=row[0],
+        announce_enabled=bool(row[1]),
+        stack_roles=bool(row[2]),
+        updated_at=row[3],
+    )
+
+
+def save_study_milestone_settings(
+    settings: StudyMilestoneSettings,
+) -> StudyMilestoneSettings:
+    now = _study_milestone_now()
+    channel_id = (
+        int(settings.announce_channel_id)
+        if settings.announce_channel_id is not None
+        else None
+    )
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO guild_study_milestone_settings "
+            "(guild_id, announce_channel_id, announce_enabled, stack_roles, "
+            "updated_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET "
+            "announce_channel_id = excluded.announce_channel_id, "
+            "announce_enabled = excluded.announce_enabled, "
+            "stack_roles = excluded.stack_roles, "
+            "updated_at = excluded.updated_at",
+            (
+                int(settings.guild_id),
+                channel_id,
+                1 if settings.announce_enabled else 0,
+                1 if settings.stack_roles else 0,
+                now,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return get_study_milestone_settings(settings.guild_id)
+
+
+def update_study_milestone_settings(
+    guild_id,
+    *,
+    announce_channel_id=_UNSET,
+    announce_enabled=_UNSET,
+    stack_roles=_UNSET,
+) -> StudyMilestoneSettings:
+    settings = get_study_milestone_settings(guild_id)
+    if announce_channel_id is not _UNSET:
+        settings.announce_channel_id = (
+            int(announce_channel_id)
+            if announce_channel_id is not None
+            else None
+        )
+    if announce_enabled is not _UNSET:
+        settings.announce_enabled = bool(announce_enabled)
+    if stack_roles is not _UNSET:
+        settings.stack_roles = bool(stack_roles)
+    return save_study_milestone_settings(settings)
+
+
+def list_study_milestones(guild_id) -> list:
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            "SELECT guild_id, hours, role_id, basis, created_at "
+            "FROM guild_study_milestones WHERE guild_id = ? "
+            "ORDER BY hours ASC, role_id ASC",
+            (int(guild_id),),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        StudyMilestone(
+            guild_id=int(row[0]),
+            hours=int(row[1]),
+            role_id=int(row[2]),
+            basis=row[3],
+            created_at=row[4],
+        )
+        for row in rows
+    ]
+
+
+def count_study_milestones(guild_id) -> int:
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM guild_study_milestones WHERE guild_id = ?",
+            (int(guild_id),),
+        ).fetchone()
+    finally:
+        conn.close()
+    return int(row[0] or 0) if row is not None else 0
+
+
+def add_study_milestone(guild_id, hours, role_id, basis="server") -> str:
+    """Add one (hours, role_id) milestone; returns 'added' or 'exists'."""
+    valid_hours = _validate_study_milestone_hours(hours)
+    rid = _validate_study_milestone_role_id(role_id)
+    valid_basis = _validate_study_milestone_basis(basis)
+    gid = int(guild_id)
+    now = _study_milestone_now()
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT basis FROM guild_study_milestones "
+            "WHERE guild_id = ? AND hours = ? AND role_id = ?",
+            (gid, valid_hours, rid),
+        ).fetchone()
+        if existing is not None:
+            existing_basis = existing[0]
+            conn.rollback()
+            if existing_basis == valid_basis:
+                return "exists"
+            raise ValueError(
+                f"This role is already configured for {valid_hours}h with "
+                f"basis '{existing_basis}'. Remove it first to change basis."
+            )
+
+        count = conn.execute(
+            "SELECT COUNT(*) FROM guild_study_milestones WHERE guild_id = ?",
+            (gid,),
+        ).fetchone()[0]
+        if int(count or 0) >= STUDY_MILESTONE_MAX_PER_GUILD:
+            raise ValueError(
+                f"Maximum {STUDY_MILESTONE_MAX_PER_GUILD} study milestones "
+                "per server reached"
+            )
+
+        conn.execute(
+            "INSERT INTO guild_study_milestones "
+            "(guild_id, hours, role_id, basis, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (gid, valid_hours, rid, valid_basis, now),
+        )
+        conn.commit()
+        return "added"
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def remove_study_milestone(guild_id, hours, role_id=None) -> int:
+    valid_hours = _validate_study_milestone_hours(hours)
+    gid = int(guild_id)
+    rid = (
+        _validate_study_milestone_role_id(role_id)
+        if role_id is not None
+        else None
+    )
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if rid is None:
+            affected_states = conn.execute(
+                "SELECT DISTINCT user_id, basis FROM "
+                "guild_study_milestone_role_state "
+                "WHERE guild_id = ? AND hours = ?",
+                (gid, valid_hours),
+            ).fetchall()
+            cursor = conn.execute(
+                "DELETE FROM guild_study_milestones "
+                "WHERE guild_id = ? AND hours = ?",
+                (gid, valid_hours),
+            )
+            conn.execute(
+                "DELETE FROM guild_study_milestone_role_state "
+                "WHERE guild_id = ? AND hours = ?",
+                (gid, valid_hours),
+            )
+        else:
+            affected_states = conn.execute(
+                "SELECT DISTINCT user_id, basis FROM "
+                "guild_study_milestone_role_state "
+                "WHERE guild_id = ? AND hours = ? AND role_id = ?",
+                (gid, valid_hours, rid),
+            ).fetchall()
+            cursor = conn.execute(
+                "DELETE FROM guild_study_milestones "
+                "WHERE guild_id = ? AND hours = ? AND role_id = ?",
+                (gid, valid_hours, rid),
+            )
+            conn.execute(
+                "DELETE FROM guild_study_milestone_role_state "
+                "WHERE guild_id = ? AND hours = ? AND role_id = ?",
+                (gid, valid_hours, rid),
+            )
+
+        for user_id, basis in affected_states:
+            remaining = conn.execute(
+                "SELECT 1 FROM guild_study_milestone_role_state "
+                "WHERE guild_id = ? AND user_id = ? AND basis = ? LIMIT 1",
+                (gid, user_id, basis),
+            ).fetchone()
+            if remaining is None:
+                conn.execute(
+                    "DELETE FROM guild_study_milestone_cycles "
+                    "WHERE guild_id = ? AND user_id = ? AND basis = ?",
+                    (gid, user_id, basis),
+                )
+
+        conn.commit()
+        return int(cursor.rowcount or 0)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def list_study_milestone_awards(guild_id, user_id) -> list:
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            "SELECT guild_id, user_id, hours, role_id, awarded_at "
+            "FROM guild_study_milestone_awards "
+            "WHERE guild_id = ? AND user_id = ? "
+            "ORDER BY hours ASC, role_id ASC",
+            (int(guild_id), int(user_id)),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        StudyMilestoneAward(
+            guild_id=int(row[0]),
+            user_id=int(row[1]),
+            hours=int(row[2]),
+            role_id=int(row[3]),
+            awarded_at=row[4],
+        )
+        for row in rows
+    ]
+
+
+def record_study_milestone_award(guild_id, user_id, hours, role_id) -> bool:
+    """Record a granted milestone award idempotently; True only on first insert."""
+    valid_hours = _validate_study_milestone_hours(hours)
+    rid = _validate_study_milestone_role_id(role_id)
+    conn = db_connect()
+    try:
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO guild_study_milestone_awards "
+            "(guild_id, user_id, hours, role_id, awarded_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                int(guild_id),
+                int(user_id),
+                valid_hours,
+                rid,
+                _study_milestone_now(),
+            ),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_study_milestone_basis_seconds(guild_id, user_id, basis) -> float:
+    """Return seconds for one milestone basis using existing stats semantics."""
+    valid_basis = _validate_study_milestone_basis(basis)
+    if valid_basis == "server":
+        return get_guild_user_study_seconds(guild_id, user_id)
+
+    stats = _get_user_stats_sync(int(user_id))
+    index = _STUDY_MILESTONE_BASIS_INDEX[valid_basis]
+    return float(stats[index] or 0.0)
+
+
+def upsert_study_milestone_cycle(
+    guild_id, user_id, basis, now_ts=None
+) -> StudyMilestoneCycle:
+    valid_basis = _validate_study_milestone_basis(basis)
+    if valid_basis not in STUDY_MILESTONE_PERIODIC_BASES:
+        raise ValueError("Only periodic bases can have a cycle")
+    gid = int(guild_id)
+    uid = int(user_id)
+    now = float(time.time() if now_ts is None else now_ts)
+    next_change_at = _next_study_milestone_boundary(valid_basis, now)
+    conn = db_connect()
+    try:
+        conn.execute(
+            "INSERT INTO guild_study_milestone_cycles "
+            "(guild_id, user_id, basis, assigned_at, next_change_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id, basis) DO UPDATE SET "
+            "assigned_at = excluded.assigned_at, "
+            "next_change_at = excluded.next_change_at",
+            (gid, uid, valid_basis, now, next_change_at),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return StudyMilestoneCycle(
+        guild_id=gid,
+        user_id=uid,
+        basis=valid_basis,
+        assigned_at=now,
+        next_change_at=next_change_at,
+    )
+
+
+def get_study_milestone_cycle(guild_id, user_id, basis):
+    valid_basis = _validate_study_milestone_basis(basis)
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            "SELECT guild_id, user_id, basis, assigned_at, next_change_at "
+            "FROM guild_study_milestone_cycles "
+            "WHERE guild_id = ? AND user_id = ? AND basis = ?",
+            (int(guild_id), int(user_id), valid_basis),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return StudyMilestoneCycle(
+        guild_id=int(row[0]),
+        user_id=int(row[1]),
+        basis=row[2],
+        assigned_at=float(row[3]),
+        next_change_at=float(row[4]),
+    )
+
+
+def list_study_milestone_cycles(guild_id, user_id) -> list:
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            "SELECT guild_id, user_id, basis, assigned_at, next_change_at "
+            "FROM guild_study_milestone_cycles "
+            "WHERE guild_id = ? AND user_id = ? "
+            "ORDER BY next_change_at ASC, basis ASC",
+            (int(guild_id), int(user_id)),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        StudyMilestoneCycle(
+            guild_id=int(row[0]),
+            user_id=int(row[1]),
+            basis=row[2],
+            assigned_at=float(row[3]),
+            next_change_at=float(row[4]),
+        )
+        for row in rows
+    ]
+
+
+def list_due_study_milestone_cycles(now_ts=None, limit=100) -> list:
+    now = float(time.time() if now_ts is None else now_ts)
+    query = (
+        "SELECT guild_id, user_id, basis, assigned_at, next_change_at "
+        "FROM guild_study_milestone_cycles "
+        "WHERE next_change_at <= ? "
+        "ORDER BY next_change_at ASC, guild_id ASC, user_id ASC"
+    )
+    params = [now]
+    if limit is not None:
+        query += " LIMIT ?"
+        params.append(int(limit))
+
+    conn = db_connect()
+    try:
+        rows = conn.execute(query, tuple(params)).fetchall()
+    finally:
+        conn.close()
+    return [
+        StudyMilestoneCycle(
+            guild_id=int(row[0]),
+            user_id=int(row[1]),
+            basis=row[2],
+            assigned_at=float(row[3]),
+            next_change_at=float(row[4]),
+        )
+        for row in rows
+    ]
+
+
+def delete_study_milestone_cycle(guild_id, user_id, basis) -> int:
+    valid_basis = _validate_study_milestone_basis(basis)
+    conn = db_connect()
+    try:
+        cursor = conn.execute(
+            "DELETE FROM guild_study_milestone_cycles "
+            "WHERE guild_id = ? AND user_id = ? AND basis = ?",
+            (int(guild_id), int(user_id), valid_basis),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def delete_study_milestone_cycle_if_empty(
+    guild_id, user_id, basis
+) -> bool:
+    valid_basis = _validate_study_milestone_basis(basis)
+    gid = int(guild_id)
+    uid = int(user_id)
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        remaining = conn.execute(
+            "SELECT 1 FROM guild_study_milestone_role_state "
+            "WHERE guild_id = ? AND user_id = ? AND basis = ? LIMIT 1",
+            (gid, uid, valid_basis),
+        ).fetchone()
+        if remaining is not None:
+            conn.rollback()
+            return False
+        cursor = conn.execute(
+            "DELETE FROM guild_study_milestone_cycles "
+            "WHERE guild_id = ? AND user_id = ? AND basis = ?",
+            (gid, uid, valid_basis),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0) > 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def upsert_study_milestone_role_state(
+    guild_id, user_id, hours, role_id, basis
+) -> StudyMilestoneRoleState:
+    valid_hours = _validate_study_milestone_hours(hours)
+    rid = _validate_study_milestone_role_id(role_id)
+    valid_basis = _validate_study_milestone_basis(basis)
+    if valid_basis not in STUDY_MILESTONE_PERIODIC_BASES:
+        raise ValueError("Only periodic bases can have role state")
+    gid = int(guild_id)
+    uid = int(user_id)
+    conn = db_connect()
+    try:
+        conn.execute(
+            "INSERT INTO guild_study_milestone_role_state "
+            "(guild_id, user_id, hours, role_id, basis) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id, hours, role_id) DO UPDATE SET "
+            "basis = excluded.basis",
+            (gid, uid, valid_hours, rid, valid_basis),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return StudyMilestoneRoleState(
+        guild_id=gid,
+        user_id=uid,
+        hours=valid_hours,
+        role_id=rid,
+        basis=valid_basis,
+    )
+
+
+def list_study_milestone_role_states(
+    guild_id, user_id, basis=None
+) -> list:
+    query = (
+        "SELECT guild_id, user_id, hours, role_id, basis "
+        "FROM guild_study_milestone_role_state "
+        "WHERE guild_id = ? AND user_id = ?"
+    )
+    params = [int(guild_id), int(user_id)]
+    if basis is not None:
+        valid_basis = _validate_study_milestone_basis(basis)
+        query += " AND basis = ?"
+        params.append(valid_basis)
+    query += " ORDER BY basis ASC, hours ASC, role_id ASC"
+
+    conn = db_connect()
+    try:
+        rows = conn.execute(query, tuple(params)).fetchall()
+    finally:
+        conn.close()
+    return [
+        StudyMilestoneRoleState(
+            guild_id=int(row[0]),
+            user_id=int(row[1]),
+            hours=int(row[2]),
+            role_id=int(row[3]),
+            basis=row[4],
+        )
+        for row in rows
+    ]
+
+
+def delete_study_milestone_role_state(
+    guild_id, user_id, hours, role_id
+) -> int:
+    valid_hours = _validate_study_milestone_hours(hours)
+    rid = _validate_study_milestone_role_id(role_id)
+    conn = db_connect()
+    try:
+        cursor = conn.execute(
+            "DELETE FROM guild_study_milestone_role_state "
+            "WHERE guild_id = ? AND user_id = ? AND hours = ? "
+            "AND role_id = ?",
+            (int(guild_id), int(user_id), valid_hours, rid),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def delete_study_milestone_member_state(
+    guild_id, user_id, basis=None
+) -> None:
+    """Clear scheduler state for a member, or one basis of it."""
+    gid = int(guild_id)
+    uid = int(user_id)
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if basis is None:
+            conn.execute(
+                "DELETE FROM guild_study_milestone_role_state "
+                "WHERE guild_id = ? AND user_id = ?",
+                (gid, uid),
+            )
+            conn.execute(
+                "DELETE FROM guild_study_milestone_cycles "
+                "WHERE guild_id = ? AND user_id = ?",
+                (gid, uid),
+            )
+        else:
+            valid_basis = _validate_study_milestone_basis(basis)
+            conn.execute(
+                "DELETE FROM guild_study_milestone_role_state "
+                "WHERE guild_id = ? AND user_id = ? AND basis = ?",
+                (gid, uid, valid_basis),
+            )
+            conn.execute(
+                "DELETE FROM guild_study_milestone_cycles "
+                "WHERE guild_id = ? AND user_id = ? AND basis = ?",
+                (gid, uid, valid_basis),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()

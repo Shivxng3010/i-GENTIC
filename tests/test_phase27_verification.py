@@ -815,6 +815,7 @@ class TestPhase27RegistryAndCommands(Phase27TestCase):
             "/verify approve",
             "/verify unverify",
             "/verify reset",
+            "/verify autokick",
         )
         self.assertEqual(spec.commands, expected)
         self.assertEqual(spec.admin_commands, expected)
@@ -829,7 +830,8 @@ class TestPhase27RegistryAndCommands(Phase27TestCase):
         self.assertTrue(self.group.description.isascii())
         names = {cmd.name for cmd in self.group.commands}
         self.assertEqual(
-            names, {"config", "panel", "approve", "unverify", "reset"}
+            names,
+            {"config", "panel", "approve", "unverify", "reset", "autokick"},
         )
         for cmd in self.group.commands:
             self.assertTrue(cmd.description.isascii(), cmd.name)
@@ -851,7 +853,14 @@ class TestPhase27ConfigAndPermissions(Phase27TestCase):
         app.set_guild_mode(GUILD_A, "custom", {"core"})
         app.state.module_enabled_cache.pop(GUILD_A, None)
         app.state.module_mode_cache.pop(GUILD_A, None)
-        for cmd_name in ("config", "panel", "approve", "unverify", "reset"):
+        for cmd_name in (
+            "config",
+            "panel",
+            "approve",
+            "unverify",
+            "reset",
+            "autokick",
+        ):
             with self.subTest(command=cmd_name):
                 cmd = self.group.get_command(cmd_name)
                 self.assertTrue(cmd.checks)

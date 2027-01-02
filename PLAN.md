@@ -772,10 +772,9 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 
 ---
 
-## 20.5 Phase 27 — Auto-Verify Modes (implemented locally)
+## 20.5 Phase 27 — Auto-Verify Modes (live-verified on PAWS)
 
-**Status 2027-01-01**: code and offline tests in place; full suite passing (1038 passed, 618 warnings, 109 subtests passed). Live verification on PAWS pending.
-
+**Status 2027-01-02**: code, offline tests, and live PAWS smoke-test complete (`/verify config` button/math/code/keyword, `/verify panel`, modal pass & wrong-answer counter, `/verify approve`, `/verify unverify`, `/help` 3-embed layout).
 - Architecture: dedicated `cogs/verification.py` implementing the reserved `community.verification` module; registered in `bot.py` `EXTENSIONS` with `register_verification_views(bot)` called from `on_ready`, added to the `i_GENTIC.py` offline extension tuple and re-exported. Small role-safety, actor-hierarchy, and mod-log helpers are copied locally instead of importing private Phase 26 code. `cogs/applications.py`, `PRESET_VERSION = 1`, and all presets are unchanged; zero new dependencies (stdlib only).
 - Modes: `button` (1-click), `math`, `code`, and `keyword` (hashed rules-comprehension gate). `math`/`code` use `secrets` (unambiguous uppercase alphanumeric codes); `keyword` stores a per-guild random salted PBKDF2-HMAC-SHA256 digest (`salt_hex:digest_hex`) after NFKC + casefold + whitespace-collapse + trim, compared via `hmac.compare_digest`; plaintext keywords are never stored, echoed, or logged.
 - State: durable `guild_verification_config` table (config + panel IDs) in `db.py`; active challenges (one per `(guild_id, user_id)`, 120s TTL), attempt counters, cooldowns, and account-age-hold log dedup live in bounded in-memory `OrderedDict`s with TTL pruning and oldest-entry eviction. Restarts clear ephemeral state but the persistent panel survives.
@@ -787,14 +786,10 @@ PAWS checklist before Orihost: ingest a small doc in staging guild A; ask a grou
 - Tests: `tests/test_phase27_verification.py` (27 tests) covers DB defaults/validation/panel CRUD/guild isolation, salted digest persistence + normalization + mode-switch clearing, no plaintext echo, registry/presets/slash surface/ASCII descriptions, config permission + role-safety + hierarchy + Autoroles warning + keyword validation, panel post/refresh/repost + cross-guild reject + persistent view restoration across restart, button/math/code/keyword happy paths, modal `<= 45` labels, wrong-answer/cooldown/reset, expired-challenge failure, nonce replay/double-click safety, bounded-memory eviction, already-verified/age-hold/disabled-module guards, role-mutation partial failures + member-left + best-effort log, and manual-override permissions/ordering. Updated `tests/test_phase13.py` (verification now implemented) and `tests/test_phase26_verification.py` (`/verify` now present).
 - Full suite: **1038 passed, 618 warnings, 109 subtests passed**.
 
-### Phase 28+ — Queued roadmap (not started)
-
-- **Auto-kick timers** — Phase 28.
-- **Study / Voice Milestones** — Phase 29.
-- **Boost / Invite Roles** — Phase 30.
-- **Image captcha** — deferred (not scheduled).
-- **Email/domain OTP** — deferred (not scheduled).
-
+git status
+git add db.py cogs/verification.py module_registry.py tests/test_phase27_verification.py tests/test_phase28_autokick.py PLAN.md
+git commit -m "Phase 28: Add verification auto-kick timers"
+git push
 ---
 
 ## 21. Risks & Gotchas

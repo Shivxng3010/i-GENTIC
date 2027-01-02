@@ -16,7 +16,7 @@ from typing import Literal, Optional
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 import db
 import modules_runtime
@@ -63,6 +63,14 @@ VERIFY_BUTTON_PREFIX = "verification:verify:"
 PASS_AUDIT_REASON = "Verification passed"
 APPROVE_AUDIT_REASON = "Manual verification"
 UNVERIFY_AUDIT_REASON = "Manual unverification"
+AUTOKICK_TIMEOUT_MIN = db.VERIFICATION_AUTOKICK_TIMEOUT_MIN_MINUTES
+AUTOKICK_TIMEOUT_MAX = db.VERIFICATION_AUTOKICK_TIMEOUT_MAX_MINUTES
+AUTOKICK_DEFAULT_TIMEOUT = db.VERIFICATION_AUTOKICK_DEFAULT_TIMEOUT_MINUTES
+AUTOKICK_WARN_MAX = db.VERIFICATION_AUTOKICK_WARN_MAX_MINUTES
+AUTOKICK_DEFAULT_WARN = db.VERIFICATION_AUTOKICK_DEFAULT_WARN_MINUTES
+AUTOKICK_SWEEP_SECONDS = 60
+AUTOKICK_BATCH_LIMIT = db.VERIFICATION_AUTOKICK_DEFAULT_BATCH_LIMIT
+AUTOKICK_AUDIT_REASON = "Unverified auto-kick timeout"
 
 
 def _has_permission(user, permission):
@@ -483,6 +491,75 @@ def _account_age_hold(config, member, now=None):
     return actual is None or actual < minimum, actual
 
 
+def _format_autokick_duration(minutes):
+    total = max(0, int(minutes or 0))
+    if total == 0:
+        return "Disabled"
+    days, rem = divmod(total, 1440)
+    hours, mins = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if mins:
+        parts.append(f"{mins}m")
+    return f"{' '.join(parts)} ({total} min)"
+
+
+def _autokick_exempt_reason(guild, member, verify_config, autokick_config):
+    if member is None:
+        return "missing"
+    if getattr(member, "bot", False):
+        return "bot"
+    if getattr(member, "id", None) == getattr(guild, "owner_id", None):
+        return "owner"
+    if _has_permission(member, "administrator"):
+        return "administrator"
+    if verify_config is not None and _user_has_role(
+        member, verify_config.verified_role_id
+    ):
+        return "verified"
+    if (
+        autokick_config is not None
+        and autokick_config.exempt_role_id is not None
+        and _user_has_role(member, autokick_config.exempt_role_id)
+    ):
+        return "exempt_role"
+    return None
+
+
+def _bot_kick_error(guild, member):
+    if guild is None or member is None:
+        return "The server or member could not be resolved."
+
+    me = getattr(guild, "me", None)
+    if me is None:
+        return "I could not resolve my server member to kick members."
+
+    permissions = getattr(me, "guild_permissions", None)
+    if not getattr(permissions, "kick_members", False):
+        return "I need **Kick Members** to auto-kick unverified members."
+
+    if getattr(member, "id", None) == getattr(me, "id", None):
+        return "I cannot kick myself."
+
+    if getattr(member, "id", None) == getattr(guild, "owner_id", None):
+        return "I cannot kick the server owner."
+
+    bot_top = getattr(me, "top_role", None)
+    if bot_top is None:
+        return "I could not resolve my top role."
+
+    member_top = getattr(member, "top_role", None)
+    if member_top is not None and int(
+        getattr(member_top, "position", 0) or 0
+    ) >= int(getattr(bot_top, "position", 0) or 0):
+        return "The member's top role is at or above my top role."
+
+    return None
+
+
 def _verification_setup_hint(guild, verified_role_id, unverified_role_id):
     verified = _get_guild_role(guild, verified_role_id)
     verified_label = getattr(verified, "mention", "the verified role")
@@ -748,7 +825,13 @@ class VerificationCog(commands.Cog):
         self._attempts = OrderedDict()
         self._hold_logged = OrderedDict()
 
+    async def cog_load(self):
+        if not self.autokick_sweep.is_running():
+            self.autokick_sweep.start()
+
     async def cog_unload(self):
+        if self.autokick_sweep.is_running():
+            self.autokick_sweep.cancel()
         self._challenges.clear()
         self._attempts.clear()
         self._hold_logged.clear()
@@ -1521,6 +1604,7 @@ class VerificationCog(commands.Cog):
             return
 
         self._clear_user_state(key)
+        await self._cancel_autokick_timer(guild.id, fresh_member.id)
         await self._log_verification_result(
             guild,
             current_config,
@@ -1737,6 +1821,7 @@ class VerificationCog(commands.Cog):
             return
 
         self._clear_user_state(key)
+        await self._cancel_autokick_timer(guild.id, member.id)
         await self._log_verification_result(
             guild,
             current_config,
@@ -2383,6 +2468,7 @@ class VerificationCog(commands.Cog):
 
         key = self._state_key(guild.id, fresh_member.id)
         self._clear_user_state(key)
+        await self._cancel_autokick_timer(guild.id, fresh_member.id)
         reason_text = _truncate_text(reason, REASON_MAX_LENGTH) or None
         await self._log_verification_result(
             guild,
@@ -2578,6 +2664,680 @@ class VerificationCog(commands.Cog):
             f"No active verification challenge, attempts, or cooldown were "
             f"stored for {member_ref}.",
         )
+
+    @staticmethod
+    def _autokick_now():
+        return time.time()
+
+    async def _cancel_autokick_timer(self, guild_id, user_id):
+        try:
+            return await asyncio.to_thread(
+                db.delete_verification_autokick_timer, guild_id, user_id
+            )
+        except Exception as error:
+            logger.warning(
+                "Could not cancel auto-kick timer for guild %s user %s: %s",
+                guild_id,
+                user_id,
+                type(error).__name__,
+            )
+            return False
+
+    def _autokick_summary(self, guild, config, pending_count):
+        if config is None:
+            return "\n".join(
+                (
+                    "**Status:** Disabled (not configured yet)",
+                    "**Timeout:** "
+                    + _format_autokick_duration(AUTOKICK_DEFAULT_TIMEOUT),
+                    "**Warning DM:** Disabled",
+                    "**Kick DM:** Enabled",
+                    "**Exempt role:** Not set",
+                    f"**Pending timers:** {pending_count}",
+                )
+            )
+
+        warn_text = (
+            f"{_format_autokick_duration(config.warn_before_minutes)} "
+            "before kick"
+            if config.warn_before_minutes > 0
+            else "Disabled"
+        )
+        return "\n".join(
+            (
+                f"**Status:** {'Enabled' if config.enabled else 'Disabled'}",
+                "**Timeout:** "
+                + _format_autokick_duration(config.timeout_minutes),
+                f"**Warning DM:** {warn_text}",
+                "**Kick DM:** "
+                + ("Enabled" if config.dm_on_kick else "Disabled"),
+                "**Exempt role:** "
+                + self._role_mention(guild, config.exempt_role_id, "Not set"),
+                f"**Pending timers:** {pending_count}",
+            )
+        )
+
+    async def _send_autokick_warning_dm(
+        self, guild, member, verify_config, remaining_minutes
+    ):
+        guild_name = getattr(guild, "name", "this server")
+        duration = _format_autokick_duration(remaining_minutes)
+        panel_hint = (
+            f" in <#{verify_config.channel_id}>"
+            if verify_config is not None
+            and verify_config.channel_id is not None
+            else ""
+        )
+        message = (
+            f"Reminder from **{guild_name}**: please complete server "
+            f"verification{panel_hint} within **{duration}**, or you will "
+            "be automatically removed for staying unverified."
+        )
+        try:
+            await member.send(message)
+            return True
+        except Exception as error:
+            logger.warning(
+                "Could not send auto-kick warning DM to %s in guild %s: %s",
+                getattr(member, "id", None),
+                getattr(guild, "id", None),
+                type(error).__name__,
+            )
+            return False
+
+    async def _send_autokick_notice_dm(self, guild, member, timeout_minutes):
+        guild_name = getattr(guild, "name", "this server")
+        duration = _format_autokick_duration(timeout_minutes)
+        message = (
+            f"You have been removed from **{guild_name}** because you did "
+            f"not complete verification within **{duration}**. You are "
+            "welcome to rejoin and verify later."
+        )
+        try:
+            await member.send(message)
+            return True
+        except Exception as error:
+            logger.warning(
+                "Could not send auto-kick notice DM to %s in guild %s: %s",
+                getattr(member, "id", None),
+                getattr(guild, "id", None),
+                type(error).__name__,
+            )
+            return False
+
+    async def run_autokick_sweep_once(self, now=None):
+        """Process one bounded batch of due auto-kick warnings and kicks."""
+        now_ts = self._autokick_now() if now is None else float(now)
+        stats = {"warned": 0, "kicked": 0, "skipped": 0, "failed": 0}
+        get_guild = getattr(self.bot, "get_guild", None)
+        ready_check = getattr(self.bot, "is_ready", None)
+        bot_ready = bool(ready_check()) if callable(ready_check) else True
+
+        due_warnings = await asyncio.to_thread(
+            db.list_due_verification_autokick_warnings,
+            now_ts,
+            AUTOKICK_BATCH_LIMIT,
+        )
+        for timer in due_warnings:
+            guild = get_guild(timer.guild_id) if callable(get_guild) else None
+            if guild is None:
+                if bot_ready:
+                    await self._cancel_autokick_timer(
+                        timer.guild_id, timer.user_id
+                    )
+                stats["skipped"] += 1
+                continue
+
+            if not modules_runtime.is_module_enabled(guild.id, MODULE_ID):
+                await self._cancel_autokick_timer(
+                    timer.guild_id, timer.user_id
+                )
+                stats["skipped"] += 1
+                continue
+
+            autokick_config = await asyncio.to_thread(
+                db.get_verification_autokick_config, guild.id
+            )
+            verify_config = await asyncio.to_thread(
+                db.get_verification_config, guild.id
+            )
+            if (
+                autokick_config is None
+                or not autokick_config.enabled
+                or verify_config is None
+                or not verify_config.enabled
+                or verify_config.verified_role_id is None
+            ):
+                await self._cancel_autokick_timer(
+                    timer.guild_id, timer.user_id
+                )
+                stats["skipped"] += 1
+                continue
+
+            member = await _fetch_fresh_guild_member(guild, timer.user_id)
+            if member is None or _autokick_exempt_reason(
+                guild, member, verify_config, autokick_config
+            ):
+                await self._cancel_autokick_timer(
+                    timer.guild_id, timer.user_id
+                )
+                stats["skipped"] += 1
+                continue
+
+            claimed = await asyncio.to_thread(
+                db.mark_verification_autokick_warned,
+                timer.guild_id,
+                timer.user_id,
+                now_ts,
+            )
+            if not claimed:
+                stats["skipped"] += 1
+                continue
+
+            remaining_minutes = max(
+                1, math.ceil((timer.kick_at - now_ts) / 60.0)
+            )
+            await self._send_autokick_warning_dm(
+                guild, member, verify_config, remaining_minutes
+            )
+            stats["warned"] += 1
+
+        due_kicks = await asyncio.to_thread(
+            db.list_due_verification_autokick_kicks,
+            now_ts,
+            AUTOKICK_BATCH_LIMIT,
+        )
+        for timer in due_kicks:
+            guild = get_guild(timer.guild_id) if callable(get_guild) else None
+            if guild is None:
+                if bot_ready:
+                    await self._cancel_autokick_timer(
+                        timer.guild_id, timer.user_id
+                    )
+                stats["skipped"] += 1
+                continue
+
+            if not modules_runtime.is_module_enabled(guild.id, MODULE_ID):
+                await self._cancel_autokick_timer(
+                    timer.guild_id, timer.user_id
+                )
+                stats["skipped"] += 1
+                continue
+
+            autokick_config = await asyncio.to_thread(
+                db.get_verification_autokick_config, guild.id
+            )
+            verify_config = await asyncio.to_thread(
+                db.get_verification_config, guild.id
+            )
+            if (
+                autokick_config is None
+                or not autokick_config.enabled
+                or verify_config is None
+                or not verify_config.enabled
+                or verify_config.verified_role_id is None
+            ):
+                await self._cancel_autokick_timer(
+                    timer.guild_id, timer.user_id
+                )
+                stats["skipped"] += 1
+                continue
+
+            member = await _fetch_fresh_guild_member(guild, timer.user_id)
+            if member is None or _autokick_exempt_reason(
+                guild, member, verify_config, autokick_config
+            ):
+                await self._cancel_autokick_timer(
+                    timer.guild_id, timer.user_id
+                )
+                stats["skipped"] += 1
+                continue
+
+            kick_problem = _bot_kick_error(guild, member)
+            if kick_problem is not None:
+                await self._cancel_autokick_timer(
+                    timer.guild_id, timer.user_id
+                )
+                await self._send_mod_log(
+                    guild,
+                    verify_config,
+                    title="Verification auto-kick skipped",
+                    color=discord.Color.orange(),
+                    fields=[
+                        ("Member", self._member_log_value(member), False),
+                        ("Reason", kick_problem, False),
+                    ],
+                )
+                stats["failed"] += 1
+                continue
+
+            claimed = await asyncio.to_thread(
+                db.delete_verification_autokick_timer,
+                timer.guild_id,
+                timer.user_id,
+            )
+            if not claimed:
+                stats["skipped"] += 1
+                continue
+
+            dm_sent = False
+            if autokick_config.dm_on_kick:
+                dm_sent = await self._send_autokick_notice_dm(
+                    guild, member, autokick_config.timeout_minutes
+                )
+
+            try:
+                await member.kick(reason=AUTOKICK_AUDIT_REASON)
+            except discord.NotFound:
+                stats["skipped"] += 1
+                continue
+            except Exception as error:
+                logger.warning(
+                    "Could not auto-kick member %s in guild %s: %s",
+                    member.id,
+                    guild.id,
+                    type(error).__name__,
+                )
+                await self._send_mod_log(
+                    guild,
+                    verify_config,
+                    title="Verification auto-kick failed",
+                    color=discord.Color.red(),
+                    fields=[
+                        ("Member", self._member_log_value(member), False),
+                        ("Error", type(error).__name__, True),
+                    ],
+                )
+                stats["failed"] += 1
+                continue
+
+            self._clear_user_state(self._state_key(guild.id, member.id))
+            await self._send_mod_log(
+                guild,
+                verify_config,
+                title="Verification auto-kick",
+                color=discord.Color.red(),
+                fields=[
+                    ("Member", self._member_log_value(member), False),
+                    (
+                        "Timeout",
+                        _format_autokick_duration(
+                            autokick_config.timeout_minutes
+                        ),
+                        True,
+                    ),
+                    (
+                        "Warning DM",
+                        "Sent" if timer.warned_at is not None else "Not sent",
+                        True,
+                    ),
+                    (
+                        "Kick DM",
+                        "Sent"
+                        if dm_sent
+                        else (
+                            "Disabled"
+                            if not autokick_config.dm_on_kick
+                            else "Failed"
+                        ),
+                        True,
+                    ),
+                    ("Reason", AUTOKICK_AUDIT_REASON, False),
+                ],
+            )
+            stats["kicked"] += 1
+
+        return stats
+
+    @tasks.loop(seconds=AUTOKICK_SWEEP_SECONDS)
+    async def autokick_sweep(self):
+        try:
+            await self.run_autokick_sweep_once()
+        except Exception:
+            logger.exception("Error during verification auto-kick sweep")
+
+    @autokick_sweep.before_loop
+    async def _before_autokick_sweep(self):
+        waiter = getattr(self.bot, "wait_until_ready", None)
+        if callable(waiter):
+            try:
+                await waiter()
+            except RuntimeError:
+                self.autokick_sweep.cancel()
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member):
+        guild = getattr(member, "guild", None)
+        if guild is None or getattr(member, "bot", False):
+            return
+
+        try:
+            if not modules_runtime.is_module_enabled(guild.id, MODULE_ID):
+                return
+            autokick_config = await asyncio.to_thread(
+                db.get_verification_autokick_config, guild.id
+            )
+            if autokick_config is None or not autokick_config.enabled:
+                return
+            verify_config = await asyncio.to_thread(
+                db.get_verification_config, guild.id
+            )
+            if (
+                verify_config is None
+                or not verify_config.enabled
+                or verify_config.verified_role_id is None
+            ):
+                return
+            if _autokick_exempt_reason(
+                guild, member, verify_config, autokick_config
+            ):
+                return
+
+            now_ts = self._autokick_now()
+            kick_at = now_ts + (autokick_config.timeout_minutes * 60)
+            warn_at = (
+                kick_at - (autokick_config.warn_before_minutes * 60)
+                if autokick_config.warn_before_minutes > 0
+                else None
+            )
+            await asyncio.to_thread(
+                db.upsert_verification_autokick_timer,
+                guild.id,
+                member.id,
+                joined_at=now_ts,
+                kick_at=kick_at,
+                warn_at=warn_at,
+            )
+        except Exception:
+            logger.exception(
+                "Could not schedule auto-kick timer for member %s in guild %s",
+                getattr(member, "id", None),
+                getattr(guild, "id", None),
+            )
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before, after):
+        guild = getattr(after, "guild", None)
+        if guild is None or getattr(after, "bot", False):
+            return
+
+        before_ids = {
+            getattr(role, "id", role)
+            for role in (getattr(before, "roles", None) or ())
+        }
+        after_ids = {
+            getattr(role, "id", role)
+            for role in (getattr(after, "roles", None) or ())
+        }
+        if not (after_ids - before_ids):
+            return
+
+        try:
+            timer = await asyncio.to_thread(
+                db.get_verification_autokick_timer, guild.id, after.id
+            )
+            if timer is None:
+                return
+            verify_config = await asyncio.to_thread(
+                db.get_verification_config, guild.id
+            )
+            autokick_config = await asyncio.to_thread(
+                db.get_verification_autokick_config, guild.id
+            )
+            if _autokick_exempt_reason(
+                guild, after, verify_config, autokick_config
+            ):
+                await self._cancel_autokick_timer(guild.id, after.id)
+        except Exception:
+            logger.exception(
+                "Could not check auto-kick exemption for member %s in guild %s",
+                getattr(after, "id", None),
+                getattr(guild, "id", None),
+            )
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member):
+        guild = getattr(member, "guild", None)
+        if guild is None or getattr(member, "bot", False):
+            return
+        await self._cancel_autokick_timer(guild.id, member.id)
+
+    @verify_group.command(
+        name="autokick",
+        description="Configure auto-kick timers for unverified new members.",
+    )
+    @modules_runtime.require_module(MODULE_ID)
+    @_config_required
+    @app_commands.describe(
+        enabled="Enable or disable auto-kick for newly joining unverified members.",
+        timeout_minutes="Minutes after joining before an unverified member is kicked.",
+        warn_before_minutes="Minutes before kick to send a reminder DM; 0 disables.",
+        dm_on_kick="Send a best-effort DM notice before kicking.",
+        exempt_role="Role exempt from unverified auto-kick.",
+        clear_exempt_role="Clear the saved exempt role.",
+    )
+    async def autokick(
+        self,
+        interaction: discord.Interaction,
+        enabled: Optional[bool] = None,
+        timeout_minutes: Optional[
+            app_commands.Range[int, AUTOKICK_TIMEOUT_MIN, AUTOKICK_TIMEOUT_MAX]
+        ] = None,
+        warn_before_minutes: Optional[
+            app_commands.Range[int, 0, AUTOKICK_WARN_MAX]
+        ] = None,
+        dm_on_kick: Optional[bool] = None,
+        exempt_role: Optional[discord.Role] = None,
+        clear_exempt_role: Optional[bool] = None,
+    ):
+        guild = getattr(interaction, "guild", None)
+        if guild is None:
+            await _reply(
+                interaction,
+                "Auto-kick configuration can only be used in a server.",
+            )
+            return
+
+        overrides_given = any(
+            value is not None
+            for value in (
+                enabled,
+                timeout_minutes,
+                warn_before_minutes,
+                dm_on_kick,
+                exempt_role,
+                clear_exempt_role,
+            )
+        )
+
+        try:
+            existing = await asyncio.to_thread(
+                db.get_verification_autokick_config, guild.id
+            )
+            pending_count = await asyncio.to_thread(
+                db.count_verification_autokick_timers, guild.id
+            )
+        except Exception:
+            logger.exception(
+                "Could not load auto-kick config for guild %s", guild.id
+            )
+            await _reply(
+                interaction,
+                "Could not load auto-kick configuration right now.",
+            )
+            return
+
+        if not overrides_given:
+            await _reply(
+                interaction,
+                "Current verification auto-kick configuration:\n"
+                + self._autokick_summary(guild, existing, pending_count),
+            )
+            return
+
+        if exempt_role is not None and clear_exempt_role:
+            await _reply(
+                interaction,
+                "Provide either `exempt_role` or `clear_exempt_role`, not both.",
+            )
+            return
+
+        if exempt_role is not None:
+            if (
+                getattr(getattr(exempt_role, "guild", None), "id", guild.id)
+                != guild.id
+            ):
+                await _reply(
+                    interaction,
+                    "That exempt role belongs to another server.",
+                )
+                return
+            if _role_is_default(guild, exempt_role):
+                await _reply(
+                    interaction, "The exempt role cannot be @everyone."
+                )
+                return
+
+        effective_enabled = (
+            bool(enabled)
+            if enabled is not None
+            else (existing.enabled if existing is not None else False)
+        )
+        effective_timeout = (
+            int(timeout_minutes)
+            if timeout_minutes is not None
+            else (
+                existing.timeout_minutes
+                if existing is not None
+                else AUTOKICK_DEFAULT_TIMEOUT
+            )
+        )
+        effective_warn = (
+            int(warn_before_minutes)
+            if warn_before_minutes is not None
+            else (
+                existing.warn_before_minutes
+                if existing is not None
+                else AUTOKICK_DEFAULT_WARN
+            )
+        )
+        effective_dm = (
+            bool(dm_on_kick)
+            if dm_on_kick is not None
+            else (existing.dm_on_kick if existing is not None else True)
+        )
+        if clear_exempt_role:
+            effective_exempt_role_id = None
+        elif exempt_role is not None:
+            effective_exempt_role_id = exempt_role.id
+        else:
+            effective_exempt_role_id = (
+                existing.exempt_role_id if existing is not None else None
+            )
+
+        verify_config = None
+        try:
+            verify_config = await asyncio.to_thread(
+                db.get_verification_config, guild.id
+            )
+        except Exception:
+            logger.exception(
+                "Could not load verification config for guild %s", guild.id
+            )
+            await _reply(
+                interaction,
+                "Could not load verification configuration right now.",
+            )
+            return
+
+        if effective_enabled:
+            if verify_config is None:
+                await _reply(
+                    interaction,
+                    "Verification is not configured yet. Run `/verify config` "
+                    "first before enabling auto-kick.",
+                )
+                return
+
+            me = getattr(guild, "me", None)
+            if me is None:
+                await _reply(
+                    interaction,
+                    "Auto-kick configuration rejected: I could not resolve my "
+                    "server member.",
+                )
+                return
+            if not getattr(
+                getattr(me, "guild_permissions", None), "kick_members", False
+            ):
+                await _reply(
+                    interaction,
+                    "Auto-kick configuration rejected: I need **Kick Members** "
+                    "to enable auto-kick.",
+                )
+                return
+
+        try:
+            updated = await asyncio.to_thread(
+                db.upsert_verification_autokick_config,
+                guild.id,
+                enabled=effective_enabled,
+                timeout_minutes=effective_timeout,
+                warn_before_minutes=effective_warn,
+                dm_on_kick=effective_dm,
+                exempt_role_id=effective_exempt_role_id,
+            )
+        except ValueError as error:
+            await _reply(
+                interaction,
+                f"Could not save auto-kick configuration: {error}.",
+            )
+            return
+        except Exception:
+            logger.exception(
+                "Could not save auto-kick config for guild %s", guild.id
+            )
+            await _reply(
+                interaction,
+                "Could not save auto-kick configuration right now.",
+            )
+            return
+
+        cleared = 0
+        if not updated.enabled:
+            try:
+                cleared = await asyncio.to_thread(
+                    db.clear_guild_verification_autokick_timers, guild.id
+                )
+            except Exception:
+                logger.exception(
+                    "Could not clear pending auto-kick timers for guild %s",
+                    guild.id,
+                )
+            pending_count = 0
+        else:
+            pending_count = await asyncio.to_thread(
+                db.count_verification_autokick_timers, guild.id
+            )
+
+        lines = [
+            "Verification auto-kick configuration saved.",
+            self._autokick_summary(guild, updated, pending_count),
+        ]
+        if updated.enabled:
+            lines.append(
+                "Auto-kick applies only to newly joining unverified members; "
+                "existing members are not affected."
+            )
+            if verify_config is not None and not verify_config.enabled:
+                lines.append(
+                    "Warning: Verification is currently disabled; auto-kick "
+                    "timers will not schedule until verification is enabled."
+                )
+        elif cleared > 0:
+            lines.append(f"Cleared {cleared} pending auto-kick timer(s).")
+
+        await _reply(interaction, "\n".join(lines))
 
 
 async def setup(bot):

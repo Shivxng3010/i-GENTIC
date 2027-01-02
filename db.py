@@ -1625,6 +1625,37 @@ def _init_db_sync():
             updated_at TEXT NOT NULL
         )
     """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS guild_verification_autokick_config (
+            guild_id INTEGER PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            timeout_minutes INTEGER NOT NULL DEFAULT 1440,
+            warn_before_minutes INTEGER NOT NULL DEFAULT 0,
+            dm_on_kick INTEGER NOT NULL DEFAULT 1,
+            exempt_role_id INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS verification_autokick_timers (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            joined_at REAL NOT NULL,
+            warn_at REAL,
+            kick_at REAL NOT NULL,
+            warned_at REAL,
+            PRIMARY KEY (guild_id, user_id)
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_verification_autokick_kick "
+        "ON verification_autokick_timers(kick_at)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_verification_autokick_warn "
+        "ON verification_autokick_timers(warned_at, warn_at)"
+    )
 
     # --- COMMUNITY WELCOME ---
     cursor.execute("""
@@ -6662,6 +6693,346 @@ def delete_verification_config(guild_id):
         return cur.rowcount == 1
     finally:
         conn.close()
+
+
+# --- COMMUNITY VERIFICATION AUTO-KICK ---
+VERIFICATION_AUTOKICK_TIMEOUT_MIN_MINUTES = 5
+VERIFICATION_AUTOKICK_TIMEOUT_MAX_MINUTES = 10080
+VERIFICATION_AUTOKICK_DEFAULT_TIMEOUT_MINUTES = 1440
+VERIFICATION_AUTOKICK_WARN_MAX_MINUTES = 1440
+VERIFICATION_AUTOKICK_DEFAULT_WARN_MINUTES = 0
+VERIFICATION_AUTOKICK_DEFAULT_BATCH_LIMIT = 25
+VERIFICATION_AUTOKICK_MAX_BATCH_LIMIT = 500
+
+
+@dataclass(frozen=True)
+class VerificationAutoKickConfig:
+    guild_id: int
+    enabled: bool = False
+    timeout_minutes: int = VERIFICATION_AUTOKICK_DEFAULT_TIMEOUT_MINUTES
+    warn_before_minutes: int = VERIFICATION_AUTOKICK_DEFAULT_WARN_MINUTES
+    dm_on_kick: bool = True
+    exempt_role_id: int = None
+    created_at: str = None
+    updated_at: str = None
+
+
+@dataclass(frozen=True)
+class VerificationAutoKickTimer:
+    guild_id: int
+    user_id: int
+    joined_at: float
+    warn_at: float = None
+    kick_at: float = 0.0
+    warned_at: float = None
+
+
+_VERIFICATION_AUTOKICK_CONFIG_SELECT = (
+    "SELECT guild_id, enabled, timeout_minutes, warn_before_minutes, "
+    "dm_on_kick, exempt_role_id, created_at, updated_at "
+    "FROM guild_verification_autokick_config"
+)
+
+_VERIFICATION_AUTOKICK_TIMER_SELECT = (
+    "SELECT guild_id, user_id, joined_at, warn_at, kick_at, warned_at "
+    "FROM verification_autokick_timers"
+)
+
+
+def _autokick_epoch(value, field_name, *, allow_none=False):
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{field_name} is required")
+
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a number")
+
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field_name} must be a number") from None
+
+    if ts != ts or ts in (float("inf"), float("-inf")) or ts < 0:
+        raise ValueError(f"{field_name} must be a non-negative timestamp")
+
+    return ts
+
+
+def _verification_autokick_config_from_row(row):
+    return VerificationAutoKickConfig(
+        guild_id=int(row[0]),
+        enabled=bool(row[1]),
+        timeout_minutes=int(
+            row[2] or VERIFICATION_AUTOKICK_DEFAULT_TIMEOUT_MINUTES
+        ),
+        warn_before_minutes=int(row[3] or 0),
+        dm_on_kick=bool(row[4]) if row[4] is not None else True,
+        exempt_role_id=row[5],
+        created_at=row[6],
+        updated_at=row[7],
+    )
+
+
+def _verification_autokick_timer_from_row(row):
+    return VerificationAutoKickTimer(
+        guild_id=int(row[0]),
+        user_id=int(row[1]),
+        joined_at=float(row[2]),
+        warn_at=float(row[3]) if row[3] is not None else None,
+        kick_at=float(row[4]),
+        warned_at=float(row[5]) if row[5] is not None else None,
+    )
+
+
+def get_verification_autokick_config(guild_id):
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            f"{_VERIFICATION_AUTOKICK_CONFIG_SELECT} WHERE guild_id = ?",
+            (int(guild_id),),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    return (
+        _verification_autokick_config_from_row(row)
+        if row is not None
+        else None
+    )
+
+
+def upsert_verification_autokick_config(
+    guild_id,
+    *,
+    enabled=False,
+    timeout_minutes=VERIFICATION_AUTOKICK_DEFAULT_TIMEOUT_MINUTES,
+    warn_before_minutes=VERIFICATION_AUTOKICK_DEFAULT_WARN_MINUTES,
+    dm_on_kick=True,
+    exempt_role_id=None,
+):
+    timeout = _verification_int_in_range(
+        timeout_minutes,
+        "timeout_minutes",
+        VERIFICATION_AUTOKICK_TIMEOUT_MIN_MINUTES,
+        VERIFICATION_AUTOKICK_TIMEOUT_MAX_MINUTES,
+    )
+    warn_before = _verification_int_in_range(
+        warn_before_minutes,
+        "warn_before_minutes",
+        0,
+        VERIFICATION_AUTOKICK_WARN_MAX_MINUTES,
+    )
+
+    if warn_before > 0 and warn_before >= timeout:
+        raise ValueError(
+            "warn_before_minutes must be less than timeout_minutes"
+        )
+
+    exempt_role = _verification_int_or_none(exempt_role_id, "exempt_role_id")
+    now = _verification_now()
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO guild_verification_autokick_config "
+            "(guild_id, enabled, timeout_minutes, warn_before_minutes, "
+            "dm_on_kick, exempt_role_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET "
+            "enabled = excluded.enabled, "
+            "timeout_minutes = excluded.timeout_minutes, "
+            "warn_before_minutes = excluded.warn_before_minutes, "
+            "dm_on_kick = excluded.dm_on_kick, "
+            "exempt_role_id = excluded.exempt_role_id, "
+            "updated_at = excluded.updated_at",
+            (
+                int(guild_id),
+                1 if enabled else 0,
+                timeout,
+                warn_before,
+                1 if dm_on_kick else 0,
+                exempt_role,
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return get_verification_autokick_config(guild_id)
+
+
+def delete_verification_autokick_config(guild_id):
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            "DELETE FROM guild_verification_autokick_config "
+            "WHERE guild_id = ?",
+            (int(guild_id),),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+    finally:
+        conn.close()
+
+
+def upsert_verification_autokick_timer(
+    guild_id, user_id, *, joined_at, kick_at, warn_at=None
+):
+    joined = _autokick_epoch(joined_at, "joined_at")
+    kick = _autokick_epoch(kick_at, "kick_at")
+    warn = _autokick_epoch(warn_at, "warn_at", allow_none=True)
+
+    if kick <= joined:
+        raise ValueError("kick_at must be after joined_at")
+
+    if warn is not None and (warn < joined or warn >= kick):
+        raise ValueError("warn_at must be between joined_at and kick_at")
+
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO verification_autokick_timers "
+            "(guild_id, user_id, joined_at, warn_at, kick_at, warned_at) "
+            "VALUES (?, ?, ?, ?, ?, NULL) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET "
+            "joined_at = excluded.joined_at, "
+            "warn_at = excluded.warn_at, "
+            "kick_at = excluded.kick_at, "
+            "warned_at = NULL",
+            (int(guild_id), int(user_id), joined, warn, kick),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return get_verification_autokick_timer(guild_id, user_id)
+
+
+def get_verification_autokick_timer(guild_id, user_id):
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            f"{_VERIFICATION_AUTOKICK_TIMER_SELECT} "
+            "WHERE guild_id = ? AND user_id = ?",
+            (int(guild_id), int(user_id)),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    return (
+        _verification_autokick_timer_from_row(row)
+        if row is not None
+        else None
+    )
+
+
+def delete_verification_autokick_timer(guild_id, user_id):
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            "DELETE FROM verification_autokick_timers "
+            "WHERE guild_id = ? AND user_id = ?",
+            (int(guild_id), int(user_id)),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+    finally:
+        conn.close()
+
+
+def clear_guild_verification_autokick_timers(guild_id):
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            "DELETE FROM verification_autokick_timers WHERE guild_id = ?",
+            (int(guild_id),),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
+    finally:
+        conn.close()
+
+
+def count_verification_autokick_timers(guild_id):
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM verification_autokick_timers "
+            "WHERE guild_id = ?",
+            (int(guild_id),),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    return int(row[0] or 0) if row is not None else 0
+
+
+def list_due_verification_autokick_warnings(
+    now, limit=VERIFICATION_AUTOKICK_DEFAULT_BATCH_LIMIT
+):
+    cutoff = _autokick_epoch(now, "now")
+    cap = _verification_int_in_range(
+        limit, "limit", 1, VERIFICATION_AUTOKICK_MAX_BATCH_LIMIT
+    )
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            f"{_VERIFICATION_AUTOKICK_TIMER_SELECT} "
+            "WHERE warn_at IS NOT NULL AND warned_at IS NULL "
+            "AND warn_at <= ? AND kick_at > ? "
+            "ORDER BY warn_at ASC, guild_id ASC, user_id ASC LIMIT ?",
+            (cutoff, cutoff, cap),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return [_verification_autokick_timer_from_row(row) for row in rows]
+
+
+def mark_verification_autokick_warned(guild_id, user_id, warned_at):
+    ts = _autokick_epoch(warned_at, "warned_at")
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            "UPDATE verification_autokick_timers SET warned_at = ? "
+            "WHERE guild_id = ? AND user_id = ? AND warned_at IS NULL",
+            (ts, int(guild_id), int(user_id)),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+    finally:
+        conn.close()
+
+
+def list_due_verification_autokick_kicks(
+    now, limit=VERIFICATION_AUTOKICK_DEFAULT_BATCH_LIMIT
+):
+    cutoff = _autokick_epoch(now, "now")
+    cap = _verification_int_in_range(
+        limit, "limit", 1, VERIFICATION_AUTOKICK_MAX_BATCH_LIMIT
+    )
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            f"{_VERIFICATION_AUTOKICK_TIMER_SELECT} "
+            "WHERE kick_at <= ? "
+            "ORDER BY kick_at ASC, guild_id ASC, user_id ASC LIMIT ?",
+            (cutoff, cap),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return [_verification_autokick_timer_from_row(row) for row in rows]
 
 
 # --- COMMUNITY WELCOME ---
